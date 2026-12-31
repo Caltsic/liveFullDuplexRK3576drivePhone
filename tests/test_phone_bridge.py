@@ -433,3 +433,115 @@ def test_phone_bridge_regressions_h1_h2_h3_l1() -> None:
         bridge.close()
 
     asyncio.run(_run())
+
+
+def test_phone_bridge_r2_plan_expect_epoch_clipboard_and_text_omitted_privacy() -> None:
+    """Regressions for R2-M1 (phone_plan resume settle/expect/expected_epoch/clipboard + untrusted key strip) and R2-L1 (text_omitted IME privacy fallback)."""
+
+    class _R2Ctrl(FakeController):
+        def __init__(self) -> None:
+            super().__init__()
+            self.input_calls: list[dict[str, Any]] = []
+            self.wait_calls: list[dict[str, Any]] = []
+            self.ime_is_password = False
+            self.wait_found = False
+
+        def state(self, **kwargs: Any) -> Any:
+            return type("_S", (), {"package": "com.actual.pkg", "activity": "Main", "flag_secure": False, "ime_visible": False})()
+
+        def ime_state(self, **kwargs: Any) -> Any:
+            return type("_I", (), {"is_password": self.ime_is_password})()
+
+        def observe(self, **kwargs: Any) -> Any:
+            self.observe_calls.append(kwargs)
+            return type(
+                "_Obs",
+                (),
+                {
+                    "state": self.state(),
+                    "ui": type("_Ui", (), {"text_omitted": True, "ui_epoch": 9, "elements": (), "has_password_field": lambda self: False})(),
+                    "screenshot": type("_SS", (), {"inline_base64": "RkFLRQ==", "width": 270, "height": 594, "orig_width": 1080, "orig_height": 2400})(),
+                },
+            )()
+
+        def wait_for(self, **kwargs: Any) -> dict[str, Any]:
+            self.wait_calls.append(dict(kwargs))
+            return {"ok": True, "found": self.wait_found}
+
+        def input_text(self, text: str, **kwargs: Any) -> dict[str, Any]:
+            self.input_calls.append({"text": text, **kwargs})
+            return {"ok": True, "text": text}
+
+        def open_setting(self, setting: str, **kwargs: Any) -> dict[str, Any]:
+            return {"ok": True, "setting": setting}
+
+    ctrl = _R2Ctrl()
+    bridge = PhoneBridge(controller=ctrl, fastpath=FakeFastPath())
+
+    # R2-M1 (1): Resumed step with failing `expect` MUST fail fast and NEVER run tail_steps!
+    steps = [
+        {"op": "key", "key": "home"},
+        {
+            "op": "open_setting",
+            "setting": "android.settings.DATE_SETTINGS",
+            "settle_sec": 0.02,
+            "expect": {"package": "com.impossible.pkg", "timeout_sec": 0.1},
+        },
+        {"op": "key", "key": "home"},
+    ]
+    res_fail, _ = bridge.execute_phone_tool_sync(
+        "phone_plan",
+        {"steps": steps, "_resume_step_index": 1},
+        confirm_token="tok_valid",
+    )
+    assert res_fail["ok"] is False
+    assert res_fail["error"] == "expect_failed"
+    assert res_fail["completed_steps"] == 2
+    assert res_fail["failed_step_index"] == 1
+    assert len(ctrl.wait_calls) == 1
+    assert len(ctrl.plan_calls) == 0  # tail_steps NEVER ran!
+
+    # R2-M1 (2): Resumed tap/input preserves expected_epoch, clear_clipboard_after, restore_clipboard
+    tap_steps = [{"op": "tap", "ref": 5, "expected_epoch": 9}]
+    r_tap, _ = bridge.execute_phone_tool_sync(
+        "phone_plan",
+        {"steps": tap_steps, "_resume_step_index": 0},
+        confirm_token="tok_tap",
+    )
+    assert r_tap["ok"] is True
+    assert ctrl.tap_calls[-1]["expected_epoch"] == 9
+
+    inp_steps = [
+        {
+            "op": "input",
+            "text": "hello",
+            "ref": 3,
+            "expected_epoch": 9,
+            "clear_clipboard_after": False,
+            "restore_clipboard": True,
+        }
+    ]
+    r_inp, _ = bridge.execute_phone_tool_sync(
+        "phone_plan",
+        {"steps": inp_steps, "_resume_step_index": 0},
+        confirm_token="tok_inp",
+    )
+    assert r_inp["ok"] is True
+    assert ctrl.input_calls[-1]["expected_epoch"] == 9
+    assert ctrl.input_calls[-1]["clear_clipboard_after"] is False
+    assert ctrl.input_calls[-1]["restore_clipboard"] is True
+
+    # R2-M1 (3): Untrusted model call (confirm_token=None) strips _resume_step_index and runs normal plan
+    r_untrusted, _ = bridge.execute_phone_tool_sync(
+        "phone_plan",
+        {"steps": [{"op": "key", "key": "home"}], "_resume_step_index": 0},
+    )
+    assert r_untrusted["ok"] is True
+    assert len(ctrl.plan_calls) == 1
+
+    # R2-L1 (1): observe() with ui.text_omitted=True MUST still fall back to ime_state().is_password!
+    ctrl.ime_is_password = True
+    vf = bridge.capture_vision_frame_sync(fast_screenshot_only=False)
+    assert vf is not None and vf["has_password"] is True and vf["jpeg_bytes"] == b""
+
+    bridge.close()

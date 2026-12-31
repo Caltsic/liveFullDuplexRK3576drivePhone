@@ -436,6 +436,10 @@ class HeliumSlowBrain:
                     if is_guard_blocked_exception(exc):
                         resume_calls_copy = [dict(c) for c in calls]
                         replay_fn_args = dict(fn_args)
+                        if use_tok is None:
+                            replay_fn_args.pop("_resume_step_index", None)
+                            replay_fn_args.pop("_resume_tap_kwargs", None)
+                            resume_calls_copy[idx] = {**call, "args": replay_fn_args}
                         if fn_name == "phone_plan":
                             conf_dict = getattr(exc, "confirmation", {}) or {}
                             if isinstance(conf_dict, dict) and conf_dict.get("failed_step_index") is not None:

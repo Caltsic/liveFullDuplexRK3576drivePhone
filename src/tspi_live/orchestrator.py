@@ -926,14 +926,17 @@ class DualBrainOrchestrator:
                 self._awaiting_tool_followup = False
                 self._saw_post_tool_content = False
                 self._subturn_pending_seq = None
+                await self._flush_pending_bg_notices()
             return
 
         if transport.is_connected and self._transport is transport:
+            cleared_followup = False
             if all_silent:
                 if self._subturn_pending_seq == call_seq:
                     self._awaiting_tool_followup = False
                     self._saw_post_tool_content = False
                     self._subturn_pending_seq = None
+                    cleared_followup = True
             else:
                 self._tool_response_sent_mono = time.monotonic()
                 # Preserve existing pending subturn suppression without re-arming if that batch's
@@ -941,6 +944,8 @@ class DualBrainOrchestrator:
                 if self._subturn_pending_seq == call_seq and not self._model_speaking:
                     self._awaiting_tool_followup = True
             await transport.send_tool_responses(responses)
+            if cleared_followup:
+                await self._flush_pending_bg_notices()
 
         if end_reason is not None and (self._farewell_task is None or self._farewell_task.done()):
             self._farewell_task = asyncio.create_task(
@@ -1215,7 +1220,7 @@ class DualBrainOrchestrator:
             return False
         if self._ending_session or self._reconnecting:
             return False
-        if self._model_speaking:
+        if self._model_speaking or self._awaiting_tool_followup:
             return False
         if self._state in (AssistantState.SPEAKING, AssistantState.THINKING):
             return False
@@ -1336,8 +1341,14 @@ class DualBrainOrchestrator:
                 )
             except Exception as exc:
                 await self._emit_ui("session_error", {"error": f"go_away_resumption_failed: {exc}"})
-                if old_transport is None or not old_transport.is_connected:
+                if (
+                    old_transport is None
+                    or not old_transport.is_connected
+                    or (self._recv_task is not None and self._recv_task.done())
+                ):
                     should_teardown = True
+                else:
+                    should_flush_bg = True
             finally:
                 self._reconnecting = False
 
@@ -1368,7 +1379,8 @@ class DualBrainOrchestrator:
         pending = self.phone.deny_confirmation()
         if pending is not None and pending.source == "slow_brain":
             self.slow_brain.discard_paused_task(pending.confirm_token)
-        self.vision.resume()
+        if not self._ending_session:
+            self.vision.resume()
         self._model_speaking = False
         await self._emit_ui("interrupted", {"reason": reason, "phone": phone_res, "dropped_audio_bytes": dropped})
         if self.is_session_active and not self._ending_session:
@@ -1421,6 +1433,21 @@ class DualBrainOrchestrator:
                     confirm_token=pending.confirm_token,
                     cancel_token=tok,
                 )
+            except Exception as exc:
+                if not self._ending_session:
+                    self.vision.resume()
+                    if self.is_session_active:
+                        await self._set_state(
+                            AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
+                            reason="confirm_replay_direct_error",
+                        )
+                return {
+                    "ok": False,
+                    "decision": "approved_error",
+                    "source": "direct",
+                    "error": getattr(exc, "code", type(exc).__name__),
+                    "message": str(exc),
+                }
             finally:
                 self._active_direct_tokens.pop(tok_key, None)
                 self._direct_actions_in_flight = max(0, self._direct_actions_in_flight - 1)
@@ -1438,9 +1465,13 @@ class DualBrainOrchestrator:
                     "result": res,
                 }
 
-            self.vision.resume()
+            if not self._ending_session:
+                self.vision.resume()
             if self.is_session_active and not self._ending_session:
-                await self._set_state(AssistantState.LISTENING, reason="confirm_direct_done")
+                await self._set_state(
+                    AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
+                    reason="confirm_direct_done",
+                )
             if res.get("ok"):
                 raw_xy = res.get("tap_xy")
                 tap_xy = (
@@ -1463,6 +1494,21 @@ class DualBrainOrchestrator:
                     confirm_token=pending.confirm_token,
                     cancel_token=tok,
                 )
+            except Exception as exc:
+                if not self._ending_session:
+                    self.vision.resume()
+                    if self.is_session_active:
+                        await self._set_state(
+                            AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
+                            reason="confirm_replay_fastpath_error",
+                        )
+                return {
+                    "ok": False,
+                    "decision": "approved_error",
+                    "source": "fastpath",
+                    "error": getattr(exc, "code", type(exc).__name__),
+                    "message": str(exc),
+                }
             finally:
                 self._active_direct_tokens.pop(tok_key, None)
                 self._direct_actions_in_flight = max(0, self._direct_actions_in_flight - 1)
@@ -1480,9 +1526,13 @@ class DualBrainOrchestrator:
                     "result": res,
                 }
 
-            self.vision.resume()
+            if not self._ending_session:
+                self.vision.resume()
             if self.is_session_active and not self._ending_session:
-                await self._set_state(AssistantState.LISTENING, reason="confirm_fastpath_done")
+                await self._set_state(
+                    AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
+                    reason="confirm_fastpath_done",
+                )
             if res.get("executed"):
                 self.vision.notify_action_completed("confirm_fastpath")
             return {"ok": True, "decision": "approved", "source": "fastpath", "result": res}

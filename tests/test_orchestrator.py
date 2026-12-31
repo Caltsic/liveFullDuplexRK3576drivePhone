@@ -305,6 +305,10 @@ def test_orchestrator_l0_slow_brain_guard_barge_in_and_graceful_hangup() -> None
                 tool_calls=(ToolCallItem(call_id="c_pay", name="phone_run_task", args={"goal": "去支付宝确认支付"}),),
             )
         )
+        await asyncio.sleep(0.05)
+        # Live finishes acknowledging task start before queued background confirmation notice flushes
+        tr.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x02" * 20))
+        tr.push_event(VoiceEvent(kind="turn_complete"))
         await asyncio.sleep(0.1)
         assert orch.state == AssistantState.NEED_CONFIRM
         assert any("tok_pay_42" in t for t in tr.sent_text_turns)
@@ -322,6 +326,9 @@ def test_orchestrator_l0_slow_brain_guard_barge_in_and_graceful_hangup() -> None
                 ),
             )
         )
+        await asyncio.sleep(0.05)
+        tr.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x02" * 20))
+        tr.push_event(VoiceEvent(kind="turn_complete"))
         await asyncio.sleep(0.1)
         assert slow.resumed_tokens == ["tok_pay_42"]
         assert any("后台手机任务已完成" in t for t in tr.sent_text_turns)
@@ -791,5 +798,104 @@ def test_orchestrator_regressions_h2_h3_h5_m2_m3_m4() -> None:
         assert orch2.is_session_active is False
         assert orch2.state == AssistantState.SLEEP_KWS
         await orch2.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_orchestrator_r2_confirm_exception_and_l1_hardening() -> None:
+    """Regressions for R2-H1 (confirm replay exception must resume vision, restore state, and send toolResponse) and R2-L1 (awaiting_tool_followup gating + farewell interrupt)."""
+
+    class _ExplodingFastPath(FakeFastPath):
+        def execute(self, command: str, *, confirm_token: str | None = None, cancel_token: Any = None):
+            if command == "打开支付宝" and confirm_token is None:
+                class _G(RuntimeError):
+                    code = "confirmation_required"
+                    confirmation = {
+                        "confirm_token": "tok_fp_boom",
+                        "action_summary": "launch:alipay",
+                        "reasons": ["sensitive_package"],
+                        "risk_level": "high",
+                        "expires_in_sec": 60.0,
+                    }
+
+                raise _G("blocked fastpath")
+            if command == "打开支付宝" and confirm_token == "tok_fp_boom":
+                raise RuntimeError("adb disconnected during replay")
+            return super().execute(command, confirm_token=confirm_token, cancel_token=cancel_token)
+
+    async def _run() -> None:
+        tr = FakeVoiceTransport()
+        audio = NullAudioIO(record_playback=True)
+        bridge = PhoneBridge(controller=FakePhoneCtrl(), fastpath=_ExplodingFastPath())
+        vsrc = _FakeVideoSource()
+        vcfg = VisionConfig(enabled=True, idle_fps=0.0, post_action_delay_sec=0.03)
+        streamer = PhoneScreenStreamer(VideoSourceMux(vsrc), vcfg)
+        cfg = AppConfig(
+            live=LiveConfig(token="fake", idle_timeout_sec=60.0),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="null"),
+            vision=vcfg,
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        orch = DualBrainOrchestrator(
+            cfg,
+            transport_factory=lambda: tr,
+            audio_io=audio,
+            phone_bridge=bridge,
+            vision_streamer=streamer,
+        )
+        await orch.start()
+        await orch.open_session(start_capture=False, start_vision=True)
+
+        # R2-H1: Fastpath confirm replay raises RuntimeError -> MUST NOT drop toolResponse or wedge vision/state!
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_fp_blk", name="phone_quick_action", args={"command": "打开支付宝"}),),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert orch.state == AssistantState.NEED_CONFIRM
+        assert streamer.is_paused is True
+
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(
+                    ToolCallItem(
+                        call_id="c_fp_app",
+                        name="phone_confirm_action",
+                        args={"decision": "approve", "confirm_token": "tok_fp_boom"},
+                    ),
+                ),
+            )
+        )
+        await asyncio.sleep(0.08)
+        assert orch.state == AssistantState.LISTENING
+        assert streamer.is_paused is False
+        last_batch = tr.sent_tool_responses[-1]
+        assert last_batch[0]["id"] == "c_fp_app"
+        assert last_batch[0]["response"]["ok"] is False
+        assert last_batch[0]["response"]["decision"] == "approved_error"
+
+        # R2-L1 (2): Background notice queued while _awaiting_tool_followup is True, flushed on turn_complete
+        tr.sent_text_turns.clear()
+        orch._awaiting_tool_followup = True
+        await orch._notify_live_background("[系统通知] 等待工具回复期间排队")
+        assert len(tr.sent_text_turns) == 0
+        tr.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x02" * 10))
+        tr.push_event(VoiceEvent(kind="turn_complete"))
+        await asyncio.sleep(0.04)
+        assert len(tr.sent_text_turns) == 1
+        assert "等待工具回复期间排队" in tr.sent_text_turns[0]
+
+        # R2-L1 (4): interrupt_all() during farewell (_ending_session=True) MUST NOT unpause vision!
+        orch._ending_session = True
+        streamer.pause()
+        await orch.interrupt_all(reason="farewell_barge")
+        assert streamer.is_paused is True
+        orch._ending_session = False
+
+        await orch.shutdown()
 
     asyncio.run(_run())

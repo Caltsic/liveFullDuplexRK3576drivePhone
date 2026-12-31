@@ -341,6 +341,70 @@ def _coerce_optional_int(val: Any) -> int | None:
         return int(float(s))
 
 
+def _cancellable_sleep_sync(duration_sec: float, cancel_token: Any | None) -> None:
+    """Sleep interruptibly in small slices while polling `cancel_token`."""
+    if duration_sec <= 0.0:
+        return
+    deadline = time.monotonic() + duration_sec
+    while True:
+        if cancel_token is not None and hasattr(cancel_token, "check"):
+            cancel_token.check()
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return
+        time.sleep(min(0.05, rem))
+
+
+def _verify_plan_step_expect(
+    ctrl: Any,
+    expect: dict[str, Any],
+    *,
+    cancel_token: Any | None,
+) -> tuple[bool, dict[str, Any]]:
+    """Evaluate a resumed `phone_plan` step's fail-fast `expect` assertion via public `ctrl` APIs."""
+    e_pkg = expect.get("package")
+    e_text = expect.get("text")
+    e_desc = expect.get("desc")
+    e_res_id = expect.get("res_id")
+    e_ime = expect.get("ime_visible")
+    e_exact = bool(expect.get("exact", False))
+    e_timeout = float(expect.get("timeout_sec", 1.5) if expect.get("timeout_sec") is not None else 1.5)
+
+    if any(v is not None for v in (e_pkg, e_text, e_desc, e_res_id)):
+        if hasattr(ctrl, "wait_for"):
+            wres = ctrl.wait_for(
+                text=e_text,
+                desc=e_desc,
+                res_id=e_res_id,
+                package=e_pkg,
+                exact=e_exact,
+                timeout_sec=max(0.1, e_timeout),
+                poll_interval_sec=0.25,
+                cancel_token=cancel_token,
+            )
+            if not isinstance(wres, dict) or not wres.get("found"):
+                return False, {"reason": "expect_wait_timeout", "expect": expect, "wait": wres}
+        elif e_pkg is not None and hasattr(ctrl, "state"):
+            st = ctrl.state(cancel_token=cancel_token)
+            actual_pkg = str(getattr(st, "package", "") or "")
+            if actual_pkg != str(e_pkg):
+                return False, {"reason": "expect_package_mismatch", "expected": e_pkg, "actual": actual_pkg}
+
+    if e_ime is not None and hasattr(ctrl, "state"):
+        deadline = time.monotonic() + max(0.0, e_timeout)
+        while True:
+            st = ctrl.state(cancel_token=cancel_token)
+            actual_ime = getattr(st, "ime_visible", None)
+            if actual_ime == e_ime:
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return False, {"reason": "expect_ime_mismatch", "expected": e_ime, "actual": actual_ime}
+            _cancellable_sleep_sync(min(0.2, rem), cancel_token)
+
+    return True, {"ok": True}
+
+
 def _execute_single_plan_step_with_token(
     ctrl: Any,
     step: dict[str, Any],
@@ -358,6 +422,10 @@ def _execute_single_plan_step_with_token(
         post_kw["settle_sec"] = settle_sec
 
     if op == "tap":
+        extra_kw: dict[str, Any] = {}
+        exp_epoch = _coerce_optional_int(step.get("expected_epoch"))
+        if exp_epoch is not None:
+            extra_kw["expected_epoch"] = exp_epoch
         return ctrl.tap(
             x=step.get("x"),
             y=step.get("y"),
@@ -370,9 +438,14 @@ def _execute_single_plan_step_with_token(
             long_press_ms=int(step.get("long_press_ms") or 0),
             confirm_token=confirm_token,
             cancel_token=cancel_token,
+            **extra_kw,
             **post_kw,
         )
     if op == "double_tap":
+        extra_kw = {}
+        exp_epoch = _coerce_optional_int(step.get("expected_epoch"))
+        if exp_epoch is not None:
+            extra_kw["expected_epoch"] = exp_epoch
         return ctrl.double_tap(
             x=step.get("x"),
             y=step.get("y"),
@@ -385,6 +458,7 @@ def _execute_single_plan_step_with_token(
             interval_ms=int(step.get("interval_ms") or 80),
             confirm_token=confirm_token,
             cancel_token=cancel_token,
+            **extra_kw,
             **post_kw,
         )
     if op == "swipe":
@@ -402,6 +476,14 @@ def _execute_single_plan_step_with_token(
             **post_kw,
         )
     if op == "input":
+        extra_kw = {}
+        exp_epoch = _coerce_optional_int(step.get("expected_epoch"))
+        if exp_epoch is not None:
+            extra_kw["expected_epoch"] = exp_epoch
+        if "clear_clipboard_after" in step:
+            extra_kw["clear_clipboard_after"] = bool(step["clear_clipboard_after"])
+        if "restore_clipboard" in step:
+            extra_kw["restore_clipboard"] = bool(step["restore_clipboard"])
         return ctrl.input_text(
             str(step.get("text", "")),
             ref=_coerce_optional_int(step.get("ref")),
@@ -413,6 +495,7 @@ def _execute_single_plan_step_with_token(
             submit=bool(step.get("submit", False)),
             confirm_token=confirm_token,
             cancel_token=cancel_token,
+            **extra_kw,
             **post_kw,
         )
     if op == "key":
@@ -840,7 +923,12 @@ class PhoneBridge:
             except Exception:
                 # Fail closed on privacy check failure
                 has_password = True
-        elif ui is None and not flag_secure and hasattr(ctrl, "ime_state"):
+        if (
+            not has_password
+            and not flag_secure
+            and (ui is None or getattr(ui, "text_omitted", False))
+            and hasattr(ctrl, "ime_state")
+        ):
             try:
                 ime = ctrl.ime_state(cancel_token=cancel_token)
                 has_password = bool(getattr(ime, "is_password", False))
@@ -1340,6 +1428,9 @@ class PhoneBridge:
         # Security invariant (H1): NEVER accept confirm_token from model-supplied args!
         a.pop("confirm_token", None)
         eff_token = confirm_token
+        if eff_token is None:
+            a.pop("_resume_step_index", None)
+            a.pop("_resume_tap_kwargs", None)
         post_obs = _optional_post_observe_kwargs(a)
 
         if name == "phone_status":
@@ -1591,16 +1682,36 @@ class PhoneBridge:
             resume_idx = _coerce_optional_int(a.get("_resume_step_index"))
             if eff_token is not None and resume_idx is not None and 0 <= resume_idx < len(steps):
                 # Replay ONLY the exact blocked step with `confirm_token` (never re-run prior completed steps!)
+                resumed_step = steps[resume_idx]
                 tail_steps = steps[resume_idx + 1 :]
                 step_obs = "none" if tail_steps else obs_after
+                step_settle = float(resumed_step.get("settle_sec") if resumed_step.get("settle_sec") is not None else settle)
+                step_op = str(resumed_step.get("op") or "").strip().lower()
                 first_res = _execute_single_plan_step_with_token(
                     ctrl,
-                    steps[resume_idx],
+                    resumed_step,
                     confirm_token=eff_token,
                     cancel_token=cancel_token,
                     observe_after=step_obs,
-                    settle_sec=settle,
+                    settle_sec=step_settle,
                 )
+                if tail_steps and step_settle > 0.0 and step_op not in ("wait", "sleep"):
+                    _cancellable_sleep_sync(step_settle, cancel_token)
+                step_expect = resumed_step.get("expect") if isinstance(resumed_step.get("expect"), dict) else None
+                if step_expect is not None:
+                    ok_exp, exp_detail = _verify_plan_step_expect(ctrl, step_expect, cancel_token=cancel_token)
+                    if not ok_exp:
+                        return {
+                            "ok": False,
+                            "resumed_from_step": resume_idx,
+                            "completed_steps": resume_idx + 1,
+                            "failed_step_index": resume_idx,
+                            "total_steps": len(steps),
+                            "error": "expect_failed",
+                            "message": f"Resumed plan step #{resume_idx} post-assertion failed: {exp_detail.get('reason')}",
+                            "expect_failed": exp_detail,
+                            "step_result": first_res,
+                        }, None
                 if not tail_steps:
                     return {
                         "ok": True,
