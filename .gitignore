@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Secrets & local configs (NEVER commit credentials)
+.env
+.env.*
+*.secret
+*.key
+*.pem
+
+# Audio / runtime / temp artifacts
+*.wav
+*.pcm
+*.raw
+*.sock
+*.log
+tmp/
+.runtime/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,368 @@
+"""Configuration & secret-safe .env loading for `tspi_live`.
+
+Credentials are loaded strictly from user-owned 0600 env files or environment
+variables and are NEVER exposed in `repr()`, `as_safe_dict()`, or logs.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping
+
+from .exceptions import AuthConfigError
+
+PACKAGE_VERSION = "0.1.0"
+
+DEFAULT_LIVE_ENV_PATH = Path.home() / ".config" / "tspi-live" / ".env"
+DEFAULT_AGY_ENV_PATH = Path.home() / ".gemini" / "antigravity-cli" / ".env"
+
+DEFAULT_LIVE_WS_URL = (
+    "wss://live.aiourstory.top/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+)
+DEFAULT_LIVE_REST_URL = "https://live.aiourstory.top/v1beta/models"
+DEFAULT_LIVE_MODEL = "models/gemini-4-live"
+DEFAULT_LIVE_FALLBACK_MODEL = "models/gemini-3.1-flash-live-preview"
+
+DEFAULT_SLOW_BASE_URL = "https://api.aiourstory.top"
+DEFAULT_SLOW_MODEL_LOW = "gemini-helium-low"
+DEFAULT_SLOW_MODEL_MEDIUM = "gemini-helium-medium"
+
+DEFAULT_INPUT_SAMPLE_RATE = 16000
+DEFAULT_OUTPUT_SAMPLE_RATE = 24000
+DEFAULT_FRAME_MS = 40  # 40ms @ 16kHz PCM16 mono = 1280 bytes/frame
+
+_ENV_LINE_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+_SECRET_KEY_RE = re.compile(r"(TOKEN|KEY|SECRET|PASS|AUTH)", re.IGNORECASE)
+
+
+def redact_secret(value: str) -> str:
+    """Return a non-reversible placeholder for logs and diagnostics."""
+    if not value:
+        return "<EMPTY>"
+    return f"<REDACTED len={len(value)}>"
+
+
+def parse_env_file(path: str | Path) -> dict[str, str]:
+    """Parse a POSIX/dotenv file (supporting optional leading `export ` and quotes)."""
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return {}
+    result: dict[str, str] = {}
+    with p.open("r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = _ENV_LINE_RE.match(line)
+            if not m:
+                continue
+            key, val = m.group(1), m.group(2).strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            else:
+                # Strip unquoted trailing inline comments preceded by whitespace
+                val = re.split(r"\s+#", val, maxsplit=1)[0].strip()
+            result[key] = val
+    return result
+
+
+def get_runtime_dir(explicit: str | None = None) -> Path:
+    """Return a private user-writable runtime directory (mode 0700 on POSIX)."""
+    if explicit:
+        base = Path(explicit).expanduser()
+    else:
+        xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        if xdg and Path(xdg).is_dir():
+            base = Path(xdg) / "tspi-live"
+        else:
+            uid = os.getuid() if hasattr(os, "getuid") else "user"
+            base = Path(tempfile.gettempdir()) / f"tspi-live-{uid}"
+    base.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(base, 0o700)
+        except OSError:
+            pass
+    return base
+
+
+def normalize_model_name(name: str, *, with_models_prefix: bool) -> str:
+    """Normalize a Gemini model name with or without the `models/` prefix."""
+    clean = (name or "").strip()
+    if not clean:
+        raise ValueError("Model name must not be empty")
+    bare = clean[len("models/") :] if clean.startswith("models/") else clean
+    return f"models/{bare}" if with_models_prefix else bare
+
+
+@dataclass(frozen=True)
+class LiveConfig:
+    """Configuration for the fast-brain Gemini Live WebSocket channel."""
+
+    ws_url: str = DEFAULT_LIVE_WS_URL
+    ws_url_alpha: str = ""
+    rest_url: str = DEFAULT_LIVE_REST_URL
+    token: str = field(default="", repr=False)
+    model: str = DEFAULT_LIVE_MODEL
+    fallback_model: str = DEFAULT_LIVE_FALLBACK_MODEL
+    response_modalities: tuple[str, ...] = ("AUDIO",)
+    voice_name: str = "Aoede"
+    enable_input_transcription: bool = True
+    enable_output_transcription: bool = True
+    connect_timeout_sec: float = 15.0
+    setup_timeout_sec: float = 15.0
+    ping_interval_sec: float = 20.0
+    idle_timeout_sec: float = 60.0
+    farewell_timeout_sec: float = 12.0
+    system_instruction: str = ""
+
+    def require_token(self) -> str:
+        if not self.token.strip():
+            raise AuthConfigError(
+                "Missing TSPI_LIVE_TOKEN (configure /home/lckfb/.config/tspi-live/.env or env var)."
+            )
+        return self.token.strip()
+
+    def as_safe_dict(self) -> dict[str, Any]:
+        return {
+            "ws_url": self.ws_url,
+            "rest_url": self.rest_url,
+            "token": redact_secret(self.token),
+            "model": self.model,
+            "fallback_model": self.fallback_model,
+            "response_modalities": list(self.response_modalities),
+            "voice_name": self.voice_name,
+            "enable_input_transcription": self.enable_input_transcription,
+            "enable_output_transcription": self.enable_output_transcription,
+            "idle_timeout_sec": self.idle_timeout_sec,
+            "farewell_timeout_sec": self.farewell_timeout_sec,
+        }
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        env_file: str | Path | None = None,
+        environ: Mapping[str, str] | None = None,
+    ) -> "LiveConfig":
+        src_env = os.environ if environ is None else environ
+        file_path = Path(env_file) if env_file is not None else Path(
+            src_env.get("TSPI_LIVE_ENV_FILE", str(DEFAULT_LIVE_ENV_PATH))
+        )
+        file_vals = parse_env_file(file_path)
+
+        def _get(key: str, default: str = "") -> str:
+            val = src_env.get(key)
+            if val is not None and val.strip():
+                return val.strip()
+            return file_vals.get(key, default).strip()
+
+        raw_mods = _get("TSPI_LIVE_MODALITIES", "AUDIO")
+        mods = tuple(m.strip().upper() for m in raw_mods.split(",") if m.strip()) or ("AUDIO",)
+
+        def _float(key: str, default: float, lo: float, hi: float) -> float:
+            raw = _get(key, "")
+            if not raw:
+                return default
+            try:
+                v = float(raw)
+            except ValueError:
+                return default
+            return max(lo, min(hi, v))
+
+        return cls(
+            ws_url=_get("TSPI_LIVE_WS_URL", DEFAULT_LIVE_WS_URL),
+            ws_url_alpha=_get("TSPI_LIVE_WS_URL_ALPHA", ""),
+            rest_url=_get("TSPI_LIVE_REST_URL", DEFAULT_LIVE_REST_URL),
+            token=_get("TSPI_LIVE_TOKEN", ""),
+            model=normalize_model_name(_get("TSPI_LIVE_MODEL", DEFAULT_LIVE_MODEL), with_models_prefix=True),
+            fallback_model=normalize_model_name(
+                _get("TSPI_LIVE_FALLBACK_MODEL", DEFAULT_LIVE_FALLBACK_MODEL),
+                with_models_prefix=True,
+            ),
+            response_modalities=mods,
+            voice_name=_get("TSPI_LIVE_VOICE", "Aoede"),
+            idle_timeout_sec=_float("TSPI_LIVE_IDLE_TIMEOUT_SEC", 60.0, 5.0, 600.0),
+            farewell_timeout_sec=_float("TSPI_LIVE_FAREWELL_TIMEOUT_SEC", 12.0, 2.0, 60.0),
+        )
+
+
+@dataclass(frozen=True)
+class SlowBrainConfig:
+    """Configuration for the persistent direct-HTTP Helium slow-brain planner."""
+
+    base_url: str = DEFAULT_SLOW_BASE_URL
+    api_key: str = field(default="", repr=False)
+    model_low: str = DEFAULT_SLOW_MODEL_LOW
+    model_medium: str = DEFAULT_SLOW_MODEL_MEDIUM
+    request_timeout_sec: float = 45.0
+    max_steps: int = 12
+    max_inline_image_bytes: int = 98304
+    screenshot_max_width: int = 540
+    temperature: float = 0.2
+
+    def require_api_key(self) -> str:
+        if not self.api_key.strip():
+            raise AuthConfigError(
+                "Missing GEMINI_API_KEY / TSPI_SLOW_API_KEY (configure ~/.gemini/antigravity-cli/.env or env var)."
+            )
+        return self.api_key.strip()
+
+    def model_for_complexity(self, complexity: str = "normal") -> str:
+        low = (complexity or "normal").strip().lower()
+        target = self.model_medium if low in ("complex", "high", "medium", "deep") else self.model_low
+        return normalize_model_name(target, with_models_prefix=False)
+
+    def as_safe_dict(self) -> dict[str, Any]:
+        return {
+            "base_url": self.base_url,
+            "api_key": redact_secret(self.api_key),
+            "model_low": self.model_low,
+            "model_medium": self.model_medium,
+            "request_timeout_sec": self.request_timeout_sec,
+            "max_steps": self.max_steps,
+            "max_inline_image_bytes": self.max_inline_image_bytes,
+            "screenshot_max_width": self.screenshot_max_width,
+        }
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        env_file: str | Path | None = None,
+        environ: Mapping[str, str] | None = None,
+    ) -> "SlowBrainConfig":
+        src_env = os.environ if environ is None else environ
+        file_path = Path(env_file) if env_file is not None else Path(
+            src_env.get("TSPI_SLOW_ENV_FILE", str(DEFAULT_AGY_ENV_PATH))
+        )
+        file_vals = parse_env_file(file_path)
+
+        def _get_any(*keys: str, default: str = "") -> str:
+            for k in keys:
+                val = src_env.get(k)
+                if val is not None and val.strip():
+                    return val.strip()
+            for k in keys:
+                val = file_vals.get(k)
+                if val is not None and val.strip():
+                    return val.strip()
+            return default
+
+        # Prefer explicit TSPI_SLOW_BASE_URL, else direct https://api.aiourstory.top (avoids extra local shim hop)
+        explicit_base = _get_any("TSPI_SLOW_BASE_URL", default="")
+        base_url = explicit_base or DEFAULT_SLOW_BASE_URL
+        api_key = _get_any("TSPI_SLOW_API_KEY", "GEMINI_API_KEY", default="")
+
+        return cls(
+            base_url=base_url.rstrip("/"),
+            api_key=api_key,
+            model_low=normalize_model_name(
+                _get_any("TSPI_SLOW_MODEL_LOW", default=DEFAULT_SLOW_MODEL_LOW),
+                with_models_prefix=False,
+            ),
+            model_medium=normalize_model_name(
+                _get_any("TSPI_SLOW_MODEL_MEDIUM", default=DEFAULT_SLOW_MODEL_MEDIUM),
+                with_models_prefix=False,
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class AudioConfig:
+    """Audio I/O configuration (16kHz PCM16 capture, 24kHz PCM16 playback)."""
+
+    backend: str = "pipewire"  # pipewire | alsa | wav | null
+    input_sample_rate: int = DEFAULT_INPUT_SAMPLE_RATE
+    output_sample_rate: int = DEFAULT_OUTPUT_SAMPLE_RATE
+    channels: int = 1
+    frame_ms: int = DEFAULT_FRAME_MS
+    capture_device: str | None = None
+    playback_device: str | None = None
+    max_playback_queue_chunks: int = 256
+
+    @property
+    def input_frame_bytes(self) -> int:
+        return int(self.input_sample_rate * self.channels * 2 * (self.frame_ms / 1000.0))
+
+
+@dataclass(frozen=True)
+class UIBusConfig:
+    """Local UI Event Bus configuration for future 3.1-inch MIPI display & local clients."""
+
+    enabled: bool = True
+    unix_socket_path: str | None = None
+    tcp_host: str = "127.0.0.1"
+    tcp_port: int | None = None  # None = disabled, 0 = ephemeral OS port
+    ws_host: str = "127.0.0.1"
+    ws_port: int | None = None  # None = disabled, 0 = ephemeral OS port
+    max_clients: int = 16
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    """Top-level configuration bundle for `DualBrainOrchestrator`."""
+
+    live: LiveConfig = field(default_factory=LiveConfig)
+    slow_brain: SlowBrainConfig = field(default_factory=SlowBrainConfig)
+    audio: AudioConfig = field(default_factory=AudioConfig)
+    ui_bus: UIBusConfig = field(default_factory=UIBusConfig)
+    phone_serial: str | None = None
+    enable_camera: bool = False
+    runtime_dir: str | None = None
+
+    def as_safe_dict(self) -> dict[str, Any]:
+        return {
+            "version": PACKAGE_VERSION,
+            "live": self.live.as_safe_dict(),
+            "slow_brain": self.slow_brain.as_safe_dict(),
+            "audio": {
+                "backend": self.audio.backend,
+                "input_sample_rate": self.audio.input_sample_rate,
+                "output_sample_rate": self.audio.output_sample_rate,
+                "frame_ms": self.audio.frame_ms,
+                "capture_device": self.audio.capture_device,
+                "playback_device": self.audio.playback_device,
+            },
+            "ui_bus": {
+                "enabled": self.ui_bus.enabled,
+                "unix_socket_path": self.ui_bus.unix_socket_path,
+                "tcp_port": self.ui_bus.tcp_port,
+                "ws_port": self.ui_bus.ws_port,
+            },
+            "phone_serial": self.phone_serial,
+            "enable_camera": self.enable_camera,
+        }
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        live_env_file: str | Path | None = None,
+        slow_env_file: str | Path | None = None,
+        environ: Mapping[str, str] | None = None,
+    ) -> "AppConfig":
+        src_env = os.environ if environ is None else environ
+        return cls(
+            live=LiveConfig.from_env(env_file=live_env_file, environ=src_env),
+            slow_brain=SlowBrainConfig.from_env(env_file=slow_env_file, environ=src_env),
+            phone_serial=src_env.get("TSPI_PHONE_SERIAL", "").strip() or None,
+        )
+
+
+def sanitize_mapping_for_log(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Recursively redact any keys that look like tokens, keys, passwords, or auth headers."""
+    out: dict[str, Any] = {}
+    for k, v in data.items():
+        ks = str(k)
+        if _SECRET_KEY_RE.search(ks):
+            out[ks] = redact_secret(str(v) if v is not None else "")
+        elif isinstance(v, Mapping):
+            out[ks] = sanitize_mapping_for_log(v)
+        else:
+            out[ks] = v
+    return out
