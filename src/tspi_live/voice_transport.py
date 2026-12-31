@@ -2,12 +2,14 @@
 
 Implements Google Gemini Multimodal Live API (`BidiGenerateContent` v1beta):
 - 16kHz PCM16 mono realtime audio input & 24kHz PCM16 mono audio output
+- Continuous event-driven `realtimeInput.video` (`image/jpeg`) live screen streaming
 - Input/output audio transcriptions
-- Asynchronous tool calling & `toolCallCancellation`
-- Instant barge-in (`serverContent.interrupted`)
+- Asynchronous `NON_BLOCKING` tool calling with `scheduling` (`SILENT` / `WHEN_IDLE` / `INTERRUPT`)
+  and automatic `1007` compatibility downgrade when an endpoint rejects advanced setup fields
+- `thinkingLevel` (`MINIMAL`/`LOW`), optional `mediaResolution`, `contextWindowCompression`,
+  and `sessionResumption` (`sessionResumptionUpdate` handle tracking + `goAway` reconnect)
+- Instant barge-in (`serverContent.interrupted`) and `toolCallCancellation`
 - Graceful self-hangup (`end_voice_session` toolResponse -> farewell audio -> turnComplete)
-- Explicit `responseModalities: ["AUDIO"]` compatibility for both `models/gemini-4-live`
-  and fallback `models/gemini-3.1-flash-live-preview`.
 """
 
 from __future__ import annotations
@@ -25,6 +27,28 @@ from .events import ToolCallItem, VoiceEvent
 from .exceptions import ProtocolError, TransportError
 from .ws_client import AsyncWebSocketClient
 
+VALID_TOOL_SCHEDULINGS: frozenset[str] = frozenset({"SILENT", "WHEN_IDLE", "INTERRUPT"})
+
+
+def _model_supports_thinking_level(model: str) -> bool:
+    """Return True for Gemini 4 Live models that accept `thinkingConfig.thinkingLevel`."""
+    low = (model or "").lower()
+    return "gemini-4" in low
+
+
+def _prepare_tool_declarations(
+    tool_declarations: Sequence[dict[str, Any]],
+    *,
+    include_non_blocking: bool,
+) -> list[dict[str, Any]]:
+    prepared: list[dict[str, Any]] = []
+    for raw in tool_declarations:
+        decl = dict(raw)
+        if not include_non_blocking and str(decl.get("behavior") or "").upper() == "NON_BLOCKING":
+            decl.pop("behavior", None)
+        prepared.append(decl)
+    return prepared
+
 
 def build_live_setup_payload(
     config: LiveConfig,
@@ -32,6 +56,12 @@ def build_live_setup_payload(
     model: str | None = None,
     system_instruction: str | None = None,
     tool_declarations: Sequence[dict[str, Any]] | None = None,
+    resumption_handle: str | None = None,
+    include_non_blocking: bool | None = None,
+    include_thinking: bool = True,
+    include_media_resolution: bool = True,
+    include_resumption: bool = True,
+    include_compression: bool = True,
 ) -> dict[str, Any]:
     """Build the initial `BidiGenerateContentSetup` payload."""
     eff_model = normalize_model_name(model or config.model, with_models_prefix=True)
@@ -48,6 +78,10 @@ def build_live_setup_payload(
                 }
             }
         }
+    if include_thinking and config.thinking_level and _model_supports_thinking_level(eff_model):
+        gen_cfg["thinkingConfig"] = {"thinkingLevel": str(config.thinking_level).upper()}
+    if include_media_resolution and config.media_resolution:
+        gen_cfg["mediaResolution"] = str(config.media_resolution).upper()
 
     setup: dict[str, Any] = {
         "model": eff_model,
@@ -59,12 +93,22 @@ def build_live_setup_payload(
         setup["systemInstruction"] = {"parts": [{"text": sys_text}]}
 
     if tool_declarations:
-        setup["tools"] = [{"functionDeclarations": list(tool_declarations)}]
+        use_nb = config.enable_non_blocking_tools if include_non_blocking is None else bool(include_non_blocking)
+        setup["tools"] = [
+            {"functionDeclarations": _prepare_tool_declarations(tool_declarations, include_non_blocking=use_nb)}
+        ]
 
     if config.enable_input_transcription:
         setup["inputAudioTranscription"] = {}
     if config.enable_output_transcription:
         setup["outputAudioTranscription"] = {}
+
+    if include_compression and config.enable_context_compression:
+        setup["contextWindowCompression"] = {"slidingWindow": {}}
+
+    if include_resumption and config.enable_session_resumption:
+        clean_handle = (resumption_handle or "").strip()
+        setup["sessionResumption"] = {"handle": clean_handle} if clean_handle else {}
 
     return {"setup": setup}
 
@@ -175,6 +219,20 @@ def parse_live_server_message(msg: dict[str, Any]) -> list[VoiceEvent]:
             if ids:
                 events.append(VoiceEvent(kind="tool_call_cancellation", cancelled_ids=ids, timestamp=now))
 
+    sru = msg.get("sessionResumptionUpdate")
+    if isinstance(sru, dict):
+        new_handle = str(sru.get("newHandle") or "").strip()
+        events.append(
+            VoiceEvent(
+                kind="session_resumption_update",
+                detail={
+                    "handle": new_handle,
+                    "resumable": bool(sru.get("resumable", False)),
+                },
+                timestamp=now,
+            )
+        )
+
     if "goAway" in msg and isinstance(msg["goAway"], dict):
         events.append(VoiceEvent(kind="go_away", detail=dict(msg["goAway"]), timestamp=now))
 
@@ -189,7 +247,7 @@ def parse_live_server_message(msg: dict[str, Any]) -> list[VoiceEvent]:
 
 
 class VoiceTransport(abc.ABC):
-    """Abstract full-duplex voice frontend transport."""
+    """Abstract full-duplex voice & live-vision frontend transport."""
 
     @property
     @abc.abstractmethod
@@ -199,12 +257,21 @@ class VoiceTransport(abc.ABC):
     @abc.abstractmethod
     def active_model(self) -> str: ...
 
+    @property
+    def latest_resumption_handle(self) -> str | None:
+        return None
+
+    @property
+    def non_blocking_supported(self) -> bool:
+        return True
+
     @abc.abstractmethod
     async def connect(
         self,
         *,
         system_instruction: str | None = None,
         tool_declarations: Sequence[dict[str, Any]] | None = None,
+        resumption_handle: str | None = None,
     ) -> None: ...
 
     @abc.abstractmethod
@@ -212,6 +279,10 @@ class VoiceTransport(abc.ABC):
 
     @abc.abstractmethod
     async def send_audio_stream_end(self) -> None: ...
+
+    async def send_video_jpeg(self, jpeg_bytes: bytes, *, mime_type: str = "image/jpeg") -> None:
+        """Stream a live video frame (JPEG) into the multimodal session (optional no-op default)."""
+        return None
 
     @abc.abstractmethod
     async def send_text_turn(self, text: str, *, role: str = "user", end_of_turn: bool = True) -> None: ...
@@ -224,6 +295,13 @@ class VoiceTransport(abc.ABC):
 
     @abc.abstractmethod
     async def close(self) -> None: ...
+
+
+def _is_protocol_1007_error(exc: Exception) -> bool:
+    details = getattr(exc, "details", None)
+    if isinstance(details, dict) and details.get("close_code") == 1007:
+        return True
+    return "code=1007" in str(exc)
 
 
 class GeminiLiveClient(VoiceTransport):
@@ -243,7 +321,10 @@ class GeminiLiveClient(VoiceTransport):
         self._active_model: str = config.model
         self._buffered_events: list[VoiceEvent] = []
         self._connected_at: float = 0.0
+        self._latest_resumption_handle: str | None = None
+        self._non_blocking_supported: bool = bool(config.enable_non_blocking_tools)
         self.setup_elapsed_ms: float = 0.0
+        self.compat_downgraded: bool = False
 
     @property
     def is_connected(self) -> bool:
@@ -253,6 +334,20 @@ class GeminiLiveClient(VoiceTransport):
     def active_model(self) -> str:
         return self._active_model
 
+    @property
+    def latest_resumption_handle(self) -> str | None:
+        return self._latest_resumption_handle
+
+    @property
+    def non_blocking_supported(self) -> bool:
+        return self._non_blocking_supported
+
+    def _track_resumption_event(self, ev: VoiceEvent) -> None:
+        if ev.kind == "session_resumption_update":
+            handle = str(ev.detail.get("handle") or "").strip()
+            if handle and ev.detail.get("resumable", False):
+                self._latest_resumption_handle = handle
+
     async def _connect_single(
         self,
         *,
@@ -261,6 +356,8 @@ class GeminiLiveClient(VoiceTransport):
         token: str,
         system_instruction: str | None,
         tool_declarations: Sequence[dict[str, Any]] | None,
+        resumption_handle: str | None = None,
+        compat_mode: bool = False,
     ) -> None:
         t0 = time.perf_counter()
         ws = AsyncWebSocketClient(
@@ -274,48 +371,61 @@ class GeminiLiveClient(VoiceTransport):
         self._ws = ws
         self._buffered_events.clear()
 
-        setup_payload = build_live_setup_payload(
-            self.config,
-            model=model,
-            system_instruction=system_instruction,
-            tool_declarations=tool_declarations,
-        )
-        await ws.send_json(setup_payload)
+        try:
+            use_nb = False if compat_mode else self.config.enable_non_blocking_tools
+            setup_payload = build_live_setup_payload(
+                self.config,
+                model=model,
+                system_instruction=system_instruction,
+                tool_declarations=tool_declarations,
+                resumption_handle=None if compat_mode else resumption_handle,
+                include_non_blocking=use_nb,
+                include_thinking=not compat_mode,
+                include_media_resolution=not compat_mode,
+                include_resumption=not compat_mode,
+                include_compression=not compat_mode,
+            )
+            await ws.send_json(setup_payload)
 
-        deadline = time.monotonic() + self.config.setup_timeout_sec
-        while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                await ws.abort()
+            deadline = time.monotonic() + self.config.setup_timeout_sec
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TransportError(f"Timed out waiting for Gemini Live setupComplete ({model})")
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=rem)
+                except asyncio.TimeoutError as exc:
+                    raise TransportError(f"Timed out waiting for Gemini Live setupComplete ({model})") from exc
+                if raw is None:
+                    code = ws.close_code
+                    reason = ws.close_reason
+                    raise TransportError(
+                        f"Gemini Live closed during setup ({model}): code={code} reason={reason!r}",
+                        details={"close_code": code, "close_reason": reason},
+                    )
+                parsed = self._decode_raw_message(raw)
+                evts = parse_live_server_message(parsed)
+                saw_complete = False
+                for ev in evts:
+                    self._track_resumption_event(ev)
+                    if ev.kind == "error":
+                        raise ProtocolError(f"Gemini Live setup error ({model}): {ev.text}", details=ev.detail)
+                    if ev.kind == "setup_complete":
+                        saw_complete = True
+                    else:
+                        self._buffered_events.append(ev)
+                if saw_complete:
+                    self._active_model = normalize_model_name(model, with_models_prefix=True)
+                    self._connected_at = time.monotonic()
+                    self._non_blocking_supported = bool(use_nb)
+                    self.compat_downgraded = bool(compat_mode)
+                    self.setup_elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    return
+        except BaseException:
+            if self._ws is ws:
                 self._ws = None
-                raise TransportError(f"Timed out waiting for Gemini Live setupComplete ({model})")
-            raw = await asyncio.wait_for(ws.recv(), timeout=rem)
-            if raw is None:
-                code = ws.close_code
-                reason = ws.close_reason
-                await ws.abort()
-                self._ws = None
-                raise TransportError(
-                    f"Gemini Live closed during setup ({model}): code={code} reason={reason!r}",
-                    details={"close_code": code, "close_reason": reason},
-                )
-            parsed = self._decode_raw_message(raw)
-            evts = parse_live_server_message(parsed)
-            saw_complete = False
-            for ev in evts:
-                if ev.kind == "error":
-                    await ws.abort()
-                    self._ws = None
-                    raise ProtocolError(f"Gemini Live setup error ({model}): {ev.text}", details=ev.detail)
-                if ev.kind == "setup_complete":
-                    saw_complete = True
-                else:
-                    self._buffered_events.append(ev)
-            if saw_complete:
-                self._active_model = normalize_model_name(model, with_models_prefix=True)
-                self._connected_at = time.monotonic()
-                self.setup_elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                return
+            await ws.abort()
+            raise
 
     @staticmethod
     def _decode_raw_message(raw: str | bytes) -> dict[str, Any]:
@@ -328,33 +438,86 @@ class GeminiLiveClient(VoiceTransport):
             raise ProtocolError(f"Expected JSON object from Gemini Live, got {type(obj).__name__}")
         return obj
 
+    async def _connect_with_compat(
+        self,
+        *,
+        ws_url: str,
+        model: str,
+        token: str,
+        system_instruction: str | None,
+        tool_declarations: Sequence[dict[str, Any]] | None,
+        resumption_handle: str | None,
+    ) -> None:
+        try:
+            await self._connect_single(
+                ws_url=ws_url,
+                model=model,
+                token=token,
+                system_instruction=system_instruction,
+                tool_declarations=tool_declarations,
+                resumption_handle=resumption_handle,
+                compat_mode=False,
+            )
+            return
+        except Exception as exc:
+            # First retry without stale resumption handle (preserving NON_BLOCKING & compression)
+            if resumption_handle:
+                try:
+                    await self._connect_single(
+                        ws_url=ws_url,
+                        model=model,
+                        token=token,
+                        system_instruction=system_instruction,
+                        tool_declarations=tool_declarations,
+                        resumption_handle=None,
+                        compat_mode=False,
+                    )
+                    return
+                except Exception as exc2:
+                    exc = exc2
+            if not _is_protocol_1007_error(exc):
+                raise
+            # 1007 Invalid Argument: cleanly downgrade advanced setup fields (blocking compat mode)
+            await self._connect_single(
+                ws_url=ws_url,
+                model=model,
+                token=token,
+                system_instruction=system_instruction,
+                tool_declarations=tool_declarations,
+                resumption_handle=None,
+                compat_mode=True,
+            )
+
     async def connect(
         self,
         *,
         system_instruction: str | None = None,
         tool_declarations: Sequence[dict[str, Any]] | None = None,
+        resumption_handle: str | None = None,
     ) -> None:
         token = self.config.require_token()
         primary = self.config.model
         fallback = self.config.fallback_model
 
         try:
-            await self._connect_single(
+            await self._connect_with_compat(
                 ws_url=self.config.ws_url,
                 model=primary,
                 token=token,
                 system_instruction=system_instruction,
                 tool_declarations=tool_declarations,
+                resumption_handle=resumption_handle,
             )
         except Exception:
             if not self._allow_fallback or not fallback or fallback == primary:
                 raise
-            await self._connect_single(
+            await self._connect_with_compat(
                 ws_url=self.config.ws_url,
                 model=fallback,
                 token=token,
                 system_instruction=system_instruction,
                 tool_declarations=tool_declarations,
+                resumption_handle=None,
             )
 
     async def send_audio_pcm16(self, pcm_16k: bytes) -> None:
@@ -378,6 +541,24 @@ class GeminiLiveClient(VoiceTransport):
         if self._ws is None or not self._ws.is_open:
             return
         await self._ws.send_json({"realtimeInput": {"audioStreamEnd": True}})
+
+    async def send_video_jpeg(self, jpeg_bytes: bytes, *, mime_type: str = "image/jpeg") -> None:
+        """Stream a live JPEG frame into `realtimeInput.video`."""
+        if not jpeg_bytes:
+            return
+        if self._ws is None or not self._ws.is_open:
+            raise TransportError("GeminiLiveClient is not connected")
+        b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+        await self._ws.send_json(
+            {
+                "realtimeInput": {
+                    "video": {
+                        "data": b64,
+                        "mimeType": mime_type or "image/jpeg",
+                    }
+                }
+            }
+        )
 
     async def send_text_turn(self, text: str, *, role: str = "user", end_of_turn: bool = True) -> None:
         if self._ws is None or not self._ws.is_open:
@@ -404,13 +585,16 @@ class GeminiLiveClient(VoiceTransport):
             payload = item.get("response")
             if not isinstance(payload, dict):
                 payload = {"result": payload}
-            normalized.append(
-                {
-                    "id": str(item["id"]),
-                    "name": str(item["name"]),
-                    "response": payload,
-                }
-            )
+            entry: dict[str, Any] = {
+                "id": str(item["id"]),
+                "name": str(item["name"]),
+                "response": payload,
+            }
+            if self._non_blocking_supported:
+                sched = str(item.get("scheduling") or "").strip().upper()
+                if sched in VALID_TOOL_SCHEDULINGS:
+                    entry["scheduling"] = sched
+            normalized.append(entry)
         await self._ws.send_json({"toolResponse": {"functionResponses": normalized}})
 
     async def events(self) -> AsyncIterator[VoiceEvent]:
@@ -433,6 +617,7 @@ class GeminiLiveClient(VoiceTransport):
             try:
                 parsed = self._decode_raw_message(raw)
                 for ev in parse_live_server_message(parsed):
+                    self._track_resumption_event(ev)
                     yield ev
             except ProtocolError as exc:
                 yield VoiceEvent(kind="error", text=str(exc))

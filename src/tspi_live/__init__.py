@@ -20,6 +20,7 @@ from .config import (
     PACKAGE_VERSION,
     SlowBrainConfig,
     UIBusConfig,
+    VisionConfig,
     parse_env_file,
     redact_secret,
     sanitize_mapping_for_log,
@@ -34,10 +35,23 @@ from .exceptions import (
     SlowBrainError,
     TransportError,
 )
-from .orchestrator import DualBrainOrchestrator, LIVE_VOICE_SYSTEM_INSTRUCTION, build_fast_brain_tool_declarations
+from .orchestrator import (
+    DIRECT_HAND_EYE_TOOLS,
+    DualBrainOrchestrator,
+    LIVE_VOICE_SYSTEM_INSTRUCTION,
+    build_fast_brain_tool_declarations,
+)
 from .phone_bridge import PhoneBridge, SLOW_BRAIN_TOOL_DECLARATIONS
 from .slow_brain import HeliumSlowBrain, KeepAliveGeminiHttpClient, SlowBrainResult
 from .ui_bus import LocalUIEventBus
+from .vision_stream import (
+    PhoneScreenSource,
+    PhoneScreenStreamer,
+    VideoFrame,
+    VideoSource,
+    VideoSourceMux,
+    render_som_and_click_echo,
+)
 from .voice_transport import GeminiLiveClient, VoiceTransport, build_live_setup_payload, parse_live_server_message
 from .wakeword import (
     EnergyVadDetector,
@@ -58,6 +72,7 @@ __all__ = [
     "LiveConfig",
     "SlowBrainConfig",
     "AudioConfig",
+    "VisionConfig",
     "UIBusConfig",
     "parse_env_file",
     "redact_secret",
@@ -102,6 +117,13 @@ __all__ = [
     "KeepAliveGeminiHttpClient",
     "SlowBrainResult",
     "LocalUIEventBus",
+    "VideoFrame",
+    "VideoSource",
+    "VideoSourceMux",
+    "PhoneScreenSource",
+    "PhoneScreenStreamer",
+    "render_som_and_click_echo",
+    "DIRECT_HAND_EYE_TOOLS",
     "DualBrainOrchestrator",
     "LIVE_VOICE_SYSTEM_INSTRUCTION",
     "build_fast_brain_tool_declarations",

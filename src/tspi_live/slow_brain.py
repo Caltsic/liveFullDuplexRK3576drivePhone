@@ -21,7 +21,7 @@ import socket
 import ssl
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -36,17 +36,19 @@ from .phone_bridge import (
 )
 
 SLOW_BRAIN_SYSTEM_INSTRUCTION = (
-    "You are the Slow-Brain Android smartphone automation planner running on TaishanPi RK3576. "
-    "Control the connected physical Android phone strictly through the provided `phone_*` tools.\n"
+    "You are the unattended deep-task Android automation specialist running on TaishanPi RK3576. "
+    "Control the connected physical Android phone strictly through the provided `tspi_phone` v0.3.0 tools.\n"
     "Rules:\n"
-    "1) Prefer shortcuts first (`phone_app(action='launch'|'open_setting'|'open_url'|'open_search')`, "
-    "`phone_status(include_sysinfo=true)`) before taking screenshots.\n"
-    "2) Use `phone_observe` for compact #ref UI elements + JPEG preview, and tap/input by `ref` or locator "
-    "rather than raw coordinates whenever possible.\n"
-    "3) Pass Chinese/Unicode text directly to `phone_input`.\n"
-    "4) Keep multi-step loops efficient and verify goal completion before returning a concise Chinese spoken summary "
-    "(1-2 sentences, plain speech, no markdown bullets).\n"
-    "5) Never attempt to bypass payment, password, or sensitive-screen confirmations."
+    "1) UI-tree first: call `phone_observe(include_screenshot=false)` by default; only request "
+    "`include_screenshot=true` or `phone_observe_roi` when `ui.sparse == true`, `ui.text_omitted == true`, "
+    "or visual inspection (images/charts/prices) is required.\n"
+    "2) Use high-leverage shortcuts and batch primitives first: `phone_app(action='open_deeplink'|'open_setting'|'launch')`, "
+    "`phone_scroll_find`, `phone_collect_list`, and `phone_plan` (2-3 deterministic steps) instead of slow one-by-one loops.\n"
+    "3) Attach `observe_after='diff'` to mutating actions (`phone_tap`, `phone_swipe`, `phone_input`, `phone_app`) and "
+    "pass `expected_epoch` on `#ref` taps to save turns and reject stale targets.\n"
+    "4) Pass Chinese/Unicode text directly to `phone_input`.\n"
+    "5) Verify goal completion before returning a concise Chinese spoken summary (1-2 sentences, plain speech, no markdown).\n"
+    "6) Never attempt to bypass payment, password, or sensitive-screen confirmations."
 )
 
 
@@ -432,11 +434,27 @@ class HeliumSlowBrain:
                     )
                 except Exception as exc:
                     if is_guard_blocked_exception(exc):
+                        resume_calls_copy = [dict(c) for c in calls]
+                        replay_fn_args = dict(fn_args)
+                        if use_tok is None:
+                            replay_fn_args.pop("_resume_step_index", None)
+                            replay_fn_args.pop("_resume_tap_kwargs", None)
+                            resume_calls_copy[idx] = {**call, "args": replay_fn_args}
+                        if fn_name == "phone_plan":
+                            conf_dict = getattr(exc, "confirmation", {}) or {}
+                            if isinstance(conf_dict, dict) and conf_dict.get("failed_step_index") is not None:
+                                replay_fn_args["_resume_step_index"] = int(conf_dict["failed_step_index"])
+                            resume_calls_copy[idx] = {**call, "args": replay_fn_args}
+                        elif fn_name == "phone_scroll_find":
+                            resume_tap_kw = getattr(exc, "_tspi_live_resume_tap_kwargs", None)
+                            if isinstance(resume_tap_kw, dict) and resume_tap_kw:
+                                replay_fn_args["_resume_tap_kwargs"] = dict(resume_tap_kw)
+                                resume_calls_copy[idx] = {**call, "args": replay_fn_args}
                         pending = self.phone.register_guard_block(
                             exc,
                             source="slow_brain",
                             replay_kind=fn_name,
-                            replay_args=fn_args,
+                            replay_args=replay_fn_args,
                             task_id=task_id,
                             goal=goal,
                         )
@@ -445,7 +463,7 @@ class HeliumSlowBrain:
                             goal=goal,
                             model=model,
                             contents=contents,
-                            pending_calls=calls,
+                            pending_calls=resume_calls_copy,
                             blocked_call_index=idx,
                             completed_response_parts=resp_parts,
                             steps_done=steps,

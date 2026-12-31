@@ -263,3 +263,126 @@ def test_slow_brain_preempts_inflight_http_request_immediately() -> None:
         bridge.close()
     finally:
         srv.stop()
+
+
+def test_slow_brain_plan_and_scroll_find_guard_resume_regressions() -> None:
+    """Regression for H2: phone_plan resumes from failed_step_index without re-running prior steps, and phone_scroll_find resumes tap without re-scrolling."""
+
+    class _PlanScrollCtrl(_MockPhoneController):
+        def __init__(self) -> None:
+            super().__init__()
+            self.plan_runs: list[list[dict[str, Any]]] = []
+            self.scroll_calls: list[dict[str, Any]] = []
+            self.tap_calls: list[dict[str, Any]] = []
+
+        def run_plan(self, steps: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+            self.plan_runs.append(list(steps))
+            if len(self.plan_runs) == 1:
+                raise _GuardErr(
+                    {
+                        "confirm_token": "plan_tok_1",
+                        "action_summary": "plan:step1:tap",
+                        "reasons": ["sensitive_keyword:付款"],
+                        "risk_level": "critical",
+                        "expires_in_sec": 60.0,
+                        "failed_step_index": 1,
+                        "completed_steps": 1,
+                    }
+                )
+            return {"ok": True, "completed_steps": len(steps)}
+
+        def scroll_find(self, **kwargs: Any) -> dict[str, Any]:
+            self.scroll_calls.append(dict(kwargs))
+            return {"ok": True, "found": True, "ui_epoch": 5, "element": {"ref": 9, "text": "确认支付"}}
+
+        def tap(self, **kwargs: Any) -> dict[str, Any]:
+            self.tap_calls.append(dict(kwargs))
+            tok = kwargs.get("confirm_token")
+            if kwargs.get("text") == "付款" and tok != "plan_tok_1":
+                raise _GuardErr({"confirm_token": "plan_tok_1", "action_summary": "tap:付款", "reasons": ["pay"], "risk_level": "critical", "expires_in_sec": 60.0})
+            if kwargs.get("ref") == 9 and tok != "scroll_tok_9":
+                raise _GuardErr({"confirm_token": "scroll_tok_9", "action_summary": "tap:ref:9", "reasons": ["pay"], "risk_level": "critical", "expires_in_sec": 60.0})
+            return {"ok": True, "action": "tap", "x": 500, "y": 1000}
+
+    responses = [
+        # 1) phone_plan with 3 steps -> blocks at step 1
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {
+                                "functionCall": {
+                                    "id": "p1",
+                                    "name": "phone_plan",
+                                    "args": {
+                                        "steps": [
+                                            {"op": "key", "key": "home"},
+                                            {"op": "tap", "text": "付款"},
+                                            {"op": "key", "key": "back"},
+                                        ]
+                                    },
+                                }
+                            }
+                        ],
+                    }
+                }
+            ]
+        },
+        # 2) phone_scroll_find(tap_on_found=True) -> finds ref 9, tap blocks
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {
+                                "functionCall": {
+                                    "id": "sf1",
+                                    "name": "phone_scroll_find",
+                                    "args": {"text": "确认支付", "tap_on_found": True},
+                                }
+                            }
+                        ],
+                    }
+                }
+            ]
+        },
+        # 3) Done
+        {"candidates": [{"content": {"role": "model", "parts": [{"text": "两步敏感操作均已完成。"}]}}]},
+    ]
+
+    srv = _KeepAliveMockServer(responses).start()
+    try:
+        ctrl = _PlanScrollCtrl()
+        bridge = PhoneBridge(controller=ctrl, fastpath=_MockFastPath())
+        cfg = SlowBrainConfig(base_url=f"http://127.0.0.1:{srv.port}", api_key="test-key")
+        brain = HeliumSlowBrain(cfg, bridge)
+
+        # Block 1: phone_plan step 1
+        r1 = asyncio.run(brain.run_task("执行计划并滚动点击"))
+        assert r1.status == "need_confirm"
+        assert r1.confirmation is not None and r1.confirmation.confirm_token == "plan_tok_1"
+
+        # Approve plan_tok_1 -> replays step 1 with token, runs tail step 2 ONLY, then calls scroll_find and blocks on ref=9!
+        p1 = bridge.consume_confirmation("plan_tok_1")
+        r2 = asyncio.run(brain.resume_after_confirmation(p1.confirm_token))
+        assert r2.status == "need_confirm"
+        assert r2.confirmation is not None and r2.confirmation.confirm_token == "scroll_tok_9"
+        assert ctrl.plan_runs[-1] == [{"op": "key", "key": "back"}]  # step 0 NEVER re-ran!
+        assert len(ctrl.scroll_calls) == 1
+
+        # Approve scroll_tok_9 -> replays ONLY ctrl.tap(ref=9, expected_epoch=5, confirm_token="scroll_tok_9") with ZERO re-scroll!
+        p2 = bridge.consume_confirmation("scroll_tok_9")
+        r3 = asyncio.run(brain.resume_after_confirmation(p2.confirm_token))
+        assert r3.status == "completed"
+        assert len(ctrl.scroll_calls) == 1  # ZERO re-scroll!
+        assert ctrl.tap_calls[-1]["ref"] == 9
+        assert ctrl.tap_calls[-1]["expected_epoch"] == 5
+        assert ctrl.tap_calls[-1]["confirm_token"] == "scroll_tok_9"
+
+        brain.close()
+        bridge.close()
+    finally:
+        srv.stop()

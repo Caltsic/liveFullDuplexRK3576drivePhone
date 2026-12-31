@@ -6,11 +6,12 @@ import asyncio
 from typing import Any, AsyncIterator, Sequence
 
 from tspi_live.audio_io import NullAudioIO
-from tspi_live.config import AppConfig, AudioConfig, LiveConfig, SlowBrainConfig, UIBusConfig
-from tspi_live.events import AssistantState, PendingConfirmation, ToolCallItem, UIEvent, VoiceEvent
+from tspi_live.config import AppConfig, AudioConfig, LiveConfig, SlowBrainConfig, UIBusConfig, VisionConfig
+from tspi_live.events import AssistantState, ToolCallItem, UIEvent, VoiceEvent
 from tspi_live.orchestrator import DualBrainOrchestrator
 from tspi_live.phone_bridge import PhoneBridge
 from tspi_live.slow_brain import HeliumSlowBrain, SlowBrainResult
+from tspi_live.vision_stream import PhoneScreenStreamer, VideoFrame, VideoSource, VideoSourceMux
 from tspi_live.voice_transport import VoiceTransport
 
 
@@ -22,8 +23,10 @@ class FakeVoiceTransport(VoiceTransport):
         self._queue: asyncio.Queue[VoiceEvent | None] = asyncio.Queue()
         self.sent_text_turns: list[str] = []
         self.sent_tool_responses: list[list[dict[str, Any]]] = []
+        self.sent_video_frames: list[bytes] = []
         self.sent_audio_bytes: int = 0
         self.close_called: int = 0
+        self.connect_resumption_handles: list[str | None] = []
 
     @property
     def is_connected(self) -> bool:
@@ -38,14 +41,19 @@ class FakeVoiceTransport(VoiceTransport):
         *,
         system_instruction: str | None = None,
         tool_declarations: Sequence[dict[str, Any]] | None = None,
+        resumption_handle: str | None = None,
     ) -> None:
         self._connected = True
+        self.connect_resumption_handles.append(resumption_handle)
 
     async def send_audio_pcm16(self, pcm_16k: bytes) -> None:
         self.sent_audio_bytes += len(pcm_16k)
 
     async def send_audio_stream_end(self) -> None:
         return None
+
+    async def send_video_jpeg(self, jpeg_bytes: bytes, *, mime_type: str = "image/jpeg") -> None:
+        self.sent_video_frames.append(jpeg_bytes)
 
     async def send_text_turn(self, text: str, *, role: str = "user", end_of_turn: bool = True) -> None:
         self.sent_text_turns.append(text)
@@ -109,6 +117,69 @@ class FakePhoneCtrl:
                 return {"battery_level": 88, "wifi_enabled": True}
 
         return _Sys()
+
+    def tap(self, **kwargs: Any) -> dict[str, Any]:
+        if kwargs.get("ref") == 404:
+            class _Stale(RuntimeError):
+                code = "stale_element"
+
+            raise _Stale("stale ref #404")
+        if kwargs.get("text") == "立刻付款" and kwargs.get("confirm_token") != "tok_dir_99":
+            class _Guard(RuntimeError):
+                code = "confirmation_required"
+                confirmation = {
+                    "confirm_token": "tok_dir_99",
+                    "action_summary": "tap:text:立刻付款",
+                    "reasons": ["sensitive_keyword:立刻付款"],
+                    "risk_level": "critical",
+                    "expires_in_sec": 60.0,
+                    "screen_context": {"package": "com.eg.android.AlipayGphone"},
+                }
+
+            raise _Guard("blocked direct payment")
+        return {"ok": True, "action": "tap", "point": [300, 600], "text": kwargs.get("text")}
+
+    def swipe(self, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": True, "action": "swipe", "direction": kwargs.get("direction")}
+
+    def scroll_find(self, **kwargs: Any) -> dict[str, Any]:
+        import time as _t
+
+        cancel_token = kwargs.get("cancel_token")
+        deadline = _t.monotonic() + 2.0
+        while _t.monotonic() < deadline:
+            if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
+                cancel_token.check()
+            _t.sleep(0.02)
+        return {"ok": True, "found": True, "text": kwargs.get("text")}
+
+
+class _FakeVideoSource(VideoSource):
+    def __init__(self) -> None:
+        self.seq = 0
+        self.echoes: list[tuple[int, int] | None] = []
+
+    @property
+    def name(self) -> str:
+        return "phone"
+
+    async def capture_frame(
+        self,
+        *,
+        annotate_som: bool = True,
+        click_echo_xy: tuple[int, int] | None = None,
+        fast_screenshot_only: bool = False,
+        cancel_token: Any | None = None,
+    ) -> VideoFrame | None:
+        self.seq += 1
+        self.echoes.append(click_echo_xy)
+        return VideoFrame(
+            jpeg_bytes=f"JPG_{self.seq}".encode("ascii"),
+            source_name="phone",
+            frame_hash=f"h_{self.seq}",
+            click_echo_xy=click_echo_xy,
+            ui_epoch=self.seq,
+        )
 
 
 class FakeSlowBrain(HeliumSlowBrain):
@@ -234,6 +305,10 @@ def test_orchestrator_l0_slow_brain_guard_barge_in_and_graceful_hangup() -> None
                 tool_calls=(ToolCallItem(call_id="c_pay", name="phone_run_task", args={"goal": "去支付宝确认支付"}),),
             )
         )
+        await asyncio.sleep(0.05)
+        # Live finishes acknowledging task start before queued background confirmation notice flushes
+        tr.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x02" * 20))
+        tr.push_event(VoiceEvent(kind="turn_complete"))
         await asyncio.sleep(0.1)
         assert orch.state == AssistantState.NEED_CONFIRM
         assert any("tok_pay_42" in t for t in tr.sent_text_turns)
@@ -251,6 +326,9 @@ def test_orchestrator_l0_slow_brain_guard_barge_in_and_graceful_hangup() -> None
                 ),
             )
         )
+        await asyncio.sleep(0.05)
+        tr.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x02" * 20))
+        tr.push_event(VoiceEvent(kind="turn_complete"))
         await asyncio.sleep(0.1)
         assert slow.resumed_tokens == ["tok_pay_42"]
         assert any("后台手机任务已完成" in t for t in tr.sent_text_turns)
@@ -303,5 +381,780 @@ def test_orchestrator_idle_timeout_returns_to_sleep_kws() -> None:
         assert orch.state == AssistantState.SLEEP_KWS
         assert orch.metrics["last_close_reason"] == "idle_timeout"
         await orch.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_orchestrator_direct_hand_eye_silent_stale_refresh_and_direct_guard() -> None:
+    async def _run() -> None:
+        tr = FakeVoiceTransport()
+        audio = NullAudioIO(record_playback=True)
+        bridge = PhoneBridge(controller=FakePhoneCtrl(), fastpath=FakeFastPath())
+        slow = FakeSlowBrain(bridge)
+        vsrc = _FakeVideoSource()
+        vcfg = VisionConfig(enabled=True, idle_fps=0.0, post_action_delay_sec=0.04, post_swipe_delay_sec=0.04)
+        mux = VideoSourceMux(vsrc)
+        streamer = PhoneScreenStreamer(mux, vcfg)
+        events: list[UIEvent] = []
+        cfg = AppConfig(
+            live=LiveConfig(token="fake", idle_timeout_sec=60.0),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="null"),
+            vision=vcfg,
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        orch = DualBrainOrchestrator(
+            cfg,
+            transport_factory=lambda: tr,
+            audio_io=audio,
+            phone_bridge=bridge,
+            slow_brain=slow,
+            video_mux=mux,
+            vision_streamer=streamer,
+            event_listener=events.append,
+        )
+        await orch.start()
+        await orch.open_session(start_capture=False, start_vision=True)
+        assert len(tr.sent_video_frames) == 1  # initial frame pushed on session start
+
+        # 1) Direct phone_tap -> executes immediately + schedules async Push-on-Change with click-echo
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_tap", name="phone_tap", args={"text": "蓝牙"}),),
+            )
+        )
+        await asyncio.sleep(0.10)
+        assert tr.sent_tool_responses[-1][0]["scheduling"] == "WHEN_IDLE"
+        assert tr.sent_tool_responses[-1][0]["response"]["ok"] is True
+        assert (300, 600) in vsrc.echoes
+        assert len(tr.sent_video_frames) >= 2
+
+        # 2) Silent rapid swipe -> scheduling=SILENT and does NOT arm _awaiting_tool_followup
+        tr.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x02" * 10))
+        tr.push_event(VoiceEvent(kind="turn_complete"))
+        await asyncio.sleep(0.03)
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_sw", name="phone_swipe", args={"direction": "down", "silent": True}),),
+            )
+        )
+        await asyncio.sleep(0.08)
+        assert tr.sent_tool_responses[-1][0]["scheduling"] == "SILENT"
+        assert orch._awaiting_tool_followup is False
+
+        # 3) StaleElementError -> immediately pushes refreshed frame before toolResponse
+        frames_before = len(tr.sent_video_frames)
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_stale", name="phone_tap", args={"ref": 404}),),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert tr.sent_tool_responses[-1][0]["response"]["refreshed_frame_pushed"] is True
+        assert len(tr.sent_video_frames) == frames_before + 1
+
+        # 4) Direct ActionGuard block -> pauses vision, NEED_CONFIRM, INTERRUPT -> approve replays & resumes vision
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_pay_dir", name="phone_tap", args={"text": "立刻付款"}),),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert orch.state == AssistantState.NEED_CONFIRM
+        assert streamer.is_paused is True
+        assert tr.sent_tool_responses[-1][0]["scheduling"] == "INTERRUPT"
+
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(
+                    ToolCallItem(
+                        call_id="c_ok_dir",
+                        name="phone_confirm_action",
+                        args={"decision": "approve", "confirm_token": "tok_dir_99"},
+                    ),
+                ),
+            )
+        )
+        await asyncio.sleep(0.08)
+        assert tr.sent_tool_responses[-1][0]["response"]["source"] == "direct"
+        assert tr.sent_tool_responses[-1][0]["response"]["result"]["ok"] is True
+        assert streamer.is_paused is False
+
+        await orch.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_orchestrator_sliding_transcript_stop_queued_notices_and_go_away_resumption() -> None:
+    async def _run() -> None:
+        transports: list[FakeVoiceTransport] = []
+
+        def _factory() -> FakeVoiceTransport:
+            t = FakeVoiceTransport()
+            transports.append(t)
+            return t
+
+        audio = NullAudioIO(record_playback=True)
+        bridge = PhoneBridge(controller=FakePhoneCtrl(), fastpath=FakeFastPath())
+        slow = FakeSlowBrain(bridge)
+        events: list[UIEvent] = []
+        cfg = AppConfig(
+            live=LiveConfig(token="fake", idle_timeout_sec=60.0, enable_session_resumption=True),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="null"),
+            vision=VisionConfig(enabled=False),
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        orch = DualBrainOrchestrator(
+            cfg,
+            transport_factory=_factory,
+            audio_io=audio,
+            phone_bridge=bridge,
+            slow_brain=slow,
+            event_listener=events.append,
+        )
+        await orch.start()
+        await orch.open_session(start_capture=False, start_vision=False)
+        tr1 = transports[0]
+
+        # 1) Sliding input_transcript stop phrase split across fragments ("别" + "动") interrupts active task
+        tok = bridge.tasks.begin_task("active_phone_work")
+        orch._direct_action_in_flight = True
+        tr1.push_event(VoiceEvent(kind="input_transcript", text="好了别", detail={"finished": False}))
+        await asyncio.sleep(0.02)
+        assert tok.is_cancelled is False
+        tr1.push_event(VoiceEvent(kind="input_transcript", text="动", detail={"finished": False}))
+        await asyncio.sleep(0.03)
+        assert tok.is_cancelled is True
+        orch._direct_action_in_flight = False
+
+        # 2) Background notice arriving during SPEAKING is queued, NOT sent mid-turn, then flushed on turn_complete
+        tr1.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x02" * 50))
+        await asyncio.sleep(0.03)
+        assert orch.state == AssistantState.SPEAKING
+        await orch._notify_live_background("[系统通知·后台任务完成] 测试结果")
+        assert len(tr1.sent_text_turns) == 0  # queued!
+
+        tr1.push_event(VoiceEvent(kind="turn_complete"))
+        await asyncio.sleep(0.04)
+        assert len(tr1.sent_text_turns) == 1
+        assert "测试结果" in tr1.sent_text_turns[0]
+
+        # 3) goAway triggers transparent reconnect with saved sessionResumption handle
+        tr1.push_event(
+            VoiceEvent(
+                kind="session_resumption_update",
+                detail={"handle": "resume_handle_777", "resumable": True},
+            )
+        )
+        tr1.push_event(VoiceEvent(kind="go_away", detail={"timeLeft": "30s"}))
+        await asyncio.sleep(0.08)
+        assert len(transports) == 2
+        assert transports[1].connect_resumption_handles == ["resume_handle_777"]
+        assert orch.is_session_active is True
+        assert orch.state != AssistantState.SLEEP_KWS
+        assert orch.metrics["resumptions_completed"] == 1
+        assert tr1.close_called >= 1
+
+        # 4) Slow direct hand-eye call (`phone_scroll_find`) does NOT block `_recv_loop`:
+        # `tool_call_cancellation` preempts it immediately and suppresses stale toolResponse!
+        tr2 = transports[1]
+        tr2.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_sf_slow", name="phone_scroll_find", args={"text": "电池"}),),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert orch._direct_action_in_flight is True
+        tr2.push_event(VoiceEvent(kind="tool_call_cancellation", cancelled_ids=("c_sf_slow",)))
+        await asyncio.sleep(0.10)
+        assert orch._direct_action_in_flight is False
+        assert not any(r["id"] == "c_sf_slow" for batch in tr2.sent_tool_responses for r in batch)
+
+        await orch.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_orchestrator_regressions_h2_h3_h5_m2_m3_m4() -> None:
+    """Regressions for H2 (batch short-circuit + re-block), H3 (interrupt/TTL vision resume), H5 (goAway failure teardown), M2 (model_speaking notice queue + extended speech flush), M3 (counter & subturn), M4 (stop-phrase negation)."""
+
+    class _CountingPhoneCtrl(FakePhoneCtrl):
+        def __init__(self) -> None:
+            self.taps: list[dict[str, Any]] = []
+            self.reblock_once = False
+
+        def tap(self, **kwargs: Any) -> dict[str, Any]:
+            self.taps.append(dict(kwargs))
+            if kwargs.get("text") == "二次校验":
+                if self.reblock_once and kwargs.get("confirm_token") == "tok_dir_1":
+                    self.reblock_once = False
+
+                    class _Guard2(RuntimeError):
+                        code = "confirmation_required"
+                        confirmation = {
+                            "confirm_token": "tok_dir_2",
+                            "action_summary": "tap:text:二次校验(step2)",
+                            "reasons": ["second_step"],
+                            "risk_level": "critical",
+                            "expires_in_sec": 60.0,
+                        }
+
+                    raise _Guard2("second guard")
+                if kwargs.get("confirm_token") not in ("tok_dir_1", "tok_dir_2"):
+                    class _Guard1(RuntimeError):
+                        code = "confirmation_required"
+                        confirmation = {
+                            "confirm_token": "tok_dir_1",
+                            "action_summary": "tap:text:二次校验",
+                            "reasons": ["first_step"],
+                            "risk_level": "critical",
+                            "expires_in_sec": 60.0,
+                        }
+
+                    raise _Guard1("first guard")
+                return {"ok": True, "action": "tap", "point": [100, 200], "text": kwargs.get("text")}
+            return super().tap(**kwargs)
+
+    async def _run() -> None:
+        # --- Part A: H2 (batch short-circuit + nested re-block), H3 (interrupt + TTL), M2, M3, M4 ---
+        tr = FakeVoiceTransport()
+        audio = NullAudioIO(record_playback=True)
+        ctrl = _CountingPhoneCtrl()
+        ctrl.reblock_once = True
+        bridge = PhoneBridge(controller=ctrl, fastpath=FakeFastPath())
+        slow = FakeSlowBrain(bridge)
+        vsrc = _FakeVideoSource()
+        vcfg = VisionConfig(enabled=True, idle_fps=0.0, post_action_delay_sec=0.03)
+        streamer = PhoneScreenStreamer(VideoSourceMux(vsrc), vcfg)
+        cfg = AppConfig(
+            live=LiveConfig(token="fake", idle_timeout_sec=60.0),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="null"),
+            vision=vcfg,
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        orch = DualBrainOrchestrator(
+            cfg,
+            transport_factory=lambda: tr,
+            audio_io=audio,
+            phone_bridge=bridge,
+            slow_brain=slow,
+            vision_streamer=streamer,
+        )
+        await orch.start()
+        await orch.open_session(start_capture=False, start_vision=True)
+
+        # H2: Multi-call batch [blocked_tap, innocent_tap] MUST short-circuit innocent_tap
+        # while still returning functionResponses for BOTH call_ids!
+        taps_before = len(ctrl.taps)
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(
+                    ToolCallItem(call_id="c_blk", name="phone_tap", args={"text": "二次校验"}),
+                    ToolCallItem(call_id="c_after", name="phone_tap", args={"text": "蓝牙"}),
+                ),
+            )
+        )
+        await asyncio.sleep(0.08)
+        assert len(ctrl.taps) == taps_before + 1  # second tap NEVER ran!
+        assert orch.state == AssistantState.NEED_CONFIRM
+        assert streamer.is_paused is True
+        batch_resp = tr.sent_tool_responses[-1]
+        assert [r["id"] for r in batch_resp] == ["c_blk", "c_after"]
+        assert batch_resp[0]["scheduling"] == "INTERRUPT"
+        assert batch_resp[1]["response"]["error"] == "aborted_pending_confirmation"
+
+        # H2: Approving tok_dir_1 triggers nested guard block (tok_dir_2) -> vision MUST stay paused & scheduling=INTERRUPT!
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(
+                    ToolCallItem(
+                        call_id="c_app1",
+                        name="phone_confirm_action",
+                        args={"decision": "approve", "confirm_token": "tok_dir_1"},
+                    ),
+                ),
+            )
+        )
+        await asyncio.sleep(0.08)
+        assert orch.state == AssistantState.NEED_CONFIRM
+        assert streamer.is_paused is True
+        assert tr.sent_tool_responses[-1][0]["response"]["need_confirm"] is True
+        assert tr.sent_tool_responses[-1][0]["scheduling"] == "INTERRUPT"
+
+        # H3: interrupt_all() MUST clear pending confirmation and resume paused vision!
+        await orch.interrupt_all(reason="test_cancel_confirm")
+        assert bridge.pending_confirmation is None
+        assert streamer.is_paused is False
+        assert orch.state == AssistantState.LISTENING
+
+        # H3: Expired NEED_CONFIRM TTL MUST resume vision and exit NEED_CONFIRM!
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_exp", name="phone_tap", args={"text": "立刻付款"}),),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert orch.state == AssistantState.NEED_CONFIRM and streamer.is_paused is True
+        # Force expiry of pending confirmation
+        from dataclasses import replace as _dc_replace
+
+        assert bridge._pending_confirmation is not None
+        bridge._pending_confirmation = _dc_replace(bridge._pending_confirmation, expires_at=0.0)
+        # Trigger watchdog check via short wait (loop polls every 1s)
+        await asyncio.sleep(1.15)
+        assert bridge.pending_confirmation is None
+        assert streamer.is_paused is False
+        assert orch.state == AssistantState.LISTENING
+
+        # M4: Negated/question stop phrases MUST NOT trigger interrupt; real stop phrases MUST!
+        tok = bridge.tasks.begin_task("m4_test")
+        orch._direct_action_in_flight = True
+        tr.push_event(VoiceEvent(kind="input_transcript", text="千万别停下", detail={"finished": True}))
+        await asyncio.sleep(0.03)
+        assert tok.is_cancelled is False
+        tr.push_event(VoiceEvent(kind="input_transcript", text="帮我看看怎么取消", detail={"finished": True}))
+        await asyncio.sleep(0.03)
+        assert tok.is_cancelled is False
+        tr.push_event(VoiceEvent(kind="input_transcript", text="好了，先停下", detail={"finished": True}))
+        await asyncio.sleep(0.03)
+        assert tok.is_cancelled is True
+        orch._direct_action_in_flight = False
+
+        # M2: Background notice arriving while _model_speaking=True MUST queue even if state became NEED_CONFIRM!
+        tr.sent_text_turns.clear()
+        tr.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x02" * 20))
+        await asyncio.sleep(0.03)
+        assert orch._model_speaking is True
+        await orch._set_state(AssistantState.NEED_CONFIRM, reason="sim_slow_confirm_mid_speech")
+        await orch._notify_live_background("[系统通知·需要用户二次确认] 测试排队")
+        assert len(tr.sent_text_turns) == 0  # queued because _model_speaking is True!
+        tr.push_event(VoiceEvent(kind="turn_complete"))
+        await asyncio.sleep(0.04)
+        assert len(tr.sent_text_turns) == 1
+        assert "测试排队" in tr.sent_text_turns[0]
+
+        # M3: NON_BLOCKING tool whose 0-audio sub-turn already arrived MUST NOT swallow the real turn_complete!
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_m3", name="phone_get_status", args={}),),
+            )
+        )
+        await asyncio.sleep(0.04)
+        # First turn_complete (0 audio) is suppressed as sub-turn; second turn_complete with audio finishes turn!
+        tr.push_event(VoiceEvent(kind="turn_complete"))
+        await asyncio.sleep(0.02)
+        tr.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x02\x03" * 20))
+        tr.push_event(VoiceEvent(kind="turn_complete"))
+        await asyncio.sleep(0.04)
+        assert orch._model_speaking is False
+        assert orch.state == AssistantState.LISTENING
+
+        await orch.shutdown()
+
+        # --- Part B: H5 (goAway reconnect failure after old transport died tears down cleanly, no zombie session!) ---
+        class _FailConnectTransport(FakeVoiceTransport):
+            async def connect(self, **kwargs: Any) -> None:
+                raise RuntimeError("upstream refused reconnect")
+
+        tr_live = FakeVoiceTransport()
+        call_n = 0
+
+        def _factory_fail() -> FakeVoiceTransport:
+            nonlocal call_n
+            call_n += 1
+            return tr_live if call_n == 1 else _FailConnectTransport()
+
+        orch2 = DualBrainOrchestrator(
+            AppConfig(
+                live=LiveConfig(token="fake", idle_timeout_sec=60.0, enable_session_resumption=True),
+                slow_brain=SlowBrainConfig(api_key="fake"),
+                audio=AudioConfig(backend="null"),
+                vision=VisionConfig(enabled=False),
+                ui_bus=UIBusConfig(enabled=False),
+            ),
+            transport_factory=_factory_fail,
+            audio_io=NullAudioIO(),
+            phone_bridge=PhoneBridge(controller=FakePhoneCtrl(), fastpath=FakeFastPath()),
+        )
+        await orch2.start()
+        await orch2.open_session(start_capture=False, start_vision=False)
+        tr_live.push_event(VoiceEvent(kind="session_resumption_update", detail={"handle": "h_fail", "resumable": True}))
+        tr_live.push_event(VoiceEvent(kind="go_away", detail={"timeLeft": "1s"}))
+        # Simulate old transport closing while reconnect fails
+        await tr_live.close()
+        await asyncio.sleep(0.12)
+        assert orch2.is_session_active is False
+        assert orch2.state == AssistantState.SLEEP_KWS
+        await orch2.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_orchestrator_r2_confirm_exception_and_l1_hardening() -> None:
+    """Regressions for R2-H1 (confirm replay exception must resume vision, restore state, and send toolResponse) and R2-L1 (awaiting_tool_followup gating + farewell interrupt)."""
+
+    class _ExplodingFastPath(FakeFastPath):
+        def execute(self, command: str, *, confirm_token: str | None = None, cancel_token: Any = None):
+            if command == "打开支付宝" and confirm_token is None:
+                class _G(RuntimeError):
+                    code = "confirmation_required"
+                    confirmation = {
+                        "confirm_token": "tok_fp_boom",
+                        "action_summary": "launch:alipay",
+                        "reasons": ["sensitive_package"],
+                        "risk_level": "high",
+                        "expires_in_sec": 60.0,
+                    }
+
+                raise _G("blocked fastpath")
+            if command == "打开支付宝" and confirm_token == "tok_fp_boom":
+                raise RuntimeError("adb disconnected during replay")
+            return super().execute(command, confirm_token=confirm_token, cancel_token=cancel_token)
+
+    async def _run() -> None:
+        tr = FakeVoiceTransport()
+        audio = NullAudioIO(record_playback=True)
+        bridge = PhoneBridge(controller=FakePhoneCtrl(), fastpath=_ExplodingFastPath())
+        vsrc = _FakeVideoSource()
+        vcfg = VisionConfig(enabled=True, idle_fps=0.0, post_action_delay_sec=0.03)
+        streamer = PhoneScreenStreamer(VideoSourceMux(vsrc), vcfg)
+        cfg = AppConfig(
+            live=LiveConfig(token="fake", idle_timeout_sec=60.0),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="null"),
+            vision=vcfg,
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        orch = DualBrainOrchestrator(
+            cfg,
+            transport_factory=lambda: tr,
+            audio_io=audio,
+            phone_bridge=bridge,
+            vision_streamer=streamer,
+        )
+        await orch.start()
+        await orch.open_session(start_capture=False, start_vision=True)
+
+        # R2-H1: Fastpath confirm replay raises RuntimeError -> MUST NOT drop toolResponse or wedge vision/state!
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_fp_blk", name="phone_quick_action", args={"command": "打开支付宝"}),),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert orch.state == AssistantState.NEED_CONFIRM
+        assert streamer.is_paused is True
+
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(
+                    ToolCallItem(
+                        call_id="c_fp_app",
+                        name="phone_confirm_action",
+                        args={"decision": "approve", "confirm_token": "tok_fp_boom"},
+                    ),
+                ),
+            )
+        )
+        await asyncio.sleep(0.08)
+        assert orch.state == AssistantState.LISTENING
+        assert streamer.is_paused is False
+        last_batch = tr.sent_tool_responses[-1]
+        assert last_batch[0]["id"] == "c_fp_app"
+        assert last_batch[0]["response"]["ok"] is False
+        assert last_batch[0]["response"]["decision"] == "approved_error"
+
+        # R2-L1 (2): Background notice queued while _awaiting_tool_followup is True, flushed on turn_complete
+        tr.sent_text_turns.clear()
+        orch._awaiting_tool_followup = True
+        await orch._notify_live_background("[系统通知] 等待工具回复期间排队")
+        assert len(tr.sent_text_turns) == 0
+        tr.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x02" * 10))
+        tr.push_event(VoiceEvent(kind="turn_complete"))
+        await asyncio.sleep(0.04)
+        assert len(tr.sent_text_turns) == 1
+        assert "等待工具回复期间排队" in tr.sent_text_turns[0]
+
+        # R2-L1 (4): interrupt_all() during farewell (_ending_session=True) MUST NOT unpause vision!
+        orch._ending_session = True
+        streamer.pause()
+        await orch.interrupt_all(reason="farewell_barge")
+        assert streamer.is_paused is True
+        orch._ending_session = False
+
+        await orch.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_orchestrator_reviewer2_regressions() -> None:
+    """Regressions for Reviewer 2 #3 (cancel direct tokens on close/shutdown), #4 (goAway during SPEAKING + lock-free connect), #6 (clear PendingConfirmation on close), #7 (approve failed replay ok/refresh + _slow_bg_call_id), #9 (no scheduling on aborted end_voice_session)."""
+
+    class _ProbeCtrl(FakePhoneCtrl):
+        def __init__(self) -> None:
+            self.seen_tokens: list[Any] = []
+            self.stale_on_replay = False
+
+        def scroll_find(self, **kwargs: Any) -> dict[str, Any]:
+            self.seen_tokens.append(kwargs.get("cancel_token"))
+            return super().scroll_find(**kwargs)
+
+        def tap(self, **kwargs: Any) -> dict[str, Any]:
+            if kwargs.get("text") == "立刻付款" and kwargs.get("confirm_token") == "tok_dir_99" and self.stale_on_replay:
+                class _Stale(RuntimeError):
+                    code = "stale_element"
+
+                raise _Stale("element vanished before approval")
+            return super().tap(**kwargs)
+
+    async def _run() -> None:
+        # --- Part 1: #3 (direct token cancel on close_session), #6 (PendingConfirmation cleared on close), #7 (stale replay ok=False + refresh), #9 (no scheduling on aborted end_voice_session) ---
+        tr = FakeVoiceTransport()
+        audio = NullAudioIO(record_playback=True)
+        ctrl = _ProbeCtrl()
+        ctrl.stale_on_replay = True
+        bridge = PhoneBridge(controller=ctrl, fastpath=FakeFastPath())
+        slow = FakeSlowBrain(bridge)
+        vsrc = _FakeVideoSource()
+        vcfg = VisionConfig(enabled=True, idle_fps=0.0, post_action_delay_sec=0.03)
+        streamer = PhoneScreenStreamer(VideoSourceMux(vsrc), vcfg)
+        cfg = AppConfig(
+            live=LiveConfig(token="fake", idle_timeout_sec=60.0, enable_session_resumption=True),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="null"),
+            vision=vcfg,
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        orch = DualBrainOrchestrator(
+            cfg,
+            transport_factory=lambda: tr,
+            audio_io=audio,
+            phone_bridge=bridge,
+            slow_brain=slow,
+            vision_streamer=streamer,
+        )
+        await orch.start()
+        await orch.open_session(start_capture=False, start_vision=True)
+
+        # #9 + #7: Batch [blocked tap, end_voice_session] -> end_voice_session aborted WITHOUT scheduling;
+        # then approving tok_dir_99 hits stale_element -> top-level ok=False AND refreshed frame pushed!
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(
+                    ToolCallItem(call_id="c_b1", name="phone_tap", args={"text": "立刻付款"}),
+                    ToolCallItem(call_id="c_end_skip", name="end_voice_session", args={"reason": "bye"}),
+                ),
+            )
+        )
+        await asyncio.sleep(0.08)
+        resp_batch = tr.sent_tool_responses[-1]
+        assert resp_batch[1]["id"] == "c_end_skip"
+        assert resp_batch[1]["response"]["error"] == "aborted_pending_confirmation"
+        assert "scheduling" not in resp_batch[1]
+
+        frames_before = len(tr.sent_video_frames)
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(
+                    ToolCallItem(
+                        call_id="c_app_stale",
+                        name="phone_confirm_action",
+                        args={"decision": "approve", "confirm_token": "tok_dir_99"},
+                    ),
+                ),
+            )
+        )
+        await asyncio.sleep(0.08)
+        app_resp = tr.sent_tool_responses[-1][0]["response"]
+        assert app_resp["ok"] is False
+        assert app_resp["result"]["needs_frame_refresh"] is True
+        assert app_resp["result"]["refreshed_frame_pushed"] is True
+        assert len(tr.sent_video_frames) == frames_before + 1
+
+        # #6: Session closed while in NEED_CONFIRM MUST clear PendingConfirmation so Session 2 stays LISTENING
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_b2", name="phone_tap", args={"text": "立刻付款"}),),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert bridge.pending_confirmation is not None
+        await orch.close_session(reason="ui_sleep")
+        assert bridge.pending_confirmation is None
+
+        # #3: In-flight direct scroll_find token MUST be cancelled on close_session()
+        tr_s2 = FakeVoiceTransport()
+        orch._transport_factory = lambda: tr_s2
+        await orch.open_session(start_capture=False, start_vision=False)
+        tr_s2.push_event(VoiceEvent(kind="turn_complete"))
+        await asyncio.sleep(0.03)
+        assert orch.state == AssistantState.LISTENING
+
+        tr_s2.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_sf_close", name="phone_scroll_find", args={"text": "电池"}),),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert len(ctrl.seen_tokens) == 1
+        tok_sf = ctrl.seen_tokens[0]
+        assert tok_sf.is_cancelled is False
+        await orch.close_session(reason="user_sleep")
+        assert tok_sf.is_cancelled is True
+        await orch.shutdown()
+
+        # --- Part 2: #4a (goAway during SPEAKING transitions out of SPEAKING & flushes queued bg notice!) ---
+        transports: list[FakeVoiceTransport] = []
+
+        def _f_goaway() -> FakeVoiceTransport:
+            t = FakeVoiceTransport()
+            transports.append(t)
+            return t
+
+        audio2 = NullAudioIO(record_playback=True)
+        orch2 = DualBrainOrchestrator(
+            AppConfig(
+                live=LiveConfig(token="fake", idle_timeout_sec=60.0, enable_session_resumption=True),
+                slow_brain=SlowBrainConfig(api_key="fake"),
+                audio=AudioConfig(backend="null"),
+                vision=VisionConfig(enabled=False),
+                ui_bus=UIBusConfig(enabled=False),
+            ),
+            transport_factory=_f_goaway,
+            audio_io=audio2,
+            phone_bridge=PhoneBridge(controller=FakePhoneCtrl(), fastpath=FakeFastPath()),
+        )
+        await orch2.start()
+        await orch2.open_session(start_capture=False, start_vision=False)
+        tr1 = transports[0]
+        tr1.push_event(VoiceEvent(kind="session_resumption_update", detail={"handle": "h_speak", "resumable": True}))
+        tr1.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x02" * 50))
+        await asyncio.sleep(0.04)
+        assert orch2.state == AssistantState.SPEAKING
+        await orch2._notify_live_background("[系统通知·后台任务完成] 说话中途重连")
+        assert len(tr1.sent_text_turns) == 0
+
+        tr1.push_event(VoiceEvent(kind="go_away", detail={"timeLeft": "5s"}))
+        await asyncio.sleep(0.10)
+        assert len(transports) == 2
+        assert orch2.state == AssistantState.LISTENING
+        assert orch2.metrics["resumptions_completed"] == 1
+        assert audio2.flushed_count >= 1
+        assert len(transports[1].sent_text_turns) == 1
+        assert "说话中途重连" in transports[1].sent_text_turns[0]
+        await orch2.shutdown()
+
+        # --- Part 3: #4b (close_session while goAway connect() is slow MUST NOT block on _session_lock or spawn zombies!) ---
+        connect_started = asyncio.Event()
+        release_connect = asyncio.Event()
+
+        class _SlowReconnectTransport(FakeVoiceTransport):
+            async def connect(self, **kwargs: Any) -> None:
+                connect_started.set()
+                await release_connect.wait()
+                await super().connect(**kwargs)
+
+        t_init = FakeVoiceTransport()
+        t_slow = _SlowReconnectTransport()
+        seq_n = 0
+
+        def _f_slow() -> FakeVoiceTransport:
+            nonlocal seq_n
+            seq_n += 1
+            return t_init if seq_n == 1 else t_slow
+
+        orch3 = DualBrainOrchestrator(
+            AppConfig(
+                live=LiveConfig(token="fake", idle_timeout_sec=60.0, enable_session_resumption=True),
+                slow_brain=SlowBrainConfig(api_key="fake"),
+                audio=AudioConfig(backend="null"),
+                vision=VisionConfig(enabled=False),
+                ui_bus=UIBusConfig(enabled=False),
+            ),
+            transport_factory=_f_slow,
+            audio_io=NullAudioIO(),
+            phone_bridge=PhoneBridge(controller=FakePhoneCtrl(), fastpath=FakeFastPath()),
+        )
+        await orch3.start()
+        await orch3.open_session(start_capture=False, start_vision=False)
+        t_init.push_event(VoiceEvent(kind="session_resumption_update", detail={"handle": "h_slow", "resumable": True}))
+        t_init.push_event(VoiceEvent(kind="go_away", detail={"timeLeft": "5s"}))
+        await asyncio.wait_for(connect_started.wait(), timeout=1.0)
+        # close_session MUST complete promptly without waiting for release_connect!
+        await asyncio.wait_for(orch3.close_session(reason="fast_close_during_goaway"), timeout=1.0)
+        release_connect.set()
+        await asyncio.sleep(0.05)
+        assert orch3.is_session_active is False
+        assert orch3.state == AssistantState.SLEEP_KWS
+        await orch3.shutdown()
+
+        # --- Part 4: end_voice_session racing with in-flight goAway connect MUST close stale new_transport (zero socket leak!) ---
+        connect_started4 = asyncio.Event()
+        release_connect4 = asyncio.Event()
+
+        class _SlowReconnectTransport4(FakeVoiceTransport):
+            async def connect(self, **kwargs: Any) -> None:
+                connect_started4.set()
+                await release_connect4.wait()
+                await super().connect(**kwargs)
+
+        t_init4 = FakeVoiceTransport()
+        t_stale4 = _SlowReconnectTransport4()
+        seq4 = 0
+
+        def _f_slow4() -> FakeVoiceTransport:
+            nonlocal seq4
+            seq4 += 1
+            return t_init4 if seq4 == 1 else t_stale4
+
+        orch4 = DualBrainOrchestrator(
+            AppConfig(
+                live=LiveConfig(token="fake", idle_timeout_sec=60.0, enable_session_resumption=True),
+                slow_brain=SlowBrainConfig(api_key="fake"),
+                audio=AudioConfig(backend="null"),
+                vision=VisionConfig(enabled=False),
+                ui_bus=UIBusConfig(enabled=False),
+            ),
+            transport_factory=_f_slow4,
+            audio_io=NullAudioIO(),
+            phone_bridge=PhoneBridge(controller=FakePhoneCtrl(), fastpath=FakeFastPath()),
+        )
+        await orch4.start()
+        await orch4.open_session(start_capture=False, start_vision=False)
+        t_init4.push_event(VoiceEvent(kind="session_resumption_update", detail={"handle": "h_end_race", "resumable": True}))
+        t_init4.push_event(VoiceEvent(kind="go_away", detail={"timeLeft": "5s"}))
+        await asyncio.wait_for(connect_started4.wait(), timeout=1.0)
+        # end_voice_session arrives while connect() is in flight -> sets _ending_session = True
+        t_init4.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_end_race", name="end_voice_session", args={"reason": "bye"}),),
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert orch4._ending_session is True
+        release_connect4.set()
+        await asyncio.sleep(0.08)
+        assert t_stale4.close_called >= 1
+        assert t_stale4.is_connected is False
+        await orch4.shutdown()
 
     asyncio.run(_run())

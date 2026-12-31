@@ -25,4 +25,5 @@ tspi-live = "tspi_live.cli:main"
 where = ["src"]
 
 [tool.pytest.ini_options]
+pythonpath = ["src"]
 testpaths = ["tests"]

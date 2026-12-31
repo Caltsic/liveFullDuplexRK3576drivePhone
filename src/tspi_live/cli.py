@@ -11,7 +11,7 @@ import signal
 import sys
 import time
 import urllib.request
-from pathlib import Path
+from dataclasses import replace
 from typing import Any
 
 from .audio_io import NullAudioIO, WavFileAudioIO, generate_sine_pcm16, write_pcm16_to_wav
@@ -107,25 +107,19 @@ async def _run_text_session(args: argparse.Namespace) -> int:
     cfg = AppConfig.from_env(live_env_file=args.live_env, slow_env_file=args.slow_env)
     live_cfg = cfg.live
     if args.model:
-        from dataclasses import replace
-
         live_cfg = replace(live_cfg, model=args.model)
     if args.idle_timeout is not None:
-        from dataclasses import replace
-
         live_cfg = replace(live_cfg, idle_timeout_sec=args.idle_timeout)
     if args.modalities:
-        from dataclasses import replace
-
         mods = tuple(m.strip().upper() for m in args.modalities.split(",") if m.strip())
         live_cfg = replace(live_cfg, response_modalities=mods)
 
-    from dataclasses import replace
-
+    vision_cfg = replace(cfg.vision, enabled=bool(args.vision))
     cfg = replace(
         cfg,
         live=live_cfg,
         audio=AudioConfig(backend="null"),
+        vision=vision_cfg,
         ui_bus=UIBusConfig(enabled=not args.no_ui_bus),
     )
 
@@ -143,13 +137,13 @@ async def _run_text_session(args: argparse.Namespace) -> int:
                 print(f"[{d.get('role')}] {d.get('text')}", flush=True)
             elif ev.type == "assistant_text":
                 print(f"[assistant-text] {d.get('text')}", flush=True)
-            elif ev.type in ("tool_call", "phone_task", "confirm_required", "session_closed", "session_error"):
+            elif ev.type in ("tool_call", "phone_task", "confirm_required", "vision_frame", "vision_suppressed", "session_resumed", "session_closed", "session_error"):
                 print(f"[{ev.type}] {json.dumps(d, ensure_ascii=False)}", flush=True)
 
     orch = DualBrainOrchestrator(cfg, audio_io=audio, event_listener=_on_event)
     await orch.start()
     try:
-        await orch.open_session(start_capture=False)
+        await orch.open_session(start_capture=False, start_vision=bool(args.vision))
         if args.prompt:
             prompts = list(args.prompt)
             for idx, prompt in enumerate(prompts):
@@ -201,6 +195,7 @@ async def _run_text_session(args: argparse.Namespace) -> int:
                         "ok": True,
                         "model": orch._transport.active_model if orch._transport else cfg.live.model,
                         "metrics": orch.metrics,
+                        "vision": orch.vision.metrics,
                         "output_wav": str(args.output_wav) if args.output_wav else None,
                     }
                 )
@@ -212,8 +207,6 @@ async def _run_text_session(args: argparse.Namespace) -> int:
 
 async def _run_wav_test(args: argparse.Namespace) -> int:
     cfg = AppConfig.from_env(live_env_file=args.live_env, slow_env_file=args.slow_env)
-    from dataclasses import replace
-
     live_cfg = cfg.live
     if args.model:
         live_cfg = replace(live_cfg, model=args.model)
@@ -221,6 +214,7 @@ async def _run_wav_test(args: argparse.Namespace) -> int:
         cfg,
         live=live_cfg,
         audio=AudioConfig(backend="wav"),
+        vision=replace(cfg.vision, enabled=bool(args.vision)),
         ui_bus=UIBusConfig(enabled=False),
     )
 
@@ -283,8 +277,6 @@ async def _run_slow_brain(args: argparse.Namespace) -> int:
 
 async def _run_daemon(args: argparse.Namespace) -> int:
     cfg = AppConfig.from_env(live_env_file=args.live_env, slow_env_file=args.slow_env)
-    from dataclasses import replace
-
     audio_cfg = AudioConfig(
         backend=args.audio_backend,
         capture_device=args.capture_device,
@@ -298,7 +290,8 @@ async def _run_daemon(args: argparse.Namespace) -> int:
     live_cfg = replace(cfg.live, idle_timeout_sec=args.idle_timeout)
     if args.model:
         live_cfg = replace(live_cfg, model=args.model)
-    cfg = replace(cfg, live=live_cfg, audio=audio_cfg, ui_bus=bus_cfg)
+    vision_cfg = cfg.vision if args.vision is None else replace(cfg.vision, enabled=bool(args.vision))
+    cfg = replace(cfg, live=live_cfg, audio=audio_cfg, vision=vision_cfg, ui_bus=bus_cfg)
 
     stop_evt = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -314,7 +307,18 @@ async def _run_daemon(args: argparse.Namespace) -> int:
 
     def _on_event(ev: UIEvent) -> None:
         d = ev.as_dict()
-        if ev.type in ("state_changed", "transcript", "tool_call", "phone_task", "confirm_required", "session_closed", "session_error"):
+        if ev.type in (
+            "state_changed",
+            "transcript",
+            "tool_call",
+            "phone_task",
+            "confirm_required",
+            "vision_frame",
+            "vision_suppressed",
+            "session_resumed",
+            "session_closed",
+            "session_error",
+        ):
             print(json.dumps(d, ensure_ascii=False), flush=True)
 
     orch = DualBrainOrchestrator(cfg, event_listener=_on_event)
@@ -349,6 +353,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_txt.add_argument("--settle-sec", type=float, default=0.5)
     p_txt.add_argument("--idle-timeout", type=float, default=None)
     p_txt.add_argument("--wait-close", action="store_true", help="Wait for graceful end_voice_session disconnect after last prompt")
+    p_txt.add_argument("--vision", dest="vision", action="store_true", default=False, help="Enable live phone vision stream")
+    p_txt.add_argument("--no-vision", dest="vision", action="store_false", help="Disable live phone vision stream")
     p_txt.add_argument("--no-ui-bus", action="store_true")
     p_txt.add_argument("--json", action="store_true")
 
@@ -356,6 +362,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_wav.add_argument("--input-wav", default=None, help="Input WAV path (synthesizes test tone if omitted)")
     p_wav.add_argument("--output-wav", default=None, help="Output 24kHz WAV path")
     p_wav.add_argument("--model", default=None)
+    p_wav.add_argument("--vision", dest="vision", action="store_true", default=False, help="Enable live phone vision stream")
+    p_wav.add_argument("--no-vision", dest="vision", action="store_false")
     p_wav.add_argument("--burst", action="store_true", help="Send frames without realtime pacing")
     p_wav.add_argument("--trailing-silence", type=float, default=1.2)
     p_wav.add_argument("--timeout", type=float, default=25.0)
@@ -372,6 +380,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--ui-ws-port", type=int, default=0, help="Optional localhost WebSocket port for UI clients")
     p_run.add_argument("--idle-timeout", type=float, default=60.0)
     p_run.add_argument("--model", default=None)
+    p_run.add_argument("--vision", dest="vision", action="store_true", default=None, help="Force-enable adaptive live vision stream (default: env/on)")
+    p_run.add_argument("--no-vision", dest="vision", action="store_false", help="Disable live vision stream")
     p_run.add_argument("--auto-wake", action="store_true", help="Connect Live session immediately on startup")
 
     return p

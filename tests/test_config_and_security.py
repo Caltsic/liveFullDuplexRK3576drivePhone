@@ -89,3 +89,36 @@ def test_model_normalization_and_log_sanitization() -> None:
     assert sanitized["X-TSPI-Token"] == redact_secret("abc123")
     assert sanitized["nested"]["x-goog-api-key"] == redact_secret("xyz789")
     assert sanitized["nested"]["model"] == "gemini-4-live"
+
+
+def test_vision_config_loads_from_live_env_file(tmp_path: Path) -> None:
+    """Regression for M5: VisionConfig.from_env reads TSPI_VISION_* from the live env file."""
+    live_env = tmp_path / "live.env"
+    live_env.write_text(
+        "TSPI_LIVE_TOKEN=tok-env-test\n"
+        "TSPI_VISION_ENABLED=0\n"
+        "TSPI_VISION_ACTIVE_FPS=2.5\n"
+        "TSPI_VISION_IDLE_FPS=0.5\n"
+        "TSPI_VISION_SOM=false\n"
+        "TSPI_VISION_CLICK_ECHO=0\n",
+        encoding="utf-8",
+    )
+    slow_env = tmp_path / "slow.env"
+    slow_env.write_text("GEMINI_API_KEY=key-env-test\n", encoding="utf-8")
+
+    cfg = AppConfig.from_env(live_env_file=live_env, slow_env_file=slow_env, environ={})
+    assert cfg.vision.enabled is False
+    assert cfg.vision.active_fps == 2.5
+    assert cfg.vision.idle_fps == 0.5
+    assert cfg.vision.enable_som_overlay is False
+    assert cfg.vision.enable_click_echo is False
+
+
+def test_cli_run_vision_flag_preserves_env_default() -> None:
+    """Regression for Reviewer 2 #10: `tspi-live run` without --vision/--no-vision does not override TSPI_VISION_ENABLED=0."""
+    from tspi_live.cli import build_parser
+
+    p = build_parser()
+    assert p.parse_args(["run"]).vision is None
+    assert p.parse_args(["run", "--no-vision"]).vision is False
+    assert p.parse_args(["run", "--vision"]).vision is True

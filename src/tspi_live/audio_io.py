@@ -12,11 +12,9 @@ from __future__ import annotations
 import abc
 import array
 import asyncio
-import io
 import math
 import os
 import shutil
-import struct
 import subprocess
 import sys
 import wave
@@ -368,7 +366,8 @@ class _SubprocessAudioIO(AudioIO):
                     break
                 yield chunk
         finally:
-            self._capture_proc = None
+            if self._capture_proc is proc:
+                self._capture_proc = None
             await _terminate_process(proc)
 
     async def _ensure_player(self) -> None:

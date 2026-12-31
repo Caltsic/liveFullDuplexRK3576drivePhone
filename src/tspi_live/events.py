@@ -35,7 +35,8 @@ class VoiceEvent:
     kind: str
     # setup_complete | audio | text | input_transcript | output_transcript |
     # interrupted | turn_complete | generation_complete | tool_call |
-    # tool_call_cancellation | go_away | usage | closed | error
+    # tool_call_cancellation | session_resumption_update | go_away | usage |
+    # closed | error
     audio_pcm24k: bytes = b""
     text: str = ""
     tool_calls: tuple[ToolCallItem, ...] = ()
