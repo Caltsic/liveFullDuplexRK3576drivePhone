@@ -434,11 +434,23 @@ class HeliumSlowBrain:
                     )
                 except Exception as exc:
                     if is_guard_blocked_exception(exc):
+                        resume_calls_copy = [dict(c) for c in calls]
+                        replay_fn_args = dict(fn_args)
+                        if fn_name == "phone_plan":
+                            conf_dict = getattr(exc, "confirmation", {}) or {}
+                            if isinstance(conf_dict, dict) and conf_dict.get("failed_step_index") is not None:
+                                replay_fn_args["_resume_step_index"] = int(conf_dict["failed_step_index"])
+                            resume_calls_copy[idx] = {**call, "args": replay_fn_args}
+                        elif fn_name == "phone_scroll_find":
+                            resume_tap_kw = getattr(exc, "_tspi_live_resume_tap_kwargs", None)
+                            if isinstance(resume_tap_kw, dict) and resume_tap_kw:
+                                replay_fn_args["_resume_tap_kwargs"] = dict(resume_tap_kw)
+                                resume_calls_copy[idx] = {**call, "args": replay_fn_args}
                         pending = self.phone.register_guard_block(
                             exc,
                             source="slow_brain",
                             replay_kind=fn_name,
-                            replay_args=fn_args,
+                            replay_args=replay_fn_args,
                             task_id=task_id,
                             goal=goal,
                         )
@@ -447,7 +459,7 @@ class HeliumSlowBrain:
                             goal=goal,
                             model=model,
                             contents=contents,
-                            pending_calls=calls,
+                            pending_calls=resume_calls_copy,
                             blocked_call_index=idx,
                             completed_response_parts=resp_parts,
                             steps_done=steps,

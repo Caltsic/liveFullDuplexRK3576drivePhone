@@ -319,7 +319,141 @@ def _extract_tap_xy(res: Any) -> tuple[int, int] | None:
             return (int(round(float(res["x"]))), int(round(float(res["y"]))))
         except (TypeError, ValueError):
             pass
+    tap_res = res.get("tap_result")
+    if isinstance(tap_res, dict):
+        return _extract_tap_xy(tap_res)
     return None
+
+
+def _coerce_optional_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val)
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return int(float(s))
+
+
+def _execute_single_plan_step_with_token(
+    ctrl: Any,
+    step: dict[str, Any],
+    *,
+    confirm_token: str,
+    cancel_token: Any | None,
+    observe_after: str,
+    settle_sec: float,
+) -> dict[str, Any]:
+    """Replay exactly ONE blocked `phone_plan` step using its single-action primitive + `confirm_token`."""
+    op = str(step.get("op") or "").strip().lower()
+    post_kw: dict[str, Any] = {}
+    if observe_after and observe_after != "none":
+        post_kw["observe_after"] = observe_after
+        post_kw["settle_sec"] = settle_sec
+
+    if op == "tap":
+        return ctrl.tap(
+            x=step.get("x"),
+            y=step.get("y"),
+            ref=_coerce_optional_int(step.get("ref")),
+            text=step.get("text"),
+            desc=step.get("desc"),
+            res_id=step.get("res_id"),
+            exact=bool(step.get("exact", False)),
+            normalized=bool(step.get("normalized", False)),
+            long_press_ms=int(step.get("long_press_ms") or 0),
+            confirm_token=confirm_token,
+            cancel_token=cancel_token,
+            **post_kw,
+        )
+    if op == "double_tap":
+        return ctrl.double_tap(
+            x=step.get("x"),
+            y=step.get("y"),
+            ref=_coerce_optional_int(step.get("ref")),
+            text=step.get("text"),
+            desc=step.get("desc"),
+            res_id=step.get("res_id"),
+            exact=bool(step.get("exact", False)),
+            normalized=bool(step.get("normalized", False)),
+            interval_ms=int(step.get("interval_ms") or 80),
+            confirm_token=confirm_token,
+            cancel_token=cancel_token,
+            **post_kw,
+        )
+    if op == "swipe":
+        return ctrl.swipe(
+            direction=step.get("direction"),
+            x1=step.get("x1"),
+            y1=step.get("y1"),
+            x2=step.get("x2"),
+            y2=step.get("y2"),
+            normalized=bool(step.get("normalized", False)),
+            distance_ratio=float(step.get("distance_ratio") or 0.55),
+            duration_ms=int(step.get("duration_ms") or 280),
+            confirm_token=confirm_token,
+            cancel_token=cancel_token,
+            **post_kw,
+        )
+    if op == "input":
+        return ctrl.input_text(
+            str(step.get("text", "")),
+            ref=_coerce_optional_int(step.get("ref")),
+            locator_text=step.get("locator_text"),
+            desc=step.get("desc"),
+            res_id=step.get("res_id"),
+            strategy=str(step.get("strategy") or "auto"),
+            clear_first=bool(step.get("clear_first", False)),
+            submit=bool(step.get("submit", False)),
+            confirm_token=confirm_token,
+            cancel_token=cancel_token,
+            **post_kw,
+        )
+    if op == "key":
+        return ctrl.key(
+            step["key"],
+            long_press=bool(step.get("long_press", False)),
+            confirm_token=confirm_token,
+            cancel_token=cancel_token,
+            **post_kw,
+        )
+    if op == "launch":
+        return ctrl.launch_app(
+            str(step["app"]),
+            confirm_token=confirm_token,
+            cancel_token=cancel_token,
+            **post_kw,
+        )
+    if op == "open_deeplink":
+        return ctrl.open_deeplink(
+            str(step["app"]),
+            str(step["route"]),
+            step.get("params") if isinstance(step.get("params"), dict) else None,
+            confirm_token=confirm_token,
+            cancel_token=cancel_token,
+            **post_kw,
+        )
+    if op == "open_setting":
+        return ctrl.open_setting(
+            str(step["setting"]),
+            package=step.get("package"),
+            confirm_token=confirm_token,
+            cancel_token=cancel_token,
+            **post_kw,
+        )
+    if op == "open_search":
+        return ctrl.open_global_search(
+            confirm_token=confirm_token,
+            cancel_token=cancel_token,
+            **post_kw,
+        )
+    raise ValueError(f"Cannot replay blocked phone_plan step op={op!r} with confirm_token")
 
 
 def _optional_post_observe_kwargs(args: dict[str, Any]) -> dict[str, Any]:
@@ -637,13 +771,24 @@ class PhoneBridge:
             st = ctrl.state(cancel_token=cancel_token) if hasattr(ctrl, "state") else None
             pkg = str(getattr(st, "package", "") or "")
             act = str(getattr(st, "activity", "") or "")
-            if bool(getattr(st, "flag_secure", False)):
+            flag_secure = bool(getattr(st, "flag_secure", False))
+            has_password = False
+            if not flag_secure and hasattr(ctrl, "ime_state"):
+                try:
+                    ime = ctrl.ime_state(cancel_token=cancel_token)
+                    has_password = bool(getattr(ime, "is_password", False))
+                except Exception as exc:
+                    if is_task_cancelled_exception(exc):
+                        raise
+                    # Fail closed on privacy check failure
+                    has_password = True
+            if flag_secure or has_password:
                 return {
                     "jpeg_bytes": b"",
                     "package": pkg,
                     "activity": act,
-                    "flag_secure": True,
-                    "has_password": False,
+                    "flag_secure": flag_secure,
+                    "has_password": has_password,
                     "ui_epoch": getattr(ctrl, "ui_epoch", None),
                     "capture_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 }
@@ -693,7 +838,16 @@ class PhoneBridge:
             try:
                 has_password = bool(ui.has_password_field())
             except Exception:
-                has_password = False
+                # Fail closed on privacy check failure
+                has_password = True
+        elif ui is None and not flag_secure and hasattr(ctrl, "ime_state"):
+            try:
+                ime = ctrl.ime_state(cancel_token=cancel_token)
+                has_password = bool(getattr(ime, "is_password", False))
+            except Exception as exc:
+                if is_task_cancelled_exception(exc):
+                    raise
+                has_password = True
 
         ui_epoch = getattr(ui, "ui_epoch", None) if ui is not None else getattr(ctrl, "ui_epoch", None)
         if flag_secure or has_password:
@@ -815,7 +969,9 @@ class PhoneBridge:
         """
         ctrl, _ = self._ensure_ready()
         a = dict(args or {})
-        eff_token = confirm_token if confirm_token is not None else a.get("confirm_token")
+        # Security invariant (H1): NEVER accept confirm_token from model-supplied args!
+        a.pop("confirm_token", None)
+        eff_token = confirm_token
         t0 = time.perf_counter()
 
         try:
@@ -823,7 +979,8 @@ class PhoneBridge:
                 txt = str(a["text"]).strip() if a.get("text") else None
                 desc = str(a["desc"]).strip() if a.get("desc") else None
                 res_id = str(a["res_id"]).strip() if a.get("res_id") else None
-                ref = int(a["ref"]) if a.get("ref") is not None else None
+                ref = _coerce_optional_int(a.get("ref"))
+                expected_epoch = _coerce_optional_int(a.get("expected_epoch"))
                 x_val = float(a["x"]) if a.get("x") is not None else None
                 y_val = float(a["y"]) if a.get("y") is not None else None
                 exact = bool(a.get("exact", False))
@@ -852,11 +1009,17 @@ class PhoneBridge:
                         res = _do_tap(text=txt, desc=desc, res_id=res_id, exact=exact)
                     except Exception as exc:
                         if is_stale_or_missing_element_exception(exc) and ref is not None:
-                            res = _do_tap(ref=ref)
+                            ref_kw: dict[str, Any] = {"ref": ref}
+                            if expected_epoch is not None:
+                                ref_kw["expected_epoch"] = expected_epoch
+                            res = _do_tap(**ref_kw)
                         else:
                             raise
                 elif ref is not None:
-                    res = _do_tap(ref=ref)
+                    ref_kw = {"ref": ref}
+                    if expected_epoch is not None:
+                        ref_kw["expected_epoch"] = expected_epoch
+                    res = _do_tap(**ref_kw)
                 elif x_val is not None and y_val is not None:
                     norm = a.get("normalized")
                     if norm is None:
@@ -986,21 +1149,91 @@ class PhoneBridge:
                 return out
 
             if name == "phone_scroll_find":
-                res = ctrl.scroll_find(
-                    text=a.get("text"),
-                    desc=a.get("desc"),
-                    res_id=a.get("res_id"),
-                    exact=bool(a.get("exact", False)),
-                    direction=str(a.get("direction") or "down"),
-                    max_swipes=int(a.get("max_swipes") if a.get("max_swipes") is not None else 6),
-                    distance_ratio=float(a.get("distance_ratio") or 0.48),
-                    duration_ms=int(a.get("duration_ms") or 500),
-                    settle_sec=float(a.get("settle_sec") or 0.3),
-                    tap_on_found=bool(a.get("tap_on_found", False)),
-                    cancel_token=cancel_token,
-                )
+                want_tap = bool(a.get("tap_on_found", False))
+                try:
+                    res = ctrl.scroll_find(
+                        text=a.get("text"),
+                        desc=a.get("desc"),
+                        res_id=a.get("res_id"),
+                        exact=bool(a.get("exact", False)),
+                        direction=str(a.get("direction") or "down"),
+                        max_swipes=int(a.get("max_swipes") if a.get("max_swipes") is not None else 6),
+                        distance_ratio=float(a.get("distance_ratio") or 0.48),
+                        duration_ms=int(a.get("duration_ms") or 500),
+                        settle_sec=float(a.get("settle_sec") or 0.3),
+                        tap_on_found=False,
+                        cancel_token=cancel_token,
+                    )
+                except Exception as exc:
+                    if is_guard_blocked_exception(exc):
+                        return {
+                            "ok": False,
+                            "error": "confirmation_required_unreplayable_scroll",
+                            "message": str(exc),
+                            "hint": "Multi-swipe scroll blocked on a protected screen; use single phone_swipe or phone_tap directly.",
+                        }
+                    raise
+
                 out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
                 out.setdefault("ok", True)
+                if want_tap and out.get("found"):
+                    el_dict = out.get("element") if isinstance(out.get("element"), dict) else {}
+                    matched_ref = _coerce_optional_int(el_dict.get("ref"))
+                    matched_epoch = _coerce_optional_int(out.get("ui_epoch"))
+                    tap_kw: dict[str, Any] = {}
+                    if matched_ref is not None:
+                        tap_kw["ref"] = matched_ref
+                        if matched_epoch is not None:
+                            tap_kw["expected_epoch"] = matched_epoch
+                    elif a.get("text") or a.get("desc") or a.get("res_id"):
+                        tap_kw["text"] = a.get("text")
+                        tap_kw["desc"] = a.get("desc")
+                        tap_kw["res_id"] = a.get("res_id")
+                        tap_kw["exact"] = bool(a.get("exact", False))
+                    if tap_kw:
+                        try:
+                            tap_res = ctrl.tap(
+                                confirm_token=eff_token,
+                                cancel_token=cancel_token,
+                                **tap_kw,
+                            )
+                        except Exception as exc:
+                            if is_guard_blocked_exception(exc):
+                                # Register replay strictly with the exact same tap target mode so
+                                # ActionGuard's fingerprint matches on approval and never re-scrolls.
+                                replay_tap_args: dict[str, Any] = {}
+                                if matched_ref is not None:
+                                    replay_tap_args["ref"] = matched_ref
+                                    if matched_epoch is not None:
+                                        replay_tap_args["expected_epoch"] = matched_epoch
+                                else:
+                                    if a.get("text"):
+                                        replay_tap_args["text"] = a["text"]
+                                    if a.get("desc"):
+                                        replay_tap_args["desc"] = a["desc"]
+                                    if a.get("res_id"):
+                                        replay_tap_args["res_id"] = a["res_id"]
+                                    if a.get("exact"):
+                                        replay_tap_args["exact"] = True
+                                pending = self.register_guard_block(
+                                    exc,
+                                    source="direct",
+                                    replay_kind="phone_tap",
+                                    replay_args=replay_tap_args,
+                                )
+                                return {
+                                    "ok": False,
+                                    "need_confirm": True,
+                                    "error": "confirmation_required",
+                                    "message": str(exc),
+                                    "confirmation": pending.to_public_dict(),
+                                }
+                            raise
+                        out["tapped"] = True
+                        out["tap_result"] = tap_res
+                        tap_xy = _extract_tap_xy(tap_res)
+                        if tap_xy is not None:
+                            out["tap_xy"] = list(tap_xy)
                 out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 return out
 
@@ -1104,7 +1337,9 @@ class PhoneBridge:
         """
         ctrl, router = self._ensure_ready()
         a = dict(args or {})
-        eff_token = confirm_token if confirm_token is not None else a.get("confirm_token")
+        # Security invariant (H1): NEVER accept confirm_token from model-supplied args!
+        a.pop("confirm_token", None)
+        eff_token = confirm_token
         post_obs = _optional_post_observe_kwargs(a)
 
         if name == "phone_status":
@@ -1166,11 +1401,12 @@ class PhoneBridge:
             extra: dict[str, Any] = dict(post_obs)
             if a.get("expected_epoch") is not None:
                 extra["expected_epoch"] = int(a["expected_epoch"])
+            ref_val = _coerce_optional_int(a.get("ref"))
             if bool(a.get("double_tap", False)):
                 res = ctrl.double_tap(
                     x=a.get("x"),
                     y=a.get("y"),
-                    ref=a.get("ref"),
+                    ref=ref_val,
                     text=a.get("text"),
                     desc=a.get("desc"),
                     res_id=a.get("res_id"),
@@ -1185,7 +1421,7 @@ class PhoneBridge:
                 res = ctrl.tap(
                     x=a.get("x"),
                     y=a.get("y"),
-                    ref=a.get("ref"),
+                    ref=ref_val,
                     text=a.get("text"),
                     desc=a.get("desc"),
                     res_id=a.get("res_id"),
@@ -1233,7 +1469,7 @@ class PhoneBridge:
                 extra["expected_epoch"] = int(a["expected_epoch"])
             res = ctrl.input_text(
                 str(a.get("text", "")),
-                ref=a.get("ref"),
+                ref=_coerce_optional_int(a.get("ref")),
                 locator_text=a.get("locator_text"),
                 desc=a.get("desc"),
                 res_id=a.get("res_id"),
@@ -1350,44 +1586,163 @@ class PhoneBridge:
             steps = a.get("steps")
             if not isinstance(steps, list) or not steps:
                 raise ValueError("phone_plan requires a non-empty 'steps' array")
+            settle = float(a.get("settle_sec") if a.get("settle_sec") is not None else 0.25)
+            obs_after = str(a.get("observe_after") or "diff")
+            resume_idx = _coerce_optional_int(a.get("_resume_step_index"))
+            if eff_token is not None and resume_idx is not None and 0 <= resume_idx < len(steps):
+                # Replay ONLY the exact blocked step with `confirm_token` (never re-run prior completed steps!)
+                tail_steps = steps[resume_idx + 1 :]
+                step_obs = "none" if tail_steps else obs_after
+                first_res = _execute_single_plan_step_with_token(
+                    ctrl,
+                    steps[resume_idx],
+                    confirm_token=eff_token,
+                    cancel_token=cancel_token,
+                    observe_after=step_obs,
+                    settle_sec=settle,
+                )
+                if not tail_steps:
+                    return {
+                        "ok": True,
+                        "resumed_from_step": resume_idx,
+                        "completed_steps": len(steps),
+                        "total_steps": len(steps),
+                        "step_result": first_res,
+                    }, None
+                try:
+                    tail_res = ctrl.run_plan(
+                        tail_steps,
+                        settle_sec=settle,
+                        observe_after=obs_after,
+                        cancel_token=cancel_token,
+                    )
+                except Exception as exc:
+                    if is_guard_blocked_exception(exc):
+                        conf = dict(getattr(exc, "confirmation", {}) or {})
+                        offset = resume_idx + 1
+                        conf["completed_steps"] = int(conf.get("completed_steps", 0) or 0) + offset
+                        conf["failed_step_index"] = int(conf.get("failed_step_index", 0) or 0) + offset
+                        conf["total_steps"] = len(steps)
+                        exc.confirmation = conf  # type: ignore[attr-defined]
+                    raise
+                return {
+                    "ok": bool(tail_res.get("ok", True)) if isinstance(tail_res, dict) else True,
+                    "resumed_from_step": resume_idx,
+                    "replayed_step_result": first_res,
+                    "tail_plan_result": tail_res,
+                }, None
             res = ctrl.run_plan(
                 steps,
-                settle_sec=float(a.get("settle_sec") if a.get("settle_sec") is not None else 0.25),
-                observe_after=str(a.get("observe_after") or "diff"),
+                settle_sec=settle,
+                observe_after=obs_after,
                 cancel_token=cancel_token,
             )
             return res, None
 
         if name == "phone_scroll_find":
-            res = ctrl.scroll_find(
-                text=a.get("text"),
-                desc=a.get("desc"),
-                res_id=a.get("res_id"),
-                exact=bool(a.get("exact", False)),
-                direction=str(a.get("direction") or "down"),
-                max_swipes=int(a.get("max_swipes") if a.get("max_swipes") is not None else 6),
-                distance_ratio=float(a.get("distance_ratio") or 0.48),
-                duration_ms=int(a.get("duration_ms") or 500),
-                settle_sec=float(a.get("settle_sec") or 0.3),
-                tap_on_found=bool(a.get("tap_on_found", False)),
-                observe_after=str(a.get("observe_after") or "none"),
-                cancel_token=cancel_token,
-            )
-            return res, None
+            want_tap = bool(a.get("tap_on_found", False))
+            obs_after = str(a.get("observe_after") or "none")
+            settle = float(a.get("settle_sec") or 0.3)
+            resume_tap_kw = a.get("_resume_tap_kwargs") if eff_token is not None else None
+            if eff_token is not None and isinstance(resume_tap_kw, dict) and resume_tap_kw:
+                tap_res = ctrl.tap(
+                    confirm_token=eff_token,
+                    cancel_token=cancel_token,
+                    **resume_tap_kw,
+                )
+                return {
+                    "ok": True,
+                    "found": True,
+                    "resumed_tap_only": True,
+                    "tapped": True,
+                    "tap_result": tap_res,
+                }, None
+            try:
+                res = ctrl.scroll_find(
+                    text=a.get("text"),
+                    desc=a.get("desc"),
+                    res_id=a.get("res_id"),
+                    exact=bool(a.get("exact", False)),
+                    direction=str(a.get("direction") or "down"),
+                    max_swipes=int(a.get("max_swipes") if a.get("max_swipes") is not None else 6),
+                    distance_ratio=float(a.get("distance_ratio") or 0.48),
+                    duration_ms=int(a.get("duration_ms") or 500),
+                    settle_sec=settle,
+                    tap_on_found=False,
+                    observe_after="none" if want_tap else obs_after,
+                    cancel_token=cancel_token,
+                )
+            except Exception as exc:
+                if is_guard_blocked_exception(exc):
+                    return (
+                        {
+                            "ok": False,
+                            "error": "confirmation_required_unreplayable_scroll",
+                            "message": str(exc),
+                            "hint": "Scroll blocked on a protected screen; use single phone_swipe/phone_tap for confirmation replay.",
+                        },
+                        None,
+                    )
+                raise
+            out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
+            if want_tap and out.get("found"):
+                el_dict = out.get("element") if isinstance(out.get("element"), dict) else {}
+                matched_ref = _coerce_optional_int(el_dict.get("ref"))
+                matched_epoch = _coerce_optional_int(out.get("ui_epoch"))
+                tap_kw: dict[str, Any] = {}
+                if matched_ref is not None:
+                    tap_kw["ref"] = matched_ref
+                    if matched_epoch is not None:
+                        tap_kw["expected_epoch"] = matched_epoch
+                elif a.get("text") or a.get("desc") or a.get("res_id"):
+                    tap_kw["text"] = a.get("text")
+                    tap_kw["desc"] = a.get("desc")
+                    tap_kw["res_id"] = a.get("res_id")
+                    tap_kw["exact"] = bool(a.get("exact", False))
+                if obs_after and obs_after != "none":
+                    tap_kw["observe_after"] = obs_after
+                    tap_kw["settle_sec"] = settle
+                if tap_kw:
+                    try:
+                        tap_res = ctrl.tap(
+                            confirm_token=eff_token,
+                            cancel_token=cancel_token,
+                            **tap_kw,
+                        )
+                    except Exception as exc:
+                        if is_guard_blocked_exception(exc):
+                            setattr(exc, "_tspi_live_resume_tap_kwargs", dict(tap_kw))
+                        raise
+                    out["tapped"] = True
+                    out["tap_result"] = tap_res
+            return out, None
 
         if name == "phone_collect_list":
-            res = ctrl.collect_list(
-                direction=str(a.get("direction") or "down"),
-                max_pages=int(a.get("max_pages") if a.get("max_pages") is not None else 4),
-                max_items=int(a.get("max_items") if a.get("max_items") is not None else 40),
-                max_chars=int(a["max_chars"]) if a.get("max_chars") is not None else None,
-                distance_ratio=float(a.get("distance_ratio") or 0.45),
-                duration_ms=int(a.get("duration_ms") or 500),
-                settle_sec=float(a.get("settle_sec") or 0.35),
-                clickable_only=bool(a.get("clickable_only", False)),
-                cancel_token=cancel_token,
-            )
-            return res, None
+            try:
+                res = ctrl.collect_list(
+                    direction=str(a.get("direction") or "down"),
+                    max_pages=int(a.get("max_pages") if a.get("max_pages") is not None else 4),
+                    max_items=int(a.get("max_items") if a.get("max_items") is not None else 40),
+                    max_chars=int(a["max_chars"]) if a.get("max_chars") is not None else None,
+                    distance_ratio=float(a.get("distance_ratio") or 0.45),
+                    duration_ms=int(a.get("duration_ms") or 500),
+                    settle_sec=float(a.get("settle_sec") or 0.35),
+                    clickable_only=bool(a.get("clickable_only", False)),
+                    cancel_token=cancel_token,
+                )
+                return res, None
+            except Exception as exc:
+                if is_guard_blocked_exception(exc):
+                    return (
+                        {
+                            "ok": False,
+                            "error": "confirmation_required_unreplayable_batch",
+                            "message": str(exc),
+                            "hint": "Multi-page collect_list cannot auto-replay on a protected screen; use single actions.",
+                        },
+                        None,
+                    )
+                raise
 
         if name == "phone_wait":
             res = ctrl.wait_for(

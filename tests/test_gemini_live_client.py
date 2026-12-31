@@ -330,3 +330,66 @@ def test_gemini_live_client_video_scheduling_resumption_and_1007_compat() -> Non
             await server.wait_closed()
 
     asyncio.run(_run())
+
+
+def test_gemini_live_client_setup_timeout_cleans_up_socket_and_ping_task() -> None:
+    """Regression for M1: setupComplete timeout converts to TransportError and leaks zero sockets/ping tasks."""
+
+    async def _run() -> None:
+        async def _stalling_server(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                raw = await reader.readuntil(b"\r\n\r\n")
+                headers = {}
+                for ln in raw.decode("iso-8859-1").split("\r\n")[1:]:
+                    if ":" in ln:
+                        k, v = ln.split(":", 1)
+                        headers[k.strip().lower()] = v.strip()
+                accept = compute_ws_accept(headers["sec-websocket-key"])
+                writer.write(
+                    (
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                    ).encode("ascii")
+                )
+                await writer.drain()
+                # Read setup message, then stall without sending setupComplete
+                await read_ws_frame(reader, require_masked=True)
+                await asyncio.sleep(2.0)
+            except Exception:
+                pass
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+        server = await asyncio.start_server(_stalling_server, host="127.0.0.1", port=0)
+        port = int(server.sockets[0].getsockname()[1])
+        try:
+            cfg = LiveConfig(
+                ws_url=f"ws://127.0.0.1:{port}/ws",
+                token="test-token",
+                model="models/gemini-4-live",
+                setup_timeout_sec=0.15,
+                ping_interval_sec=0.05,
+            )
+            client = GeminiLiveClient(cfg, allow_fallback=False)
+            raised = False
+            try:
+                await client.connect()
+            except Exception as exc:
+                raised = True
+                assert type(exc).__name__ == "TransportError"
+            assert raised is True
+            assert client.is_connected is False
+            await asyncio.sleep(0.05)
+            leaked_pings = [t for t in asyncio.all_tasks() if t.get_name() == "tspi-ws-ping" and not t.done()]
+            assert leaked_pings == []
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(_run())

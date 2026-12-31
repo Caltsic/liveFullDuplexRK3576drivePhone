@@ -481,6 +481,7 @@ class PhoneScreenStreamer:
         self._last_luma_grid: bytes | None = None
         self._last_window_key: tuple[str, str] | None = None
         self._last_sent_mono: float = 0.0
+        self._last_poll_mono: float = 0.0
 
         self.metrics: dict[str, Any] = {
             "frames_sent": 0,
@@ -519,6 +520,8 @@ class PhoneScreenStreamer:
         self._last_frame_hash = ""
         self._last_luma_grid = None
         self._last_window_key = None
+        self._last_sent_mono = 0.0
+        self._last_poll_mono = 0.0
         self._active_until = 0.0
         self._wake_evt.clear()
 
@@ -626,9 +629,10 @@ class PhoneScreenStreamer:
         if not self.config.enabled:
             return False
         async with self._send_lock:
+            eff_gen = self._generation if expected_gen is None else expected_gen
             if not self._running or self._paused:
                 return False
-            if expected_gen is not None and expected_gen != self._generation:
+            if eff_gen != self._generation:
                 return False
             transport = self._transport
             if transport is None or not transport.is_connected:
@@ -640,10 +644,12 @@ class PhoneScreenStreamer:
                     fast_screenshot_only=fast_screenshot_only,
                 )
             except Exception as exc:
+                self._last_poll_mono = time.monotonic()
                 self.metrics["frames_errors"] += 1
                 await self._emit("vision_error", {"reason": reason, "error": str(exc)})
                 return False
 
+            self._last_poll_mono = time.monotonic()
             if frame is None:
                 return False
 
@@ -666,8 +672,8 @@ class PhoneScreenStreamer:
                 self.metrics["frames_deduped"] += 1
                 return False
 
-            # Re-verify transport is still live and generation didn't advance during capture
-            if not self._running or (expected_gen is not None and expected_gen != self._generation):
+            # Re-verify running, NOT paused (privacy gate!), generation, and transport after capture
+            if not self._running or self._paused or eff_gen != self._generation:
                 return False
             transport = self._transport
             if transport is None or not transport.is_connected:
@@ -684,6 +690,7 @@ class PhoneScreenStreamer:
             self._last_luma_grid = frame.luma_grid
             self._last_window_key = (frame.screen_package, frame.screen_activity)
             self._last_sent_mono = time.monotonic()
+            self._last_poll_mono = self._last_sent_mono
 
             self.metrics["frames_sent"] += 1
             self.metrics["last_capture_ms"] = frame.capture_ms
@@ -716,13 +723,13 @@ class PhoneScreenStreamer:
 
                 if now < self._active_until:
                     interval = 1.0 / max(0.2, float(self.config.active_fps))
-                    elapsed = now - self._last_sent_mono
+                    elapsed = now - self._last_poll_mono
                     wait_sec = max(0.05, interval - elapsed)
                     self._wake_evt.clear()
                     try:
                         await asyncio.wait_for(self._wake_evt.wait(), timeout=wait_sec)
-                        # Woken early (e.g. speech/activity); check again without starving post-action
-                        if (time.monotonic() - self._last_sent_mono) < interval * 0.75:
+                        # Woken early (e.g. speech/activity); obey active_fps pacing strictly
+                        if (time.monotonic() - self._last_poll_mono) < interval * 0.75:
                             continue
                     except asyncio.TimeoutError:
                         pass

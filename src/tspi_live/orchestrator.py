@@ -15,6 +15,7 @@ Connects:
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from typing import Any, Callable
 
@@ -38,6 +39,29 @@ DIRECT_HAND_EYE_TOOLS: frozenset[str] = frozenset(
         "phone_open_app",
         "phone_scroll_find",
     }
+)
+
+_CLAUSE_SPLIT_RE = re.compile(r"[，。！？!?.,;；:\n]+")
+_NON_STOP_PREFIXES: tuple[str, ...] = (
+    "不要",
+    "别",
+    "不能",
+    "不用",
+    "不必",
+    "怎么",
+    "如何",
+    "为什么",
+    "为啥",
+    "能否",
+    "可以",
+    "帮我",
+    "don't",
+    "dont",
+    "do not",
+    "not",
+    "never",
+    "how to",
+    "why",
 )
 
 LIVE_VOICE_SYSTEM_INSTRUCTION = (
@@ -359,7 +383,10 @@ class DualBrainOrchestrator:
         self._reconnecting = False
         self._awaiting_tool_followup = False
         self._saw_post_tool_content = False
-        self._direct_action_in_flight = False
+        self._model_speaking = False
+        self._tool_call_seq: int = 0
+        self._subturn_pending_seq: int | None = None
+        self._direct_actions_in_flight: int = 0
         self._tool_response_sent_mono: float = 0.0
         self._last_activity_mono = time.monotonic()
         self._turn_sent_mono: float | None = None
@@ -397,6 +424,14 @@ class DualBrainOrchestrator:
             "output_transcripts": [],
             "text_outputs": [],
         }
+
+    @property
+    def _direct_action_in_flight(self) -> bool:
+        return self._direct_actions_in_flight > 0
+
+    @_direct_action_in_flight.setter
+    def _direct_action_in_flight(self, value: bool) -> None:
+        self._direct_actions_in_flight = max(1, self._direct_actions_in_flight) if value else 0
 
     @property
     def state(self) -> AssistantState:
@@ -460,7 +495,9 @@ class DualBrainOrchestrator:
             self._reconnecting = False
             self._awaiting_tool_followup = False
             self._saw_post_tool_content = False
-            self._direct_action_in_flight = False
+            self._model_speaking = False
+            self._subturn_pending_seq = None
+            self._direct_actions_in_flight = 0
             self._tool_response_sent_mono = 0.0
             self._farewell_turn_done.clear()
             self._session_closed_evt.clear()
@@ -568,7 +605,11 @@ class DualBrainOrchestrator:
                 await self._finalize_session_teardown(reason=self.metrics["last_close_reason"] or "transport_closed")
 
     def _record_and_check_interrupt_transcript(self, text: str, *, finished: bool) -> bool:
-        """Maintain a rolling window of streamed `input_transcript` chunks to catch split stop phrases."""
+        """Maintain a rolling window of streamed `input_transcript` chunks to catch split stop phrases.
+
+        Guards against negation/question prefixes (e.g. "千万别停下", "帮我看看怎么取消") so ordinary
+        Chinese/English questions never false-trigger emergency preemption.
+        """
         now = time.monotonic()
         cutoff = now - self._input_transcript_window_sec
         self._input_transcript_chunks = [(ts, ch) for ts, ch in self._input_transcript_chunks if ts >= cutoff]
@@ -579,18 +620,41 @@ class DualBrainOrchestrator:
                 self._input_transcript_chunks.pop(0)
 
         joined = "".join(ch for _, ch in self._input_transcript_chunks).strip()
-        candidates = [text, joined]
-        # Also test trailing clauses / short suffixes so split phrases like "好" + "别" + "动" match cleanly
-        stripped = joined.strip(" 。，！？!?.,")
-        if stripped:
-            parts = stripped.split()
-            if parts:
-                candidates.append(parts[-1])
-            for tail_len in (2, 3, 4):
-                if len(stripped) >= tail_len:
-                    candidates.append(stripped[-tail_len:])
 
-        matched = any(c and self.phone.is_interrupt_utterance(c) for c in candidates)
+        def _prefix_blocks_stop(prefix: str) -> bool:
+            p = prefix.strip().lower()
+            if not p:
+                return False
+            return any(p.endswith(neg) for neg in _NON_STOP_PREFIXES)
+
+        matched = False
+        if text and self.phone.is_interrupt_utterance(text) and not _prefix_blocks_stop(joined[: max(0, len(joined) - len(text))]):
+            matched = True
+
+        if not matched and joined:
+            if self.phone.is_interrupt_utterance(joined):
+                matched = True
+            else:
+                clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(joined) if c.strip()]
+                last_clause = clauses[-1] if clauses else ""
+                if last_clause:
+                    if self.phone.is_interrupt_utterance(last_clause):
+                        matched = True
+                    elif len(last_clause) <= 10:
+                        # Check short trailing stop phrases (e.g. "好了别动", "算了停下", "ok stop")
+                        words = last_clause.split()
+                        if len(words) >= 2 and self.phone.is_interrupt_utterance(words[-1]):
+                            if not _prefix_blocks_stop(" ".join(words[:-1])):
+                                matched = True
+                        if not matched:
+                            for tail_len in (4, 3, 2):
+                                if len(last_clause) > tail_len:
+                                    suffix = last_clause[-tail_len:]
+                                    prefix = last_clause[:-tail_len]
+                                    if self.phone.is_interrupt_utterance(suffix) and not _prefix_blocks_stop(prefix):
+                                        matched = True
+                                        break
+
         if finished or matched:
             self._input_transcript_chunks.clear()
         return matched
@@ -613,8 +677,10 @@ class DualBrainOrchestrator:
             self.metrics["barge_in_count"] += 1
             dropped = await self.audio.flush_playback()
             self._turn_saw_audio = False
+            self._model_speaking = False
             self._awaiting_tool_followup = False
             self._saw_post_tool_content = False
+            self._subturn_pending_seq = None
             self.vision.notify_user_speech()
             await self._emit_ui("barge_in", {"dropped_bytes": dropped})
             if not self._ending_session and self._state == AssistantState.SPEAKING:
@@ -647,6 +713,7 @@ class DualBrainOrchestrator:
 
         if ev.kind == "audio":
             self._user_speaking_until = 0.0
+            self._model_speaking = True
             if self._awaiting_tool_followup:
                 self._saw_post_tool_content = True
             if not self._turn_saw_audio:
@@ -685,13 +752,16 @@ class DualBrainOrchestrator:
             # `models/gemini-4-live` emits a trailing sub-turn `turnComplete` right after `toolCall`
             # (with 0 audio) BEFORE generating the post-`toolResponse` spoken reply. Suppress that
             # stale sub-turn marker so callers and graceful farewell wait for the actual spoken reply.
-            if self._awaiting_tool_followup and not self._saw_post_tool_content:
+            if self._awaiting_tool_followup and not self._saw_post_tool_content and not self._model_speaking:
                 self._awaiting_tool_followup = False
+                self._subturn_pending_seq = None
                 await self._emit_ui("subturn_complete", {"ending_session": self._ending_session})
                 return
 
             self._awaiting_tool_followup = False
             self._saw_post_tool_content = False
+            self._subturn_pending_seq = None
+            self._model_speaking = False
             self._turn_saw_audio = False
             self._user_speaking_until = 0.0
             self._input_transcript_chunks.clear()
@@ -721,6 +791,9 @@ class DualBrainOrchestrator:
                 and not self._reconnecting
                 and (self._reconnect_task is None or self._reconnect_task.done())
             ):
+                # Mark `_reconnecting` synchronously BEFORE spawning task so an immediate close on
+                # the old transport does not race into `_finalize_session_teardown`.
+                self._reconnecting = True
                 self._reconnect_task = asyncio.create_task(
                     self._reconnect_on_go_away(dict(ev.detail)),
                     name="tspi-live-goaway-resume",
@@ -741,35 +814,55 @@ class DualBrainOrchestrator:
         return self._slow_bg_task is not None and not self._slow_bg_task.done()
 
     async def _handle_tool_calls(self, transport: VoiceTransport, calls: tuple[ToolCallItem, ...]) -> None:
-        # Control / instant tools stay inline so `end_voice_session` & `phone_interrupt` never queue
-        # behind a multi-second `phone_scroll_find`. Potentially slower direct hand-eye calls run in
-        # a serialized background task so `_recv_loop` stays 100% responsive for `<2 ms` barge-in
-        # and concurrent live audio streaming.
-        has_slow_direct = any(c.name in DIRECT_HAND_EYE_TOOLS for c in calls)
-        has_control = any(c.name in ("end_voice_session", "phone_interrupt", "phone_confirm_action") for c in calls)
-        if has_slow_direct and not has_control:
-            # Arm sub-turn suppression immediately when non-silent so the trailing 0-audio
-            # `turnComplete` emitted right after `toolCall` is suppressed even while the
-            # direct action runs asynchronously off `_recv_loop`.
-            if not (transport.non_blocking_supported and all(bool(c.args.get("silent", False)) for c in calls)):
-                self._awaiting_tool_followup = True
-                self._saw_post_tool_content = False
+        # Only instant control calls (`end_voice_session`, `phone_interrupt`, `deny`) stay inline
+        # on `_recv_loop`. Direct hand-eye primitives, non-interrupt quick actions, and approval
+        # replays run in a serialized background task so `_recv_loop` stays 100% responsive for
+        # `<2 ms` barge-in preemption and concurrent live audio streaming.
+        self._tool_call_seq += 1
+        call_seq = self._tool_call_seq
+
+        def _needs_bg_dispatch(c: ToolCallItem) -> bool:
+            if c.name in DIRECT_HAND_EYE_TOOLS:
+                return True
+            if c.name == "phone_quick_action":
+                cmd = str(c.args.get("command") or "").strip()
+                return not self.phone.is_interrupt_utterance(cmd)
+            if c.name == "phone_confirm_action":
+                return str(c.args.get("decision") or "").strip().lower() == "approve"
+            return False
+
+        has_inline_control = any(c.name in ("end_voice_session", "phone_interrupt") for c in calls)
+        has_bg = any(_needs_bg_dispatch(c) for c in calls)
+        all_req_silent = transport.non_blocking_supported and all(bool(c.args.get("silent", False)) for c in calls)
+
+        if not all_req_silent and not self._model_speaking:
+            self._awaiting_tool_followup = True
+            self._saw_post_tool_content = False
+            self._subturn_pending_seq = call_seq
+
+        if has_bg and not has_inline_control:
             task = asyncio.create_task(
-                self._run_direct_tool_batch(transport, calls),
+                self._run_direct_tool_batch(transport, calls, call_seq=call_seq),
                 name="tspi-live-direct-tools",
             )
             self._direct_tool_tasks.add(task)
             task.add_done_callback(self._direct_tool_tasks.discard)
             return
 
-        await self._execute_and_respond_tool_batch(transport, calls)
+        await self._execute_and_respond_tool_batch(transport, calls, call_seq=call_seq)
 
-    async def _run_direct_tool_batch(self, transport: VoiceTransport, calls: tuple[ToolCallItem, ...]) -> None:
+    async def _run_direct_tool_batch(
+        self,
+        transport: VoiceTransport,
+        calls: tuple[ToolCallItem, ...],
+        *,
+        call_seq: int,
+    ) -> None:
         try:
             async with self._direct_tool_lock:
                 if self._transport is not transport or not transport.is_connected or self._ending_session:
                     return
-                await self._execute_and_respond_tool_batch(transport, calls)
+                await self._execute_and_respond_tool_batch(transport, calls, call_seq=call_seq)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -779,15 +872,35 @@ class DualBrainOrchestrator:
         self,
         transport: VoiceTransport,
         calls: tuple[ToolCallItem, ...],
+        *,
+        call_seq: int = 0,
     ) -> None:
         responses: list[dict[str, Any]] = []
         end_reason: str | None = None
         all_silent = True
+        guard_aborted = False
 
         for call in calls:
             if call.call_id in self._cancelled_call_ids:
                 self._cancelled_call_ids.discard(call.call_id)
                 continue
+            if guard_aborted:
+                # Short-circuit remaining calls in the batch after an earlier ActionGuard block,
+                # while still responding to every `call_id` so the Live server never stalls.
+                item_abort: dict[str, Any] = {
+                    "id": call.call_id,
+                    "name": call.name,
+                    "response": {
+                        "ok": False,
+                        "error": "aborted_pending_confirmation",
+                        "message": "Skipped because an earlier action in this batch requires user confirmation.",
+                    },
+                }
+                if transport.non_blocking_supported:
+                    item_abort["scheduling"] = "SILENT"
+                responses.append(item_abort)
+                continue
+
             self.metrics["tool_calls"] += 1
             await self._emit_ui("tool_call", {"call_id": call.call_id, "name": call.name, "args": call.args})
             res, scheduling = await self._dispatch_single_tool(call)
@@ -800,6 +913,8 @@ class DualBrainOrchestrator:
             if item.get("scheduling") != "SILENT":
                 all_silent = False
             responses.append(item)
+            if res.get("need_confirm"):
+                guard_aborted = True
             if call.name == "end_voice_session":
                 end_reason = str(call.args.get("reason") or "user_goodbye")
                 self._ending_session = True
@@ -807,16 +922,24 @@ class DualBrainOrchestrator:
                 self.vision.pause()
 
         if not responses:
-            self._awaiting_tool_followup = False
-            self._saw_post_tool_content = False
+            if self._subturn_pending_seq == call_seq:
+                self._awaiting_tool_followup = False
+                self._saw_post_tool_content = False
+                self._subturn_pending_seq = None
             return
 
         if transport.is_connected and self._transport is transport:
-            # SILENT responses do NOT trigger a follow-up model turn; never arm followup wait for them
-            if not all_silent:
-                self._awaiting_tool_followup = True
-                self._saw_post_tool_content = False
+            if all_silent:
+                if self._subturn_pending_seq == call_seq:
+                    self._awaiting_tool_followup = False
+                    self._saw_post_tool_content = False
+                    self._subturn_pending_seq = None
+            else:
                 self._tool_response_sent_mono = time.monotonic()
+                # Preserve existing pending subturn suppression without re-arming if that batch's
+                # trailing 0-audio sub-turn already fired or model audio is already streaming.
+                if self._subturn_pending_seq == call_seq and not self._model_speaking:
+                    self._awaiting_tool_followup = True
             await transport.send_tool_responses(responses)
 
         if end_reason is not None and (self._farewell_task is None or self._farewell_task.done()):
@@ -862,15 +985,19 @@ class DualBrainOrchestrator:
             if not cmd:
                 return {"ok": False, "error": "empty_command"}, "WHEN_IDLE"
             prev_state = self._state
-            self._direct_action_in_flight = True
+            self._direct_actions_in_flight += 1
+            tok = self.phone.create_cancel_token(f"fastpath:{cmd[:20]}")
+            tok_key = call.call_id or tok.task_id
+            self._active_direct_tokens[tok_key] = tok
             await self._set_state(AssistantState.EXECUTING_PHONE, reason=f"fastpath:{cmd}")
             try:
-                res = await self.phone.execute_fastpath(cmd)
+                res = await self.phone.execute_fastpath(cmd, cancel_token=tok)
             except Exception as exc:
                 await self._set_state(prev_state, reason="fastpath_error")
                 return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, "WHEN_IDLE"
             finally:
-                self._direct_action_in_flight = False
+                self._active_direct_tokens.pop(tok_key, None)
+                self._direct_actions_in_flight = max(0, self._direct_actions_in_flight - 1)
 
             if res.get("need_confirm") and isinstance(res.get("confirmation"), dict):
                 self.vision.pause()
@@ -899,8 +1026,8 @@ class DualBrainOrchestrator:
         if name == "phone_confirm_action":
             decision = str(args.get("decision") or "").strip().lower()
             token = str(args.get("confirm_token") or "").strip()
-            res = await self.handle_confirmation(decision=decision, confirm_token=token)
-            return res, "WHEN_IDLE"
+            res = await self.handle_confirmation(decision=decision, confirm_token=token, call_id=call.call_id)
+            return res, ("INTERRUPT" if res.get("need_confirm") else "WHEN_IDLE")
 
         if name == "camera_status":
             return {"ok": True, **self.phone.probe_optional_camera()}, "WHEN_IDLE"
@@ -918,7 +1045,7 @@ class DualBrainOrchestrator:
         self.metrics["direct_tool_calls"] += 1
         want_silent = bool(args.get("silent", False))
         prev_state = self._state
-        self._direct_action_in_flight = True
+        self._direct_actions_in_flight += 1
         tok = self.phone.create_cancel_token(f"direct:{name}")
         tok_key = call_id or tok.task_id
         self._active_direct_tokens[tok_key] = tok
@@ -930,7 +1057,7 @@ class DualBrainOrchestrator:
             return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, "WHEN_IDLE"
         finally:
             self._active_direct_tokens.pop(tok_key, None)
-            self._direct_action_in_flight = False
+            self._direct_actions_in_flight = max(0, self._direct_actions_in_flight - 1)
 
         if res.get("need_confirm") and isinstance(res.get("confirmation"), dict):
             self.vision.pause()
@@ -1069,6 +1196,8 @@ class DualBrainOrchestrator:
             return
 
         if self.is_session_active and not self._ending_session:
+            if self.phone.pending_confirmation is None:
+                self.vision.resume()
             if self._state == AssistantState.EXECUTING_PHONE:
                 await self._set_state(AssistantState.LISTENING, reason=f"slow_brain_{res.status}")
             self.vision.notify_action_completed("slow_brain_done")
@@ -1085,6 +1214,8 @@ class DualBrainOrchestrator:
         if transport is None or not transport.is_connected:
             return False
         if self._ending_session or self._reconnecting:
+            return False
+        if self._model_speaking:
             return False
         if self._state in (AssistantState.SPEAKING, AssistantState.THINKING):
             return False
@@ -1107,13 +1238,16 @@ class DualBrainOrchestrator:
     def _arm_bg_flush_timer(self) -> None:
         if self._bg_flush_task is not None and not self._bg_flush_task.done():
             return
-        rem = self._user_speaking_until - time.monotonic()
-        if rem <= 0:
+        if self._user_speaking_until <= time.monotonic():
             return
 
         async def _delayed_flush() -> None:
             try:
-                await asyncio.sleep(rem + 0.05)
+                while True:
+                    rem = self._user_speaking_until - time.monotonic()
+                    if rem <= 0:
+                        break
+                    await asyncio.sleep(rem + 0.05)
                 await self._flush_pending_bg_notices()
             except asyncio.CancelledError:
                 raise
@@ -1125,8 +1259,6 @@ class DualBrainOrchestrator:
         if transport is None or not transport.is_connected or self._ending_session:
             return
         try:
-            self._awaiting_tool_followup = False
-            self._saw_post_tool_content = False
             self._turn_sent_mono = time.perf_counter()
             self._turn_saw_audio = False
             await transport.send_text_turn(text, role="user", end_of_turn=True)
@@ -1142,10 +1274,13 @@ class DualBrainOrchestrator:
 
     async def _reconnect_on_go_away(self, detail: dict[str, Any]) -> None:
         """Transparently reconnect Live WebSocket using `sessionResumption` handle upon `goAway`."""
+        should_teardown = False
+        should_flush_bg = False
         async with self._session_lock:
             old_transport = self._transport
             handle = self._resumption_handle
             if old_transport is None or not handle or self._ending_session or self._stop_requested:
+                self._reconnecting = False
                 return
             self._reconnecting = True
             try:
@@ -1155,15 +1290,14 @@ class DualBrainOrchestrator:
                     tool_declarations=self._active_tools,
                     resumption_handle=handle,
                 )
-                self._transport = new_transport
-                self.vision.rebind_transport(new_transport)
 
                 old_recv = self._recv_task
                 old_cap = self._capture_task
-                self._recv_task = asyncio.create_task(self._recv_loop(new_transport), name="tspi-live-recv")
-                if self._session_start_capture:
-                    self._capture_task = asyncio.create_task(self._capture_loop(new_transport), name="tspi-live-capture")
+                self._transport = new_transport
+                self.vision.rebind_transport(new_transport)
 
+                # Cancel & await old capture/recv BEFORE starting new capture subprocess to avoid
+                # overlapping `arecord`/`pw-record` handles (H5).
                 cur = asyncio.current_task()
                 for task in (old_cap, old_recv):
                     if task is not None and task is not cur and not task.done():
@@ -1177,8 +1311,21 @@ class DualBrainOrchestrator:
                 except Exception:
                     pass
 
+                # Reset per-connection turn flags & sync fresh resumption handle
+                self._resumption_handle = new_transport.latest_resumption_handle
+                self._awaiting_tool_followup = False
+                self._saw_post_tool_content = False
+                self._subturn_pending_seq = None
+                self._model_speaking = False
+                self._turn_saw_audio = False
+
+                self._recv_task = asyncio.create_task(self._recv_loop(new_transport), name="tspi-live-recv")
+                if self._session_start_capture:
+                    self._capture_task = asyncio.create_task(self._capture_loop(new_transport), name="tspi-live-capture")
+
                 self.metrics["resumptions_completed"] += 1
                 self._touch_activity()
+                should_flush_bg = True
                 await self._emit_ui(
                     "session_resumed",
                     {
@@ -1189,8 +1336,15 @@ class DualBrainOrchestrator:
                 )
             except Exception as exc:
                 await self._emit_ui("session_error", {"error": f"go_away_resumption_failed: {exc}"})
+                if old_transport is None or not old_transport.is_connected:
+                    should_teardown = True
             finally:
                 self._reconnecting = False
+
+        if should_teardown:
+            await self._finalize_session_teardown(reason="go_away_resumption_failed")
+        elif should_flush_bg:
+            await self._flush_pending_bg_notices()
 
     async def _handle_tool_cancellation(self, cancelled_ids: tuple[str, ...]) -> None:
         await self._emit_ui("tool_call_cancellation", {"ids": list(cancelled_ids)})
@@ -1211,12 +1365,23 @@ class DualBrainOrchestrator:
         dropped = await self.audio.flush_playback()
         if self._is_slow_brain_running() and self._slow_bg_task is not None:
             self._slow_bg_task.cancel()
+        pending = self.phone.deny_confirmation()
+        if pending is not None and pending.source == "slow_brain":
+            self.slow_brain.discard_paused_task(pending.confirm_token)
+        self.vision.resume()
+        self._model_speaking = False
         await self._emit_ui("interrupted", {"reason": reason, "phone": phone_res, "dropped_audio_bytes": dropped})
         if self.is_session_active and not self._ending_session:
             await self._set_state(AssistantState.LISTENING, reason=f"interrupted:{reason}")
         return {"ok": True, "phone": phone_res, "dropped_audio_bytes": dropped}
 
-    async def handle_confirmation(self, *, decision: str, confirm_token: str = "") -> dict[str, Any]:
+    async def handle_confirmation(
+        self,
+        *,
+        decision: str,
+        confirm_token: str = "",
+        call_id: str = "",
+    ) -> dict[str, Any]:
         """Approve or deny a pending ActionGuard confirmation (strict single-use confirm_token)."""
         dec = (decision or "").strip().lower()
         if dec not in ("approve", "deny"):
@@ -1235,26 +1400,47 @@ class DualBrainOrchestrator:
                 await self._set_state(AssistantState.LISTENING, reason="confirm_denied")
             return {"ok": True, "decision": "denied", "message": "已取消该敏感操作。"}
 
-        # Approve: validate & atomically consume single-use token
+        # Approve: validate & atomically consume single-use token (keep vision paused until replay succeeds!)
         try:
             pending = self.phone.consume_confirmation(confirm_token)
         except ConfirmationError as exc:
             return {"ok": False, "error": exc.code, "message": str(exc)}
 
-        self.vision.resume()
         await self._emit_ui("confirm_resolved", {"decision": "approve", "action_summary": pending.action_summary})
 
         if pending.source == "direct":
+            self._direct_actions_in_flight += 1
+            tok = self.phone.create_cancel_token(f"confirm:{pending.replay_kind}")
+            tok_key = call_id or tok.task_id
+            self._active_direct_tokens[tok_key] = tok
             await self._set_state(AssistantState.EXECUTING_PHONE, reason=f"confirm_replay_direct:{pending.replay_kind}")
             try:
                 res = await self.phone.execute_direct_tool(
                     pending.replay_kind,
                     pending.replay_args,
                     confirm_token=pending.confirm_token,
+                    cancel_token=tok,
                 )
             finally:
-                if self.is_session_active and not self._ending_session:
-                    await self._set_state(AssistantState.LISTENING, reason="confirm_direct_done")
+                self._active_direct_tokens.pop(tok_key, None)
+                self._direct_actions_in_flight = max(0, self._direct_actions_in_flight - 1)
+
+            if res.get("need_confirm") and isinstance(res.get("confirmation"), dict):
+                self.vision.pause()
+                await self._set_state(AssistantState.NEED_CONFIRM, reason="confirm_replay_reblocked")
+                await self._emit_ui("confirm_required", res["confirmation"])
+                return {
+                    "ok": False,
+                    "need_confirm": True,
+                    "decision": "approved_reblocked",
+                    "source": "direct",
+                    "confirmation": res["confirmation"],
+                    "result": res,
+                }
+
+            self.vision.resume()
+            if self.is_session_active and not self._ending_session:
+                await self._set_state(AssistantState.LISTENING, reason="confirm_direct_done")
             if res.get("ok"):
                 raw_xy = res.get("tap_xy")
                 tap_xy = (
@@ -1266,15 +1452,37 @@ class DualBrainOrchestrator:
             return {"ok": True, "decision": "approved", "source": "direct", "result": res}
 
         if pending.source == "fastpath":
+            self._direct_actions_in_flight += 1
+            tok = self.phone.create_cancel_token("confirm:fastpath")
+            tok_key = call_id or tok.task_id
+            self._active_direct_tokens[tok_key] = tok
             await self._set_state(AssistantState.EXECUTING_PHONE, reason="confirm_replay_fastpath")
             try:
                 res = await self.phone.execute_fastpath(
                     str(pending.replay_args.get("command") or ""),
                     confirm_token=pending.confirm_token,
+                    cancel_token=tok,
                 )
             finally:
-                if self.is_session_active and not self._ending_session:
-                    await self._set_state(AssistantState.LISTENING, reason="confirm_fastpath_done")
+                self._active_direct_tokens.pop(tok_key, None)
+                self._direct_actions_in_flight = max(0, self._direct_actions_in_flight - 1)
+
+            if res.get("need_confirm") and isinstance(res.get("confirmation"), dict):
+                self.vision.pause()
+                await self._set_state(AssistantState.NEED_CONFIRM, reason="confirm_fastpath_reblocked")
+                await self._emit_ui("confirm_required", res["confirmation"])
+                return {
+                    "ok": False,
+                    "need_confirm": True,
+                    "decision": "approved_reblocked",
+                    "source": "fastpath",
+                    "confirmation": res["confirmation"],
+                    "result": res,
+                }
+
+            self.vision.resume()
+            if self.is_session_active and not self._ending_session:
+                await self._set_state(AssistantState.LISTENING, reason="confirm_fastpath_done")
             if res.get("executed"):
                 self.vision.notify_action_completed("confirm_fastpath")
             return {"ok": True, "decision": "approved", "source": "fastpath", "result": res}
@@ -1293,6 +1501,7 @@ class DualBrainOrchestrator:
                 "message": "已确认并继续执行该操作。",
             }
 
+        self.vision.resume()
         return {"ok": True, "decision": "approved", "source": pending.source}
 
     async def _finish_graceful_hangup(self, reason: str) -> None:
@@ -1316,6 +1525,10 @@ class DualBrainOrchestrator:
                 await asyncio.sleep(poll)
                 if not self.is_session_active or self._ending_session:
                     break
+                if self._state == AssistantState.NEED_CONFIRM and self.phone.pending_confirmation is None:
+                    # Confirmation TTL expired: resume Live Vision and exit NEED_CONFIRM cleanly (H3)
+                    self.vision.resume()
+                    await self._set_state(AssistantState.LISTENING, reason="confirm_expired")
                 if self._is_slow_brain_running() or self._direct_action_in_flight:
                     self._touch_activity()
                     continue
@@ -1339,6 +1552,9 @@ class DualBrainOrchestrator:
             self._reconnecting = False
             self._awaiting_tool_followup = False
             self._saw_post_tool_content = False
+            self._subturn_pending_seq = None
+            self._model_speaking = False
+            self._direct_actions_in_flight = 0
             self._pending_bg_notices.clear()
             self._input_transcript_chunks.clear()
             self._user_speaking_until = 0.0

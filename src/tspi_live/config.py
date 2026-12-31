@@ -376,11 +376,26 @@ class VisionConfig:
         }
 
     @classmethod
-    def from_env(cls, *, environ: Mapping[str, str] | None = None) -> "VisionConfig":
+    def from_env(
+        cls,
+        *,
+        env_file: str | Path | None = None,
+        environ: Mapping[str, str] | None = None,
+    ) -> "VisionConfig":
         src_env = os.environ if environ is None else environ
+        file_path = Path(env_file) if env_file is not None else Path(
+            src_env.get("TSPI_LIVE_ENV_FILE", str(DEFAULT_LIVE_ENV_PATH))
+        )
+        file_vals = parse_env_file(file_path)
+
+        def _get(key: str, default: str = "") -> str:
+            val = src_env.get(key)
+            if val is not None and val.strip():
+                return val.strip()
+            return file_vals.get(key, default).strip()
 
         def _float(key: str, default: float, lo: float, hi: float) -> float:
-            raw = (src_env.get(key) or "").strip()
+            raw = _get(key, "")
             if not raw:
                 return default
             try:
@@ -390,14 +405,14 @@ class VisionConfig:
             return max(lo, min(hi, v))
 
         return cls(
-            enabled=_parse_bool_env(src_env.get("TSPI_VISION_ENABLED", ""), True),
+            enabled=_parse_bool_env(_get("TSPI_VISION_ENABLED", ""), True),
             active_fps=_float("TSPI_VISION_ACTIVE_FPS", 1.5, 0.2, 4.0),
             idle_fps=_float("TSPI_VISION_IDLE_FPS", 0.0, 0.0, 1.0),
             active_burst_sec=_float("TSPI_VISION_ACTIVE_BURST_SEC", 4.0, 0.5, 30.0),
             post_action_delay_sec=_float("TSPI_VISION_POST_ACTION_DELAY_SEC", 0.12, 0.02, 2.0),
             post_swipe_delay_sec=_float("TSPI_VISION_POST_SWIPE_DELAY_SEC", 0.42, 0.05, 2.5),
-            enable_som_overlay=_parse_bool_env(src_env.get("TSPI_VISION_SOM", ""), True),
-            enable_click_echo=_parse_bool_env(src_env.get("TSPI_VISION_CLICK_ECHO", ""), True),
+            enable_som_overlay=_parse_bool_env(_get("TSPI_VISION_SOM", ""), True),
+            enable_click_echo=_parse_bool_env(_get("TSPI_VISION_CLICK_ECHO", ""), True),
         )
 
 
@@ -450,7 +465,7 @@ class AppConfig:
         return cls(
             live=LiveConfig.from_env(env_file=live_env_file, environ=src_env),
             slow_brain=SlowBrainConfig.from_env(env_file=slow_env_file, environ=src_env),
-            vision=VisionConfig.from_env(environ=src_env),
+            vision=VisionConfig.from_env(env_file=live_env_file, environ=src_env),
             phone_serial=src_env.get("TSPI_PHONE_SERIAL", "").strip() or None,
         )
 

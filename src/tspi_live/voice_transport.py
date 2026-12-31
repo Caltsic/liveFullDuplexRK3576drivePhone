@@ -371,58 +371,61 @@ class GeminiLiveClient(VoiceTransport):
         self._ws = ws
         self._buffered_events.clear()
 
-        use_nb = False if compat_mode else self.config.enable_non_blocking_tools
-        setup_payload = build_live_setup_payload(
-            self.config,
-            model=model,
-            system_instruction=system_instruction,
-            tool_declarations=tool_declarations,
-            resumption_handle=None if compat_mode else resumption_handle,
-            include_non_blocking=use_nb,
-            include_thinking=not compat_mode,
-            include_media_resolution=not compat_mode,
-            include_resumption=not compat_mode,
-            include_compression=not compat_mode,
-        )
-        await ws.send_json(setup_payload)
+        try:
+            use_nb = False if compat_mode else self.config.enable_non_blocking_tools
+            setup_payload = build_live_setup_payload(
+                self.config,
+                model=model,
+                system_instruction=system_instruction,
+                tool_declarations=tool_declarations,
+                resumption_handle=None if compat_mode else resumption_handle,
+                include_non_blocking=use_nb,
+                include_thinking=not compat_mode,
+                include_media_resolution=not compat_mode,
+                include_resumption=not compat_mode,
+                include_compression=not compat_mode,
+            )
+            await ws.send_json(setup_payload)
 
-        deadline = time.monotonic() + self.config.setup_timeout_sec
-        while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                await ws.abort()
+            deadline = time.monotonic() + self.config.setup_timeout_sec
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TransportError(f"Timed out waiting for Gemini Live setupComplete ({model})")
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=rem)
+                except asyncio.TimeoutError as exc:
+                    raise TransportError(f"Timed out waiting for Gemini Live setupComplete ({model})") from exc
+                if raw is None:
+                    code = ws.close_code
+                    reason = ws.close_reason
+                    raise TransportError(
+                        f"Gemini Live closed during setup ({model}): code={code} reason={reason!r}",
+                        details={"close_code": code, "close_reason": reason},
+                    )
+                parsed = self._decode_raw_message(raw)
+                evts = parse_live_server_message(parsed)
+                saw_complete = False
+                for ev in evts:
+                    self._track_resumption_event(ev)
+                    if ev.kind == "error":
+                        raise ProtocolError(f"Gemini Live setup error ({model}): {ev.text}", details=ev.detail)
+                    if ev.kind == "setup_complete":
+                        saw_complete = True
+                    else:
+                        self._buffered_events.append(ev)
+                if saw_complete:
+                    self._active_model = normalize_model_name(model, with_models_prefix=True)
+                    self._connected_at = time.monotonic()
+                    self._non_blocking_supported = bool(use_nb)
+                    self.compat_downgraded = bool(compat_mode)
+                    self.setup_elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    return
+        except BaseException:
+            if self._ws is ws:
                 self._ws = None
-                raise TransportError(f"Timed out waiting for Gemini Live setupComplete ({model})")
-            raw = await asyncio.wait_for(ws.recv(), timeout=rem)
-            if raw is None:
-                code = ws.close_code
-                reason = ws.close_reason
-                await ws.abort()
-                self._ws = None
-                raise TransportError(
-                    f"Gemini Live closed during setup ({model}): code={code} reason={reason!r}",
-                    details={"close_code": code, "close_reason": reason},
-                )
-            parsed = self._decode_raw_message(raw)
-            evts = parse_live_server_message(parsed)
-            saw_complete = False
-            for ev in evts:
-                self._track_resumption_event(ev)
-                if ev.kind == "error":
-                    await ws.abort()
-                    self._ws = None
-                    raise ProtocolError(f"Gemini Live setup error ({model}): {ev.text}", details=ev.detail)
-                if ev.kind == "setup_complete":
-                    saw_complete = True
-                else:
-                    self._buffered_events.append(ev)
-            if saw_complete:
-                self._active_model = normalize_model_name(model, with_models_prefix=True)
-                self._connected_at = time.monotonic()
-                self._non_blocking_supported = bool(use_nb)
-                self.compat_downgraded = bool(compat_mode)
-                self.setup_elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                return
+            await ws.abort()
+            raise
 
     @staticmethod
     def _decode_raw_message(raw: str | bytes) -> dict[str, Any]:

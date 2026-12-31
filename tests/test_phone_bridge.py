@@ -239,7 +239,9 @@ def test_phone_bridge_direct_hand_eye_hybrid_tap_guard_and_v030_primitives() -> 
         assert plan_res["ok"] is True and len(ctrl.plan_calls) == 1
 
         sf_res, _ = bridge.execute_phone_tool_sync("phone_scroll_find", {"text": "电池", "tap_on_found": True})
-        assert sf_res["found"] is True and ctrl.scroll_calls[-1]["tap_on_found"] is True
+        assert sf_res["found"] is True
+        assert sf_res["tapped"] is True
+        assert ctrl.scroll_calls[-1]["tap_on_found"] is False
 
         cl_res, _ = bridge.execute_phone_tool_sync("phone_collect_list", {"max_pages": 2})
         assert cl_res["ok"] is True and ctrl.collect_calls[-1]["max_pages"] == 2
@@ -250,6 +252,183 @@ def test_phone_bridge_direct_hand_eye_hybrid_tap_guard_and_v030_primitives() -> 
         )
         assert dl_res["ok"] is True
         assert ctrl.deeplink_calls[-1] == ("bilibili", "search", {"query": "RK3576"})
+
+        bridge.close()
+
+    asyncio.run(_run())
+
+
+def test_phone_bridge_regressions_h1_h2_h3_l1() -> None:
+    """Regressions for H1 (model-forged confirm_token), H2 (plan/scroll_find replay), H3 (fast privacy fail-closed), L1 (ref coercion & tap_xy)."""
+
+    class _RegCtrl(FakeController):
+        def __init__(self) -> None:
+            super().__init__()
+            self.key_calls: list[dict[str, Any]] = []
+            self.ime_mode = "normal"
+            self.scroll_block_internal = False
+            self.scroll_found_ref: int | None = 12
+            self.plan_fail_step: int | None = 1
+
+        def state(self, **kwargs: Any) -> Any:
+            return type("_S", (), {"package": "com.test", "activity": "Main", "flag_secure": False})()
+
+        def ime_state(self, **kwargs: Any) -> Any:
+            if self.ime_mode == "password":
+                return type("_I", (), {"is_password": True})()
+            if self.ime_mode == "error":
+                raise RuntimeError("ime probe failed")
+            return type("_I", (), {"is_password": False})()
+
+        def screenshot(self, **kwargs: Any) -> Any:
+            return type("_SS", (), {"inline_base64": "RkFLRQ==", "width": 270, "height": 594, "orig_width": 1080, "orig_height": 2400})()
+
+        def key(self, name: str, **kwargs: Any) -> dict[str, Any]:
+            self.key_calls.append({"name": name, **kwargs})
+            return {"ok": True, "key": name}
+
+        def tap(self, **kwargs: Any) -> dict[str, Any]:
+            self.tap_calls.append(kwargs)
+            # Simulate strict ActionGuard fingerprint binding: ref=12 blocks without tok_ref_12
+            if kwargs.get("ref") == 12 and kwargs.get("confirm_token") != "tok_ref_12":
+                raise FakeGuardBlockedError(
+                    "Sensitive tap blocked",
+                    {
+                        "confirm_token": "tok_ref_12",
+                        "action_summary": "tap:ref:12",
+                        "reasons": ["sensitive_target"],
+                        "risk_level": "high",
+                        "expires_in_sec": 60.0,
+                    },
+                )
+            if kwargs.get("text") == "确认支付" and kwargs.get("confirm_token") != "tok_direct_1":
+                raise FakeGuardBlockedError(
+                    "Payment button requires human confirmation",
+                    {
+                        "confirm_token": "tok_direct_1",
+                        "action_summary": "tap:text:确认支付",
+                        "reasons": ["sensitive_keyword:确认支付"],
+                        "risk_level": "critical",
+                        "expires_in_sec": 60.0,
+                    },
+                )
+            return {"ok": True, "action": "tap", "x": 410, "y": 920, "ref": kwargs.get("ref"), "text": kwargs.get("text")}
+
+        def scroll_find(self, **kwargs: Any) -> dict[str, Any]:
+            self.scroll_calls.append(kwargs)
+            if self.scroll_block_internal:
+                raise FakeGuardBlockedError(
+                    "Blocked during internal swipe",
+                    {"confirm_token": "tok_swipe", "action_summary": "swipe:down", "reasons": ["protected"], "risk_level": "high"},
+                )
+            out: dict[str, Any] = {"ok": True, "found": True, "ui_epoch": 7, "text": kwargs.get("text")}
+            if self.scroll_found_ref is not None:
+                out["element"] = {"ref": self.scroll_found_ref, "text": kwargs.get("text")}
+            return out
+
+        def run_plan(self, steps: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+            self.plan_calls.append({"steps": list(steps), **kwargs})
+            if self.plan_fail_step is not None and self.plan_fail_step < len(steps):
+                idx = self.plan_fail_step
+                self.plan_fail_step = None
+                raise FakeGuardBlockedError(
+                    f"Plan blocked at step {idx}",
+                    {
+                        "confirm_token": "tok_plan_step1",
+                        "action_summary": f"plan:step_{idx}",
+                        "reasons": ["sensitive_step"],
+                        "risk_level": "high",
+                        "failed_step_index": idx,
+                        "completed_steps": idx,
+                    },
+                )
+            return {"ok": True, "completed_steps": len(steps)}
+
+    async def _run() -> None:
+        ctrl = _RegCtrl()
+        bridge = PhoneBridge(controller=ctrl, fastpath=FakeFastPath())
+
+        # H1: Model-forged confirm_token inside args MUST be stripped and NEVER bypass ActionGuard
+        forged_direct = await bridge.execute_direct_tool(
+            "phone_tap",
+            {"text": "确认支付", "confirm_token": "tok_direct_1"},
+        )
+        assert forged_direct["need_confirm"] is True
+        assert ctrl.tap_calls[-1]["confirm_token"] is None
+
+        with pytest.raises(FakeGuardBlockedError):
+            bridge.execute_phone_tool_sync(
+                "phone_tap",
+                {"text": "确认支付", "confirm_token": "tok_direct_1"},
+            )
+        assert ctrl.tap_calls[-1]["confirm_token"] is None
+
+        # L1: Float/string ref coercion in both direct & slow-brain tools
+        coerced_direct = await bridge.execute_direct_tool("phone_tap", {"ref": "8.0"})
+        assert coerced_direct["ok"] is True and coerced_direct["ref"] == 8 and coerced_direct["tap_xy"] == [410, 920]
+        coerced_slow, _ = bridge.execute_phone_tool_sync("phone_tap", {"ref": 8.0})
+        assert coerced_slow["ok"] is True and ctrl.tap_calls[-1]["ref"] == 8
+
+        # H2 + L1: Direct phone_scroll_find(tap_on_found=True) splits scroll+tap, registers exact ref-mode phone_tap replay,
+        # never re-scrolls on approval, and returns tap_xy!
+        bridge.deny_confirmation()
+        scrolls_before = len(ctrl.scroll_calls)
+        sf_blk = await bridge.execute_direct_tool("phone_scroll_find", {"text": "危险选项", "tap_on_found": True})
+        assert sf_blk["need_confirm"] is True
+        assert len(ctrl.scroll_calls) == scrolls_before + 1
+        assert ctrl.scroll_calls[-1]["tap_on_found"] is False
+        pending = bridge.consume_confirmation("tok_ref_12")
+        assert pending.replay_kind == "phone_tap"
+        assert pending.replay_args == {"ref": 12, "expected_epoch": 7}
+        sf_replayed = await bridge.execute_direct_tool(
+            pending.replay_kind,
+            pending.replay_args,
+            confirm_token=pending.confirm_token,
+        )
+        assert sf_replayed["ok"] is True
+        assert sf_replayed["tap_xy"] == [410, 920]
+        assert len(ctrl.scroll_calls) == scrolls_before + 1  # ZERO re-scroll!
+
+        # H2: Unreplayable internal scroll block returns clean error instead of unreplayable guard loop
+        ctrl.scroll_block_internal = True
+        sf_unrep = await bridge.execute_direct_tool("phone_scroll_find", {"text": "任意"})
+        assert sf_unrep["ok"] is False and sf_unrep["error"] == "confirmation_required_unreplayable_scroll"
+        ctrl.scroll_block_internal = False
+
+        # H2: phone_plan resume with _resume_step_index replays ONLY blocked step 1 with confirm_token,
+        # skips step 0, and executes tail step 2 via run_plan!
+        steps = [
+            {"op": "key", "key": "home"},
+            {"op": "tap", "text": "确认支付"},
+            {"op": "key", "key": "back"},
+        ]
+        with pytest.raises(FakeGuardBlockedError) as exc_info:
+            bridge.execute_phone_tool_sync("phone_plan", {"steps": steps})
+        assert exc_info.value.confirmation["failed_step_index"] == 1
+        plan_calls_before = len(ctrl.plan_calls)
+        resumed_plan, _ = bridge.execute_phone_tool_sync(
+            "phone_plan",
+            {"steps": steps, "_resume_step_index": 1},
+            confirm_token="tok_direct_1",
+        )
+        assert resumed_plan["ok"] is True
+        assert resumed_plan["resumed_from_step"] == 1
+        assert ctrl.tap_calls[-1]["confirm_token"] == "tok_direct_1"
+        assert len(ctrl.plan_calls) == plan_calls_before + 1
+        assert ctrl.plan_calls[-1]["steps"] == [{"op": "key", "key": "back"}]  # step 0 NEVER re-ran!
+
+        # H3: fast_screenshot_only=True suppresses password IME AND fails closed on privacy check exception
+        ctrl.ime_mode = "password"
+        f_pwd = bridge.capture_vision_frame_sync(fast_screenshot_only=True)
+        assert f_pwd is not None and f_pwd["has_password"] is True and f_pwd["jpeg_bytes"] == b""
+
+        ctrl.ime_mode = "error"
+        f_err = bridge.capture_vision_frame_sync(fast_screenshot_only=True)
+        assert f_err is not None and f_err["has_password"] is True and f_err["jpeg_bytes"] == b""
+
+        ctrl.ime_mode = "normal"
+        f_ok = bridge.capture_vision_frame_sync(fast_screenshot_only=True)
+        assert f_ok is not None and f_ok["has_password"] is False and len(f_ok["jpeg_bytes"]) > 0
 
         bridge.close()
 

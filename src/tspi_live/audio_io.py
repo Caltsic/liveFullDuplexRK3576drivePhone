@@ -366,7 +366,8 @@ class _SubprocessAudioIO(AudioIO):
                     break
                 yield chunk
         finally:
-            self._capture_proc = None
+            if self._capture_proc is proc:
+                self._capture_proc = None
             await _terminate_process(proc)
 
     async def _ensure_player(self) -> None:

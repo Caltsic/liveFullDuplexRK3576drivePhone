@@ -15,7 +15,7 @@ from dataclasses import replace
 from typing import Any
 
 from .audio_io import NullAudioIO, WavFileAudioIO, generate_sine_pcm16, write_pcm16_to_wav
-from .config import AppConfig, AudioConfig, PACKAGE_VERSION, UIBusConfig, VisionConfig
+from .config import AppConfig, AudioConfig, PACKAGE_VERSION, UIBusConfig
 from .events import UIEvent
 from .orchestrator import DualBrainOrchestrator
 from .phone_bridge import PhoneBridge
@@ -214,7 +214,7 @@ async def _run_wav_test(args: argparse.Namespace) -> int:
         cfg,
         live=live_cfg,
         audio=AudioConfig(backend="wav"),
-        vision=VisionConfig(enabled=bool(args.vision)),
+        vision=replace(cfg.vision, enabled=bool(args.vision)),
         ui_bus=UIBusConfig(enabled=False),
     )
 
@@ -307,7 +307,18 @@ async def _run_daemon(args: argparse.Namespace) -> int:
 
     def _on_event(ev: UIEvent) -> None:
         d = ev.as_dict()
-        if ev.type in ("state_changed", "transcript", "tool_call", "phone_task", "confirm_required", "session_closed", "session_error"):
+        if ev.type in (
+            "state_changed",
+            "transcript",
+            "tool_call",
+            "phone_task",
+            "confirm_required",
+            "vision_frame",
+            "vision_suppressed",
+            "session_resumed",
+            "session_closed",
+            "session_error",
+        ):
             print(json.dumps(d, ensure_ascii=False), flush=True)
 
     orch = DualBrainOrchestrator(cfg, event_listener=_on_event)

@@ -257,3 +257,61 @@ def test_phone_screen_streamer_adaptive_fps_dedup_post_action_and_privacy_gate()
         assert streamer.is_running is False
 
     asyncio.run(_run())
+
+
+def test_phone_screen_streamer_pause_race_and_static_pacing_regressions() -> None:
+    """Regressions for H3 (mid-capture pause leaks 0 frames) and H4 (no 50ms busy-spin on deduped static screens)."""
+
+    class _SlowCaptureBridge(_FakePhoneBridgeForVision):
+        def __init__(self) -> None:
+            super().__init__()
+            self.capture_started = asyncio.Event()
+            self.release_capture = asyncio.Event()
+
+        async def capture_vision_frame(self, **kwargs: Any) -> dict[str, Any] | None:
+            self.calls += 1
+            if not self.release_capture.is_set():
+                self.capture_started.set()
+                await self.release_capture.wait()
+            return await super().capture_vision_frame(**kwargs)
+
+    async def _run() -> None:
+        # H3: pause() while push_now() is mid-capture MUST prevent sending the captured frame
+        bridge_race = _SlowCaptureBridge()
+        cfg_race = VisionConfig(enabled=True, idle_fps=0.0, active_fps=2.0)
+        streamer_race = PhoneScreenStreamer(VideoSourceMux(PhoneScreenSource(bridge_race, cfg_race)), cfg_race)
+        tr_race = _FakeTransport()
+        await streamer_race.start(tr_race, push_initial=False)
+
+        push_task = asyncio.create_task(streamer_race.push_now(force=True, reason="race_test"))
+        await asyncio.wait_for(bridge_race.capture_started.wait(), timeout=1.0)
+        streamer_race.pause()
+        bridge_race.release_capture.set()
+        sent = await push_task
+        assert sent is False
+        assert len(tr_race.frames) == 0
+        await streamer_race.stop()
+
+        # H4: Active burst on static screen MUST pace at active_fps (no 50ms busy-spin!)
+        bridge_pace = _FakePhoneBridgeForVision()
+        cfg_pace = VisionConfig(
+            enabled=True,
+            idle_fps=0.0,
+            active_fps=4.0,  # 250ms per poll
+            active_burst_sec=0.45,
+            dedup_identical_frames=True,
+        )
+        streamer_pace = PhoneScreenStreamer(VideoSourceMux(PhoneScreenSource(bridge_pace, cfg_pace)), cfg_pace)
+        tr_pace = _FakeTransport()
+        await streamer_pace.start(tr_pace, push_initial=True)
+        calls_after_init = bridge_pace.calls
+        streamer_pace.notify_user_speech()
+        await asyncio.sleep(0.36)
+        extra_calls = bridge_pace.calls - calls_after_init
+        # At 4 FPS over 0.36s, should be 1-2 polls (never ~7 polls from 50ms busy-spin)
+        assert 1 <= extra_calls <= 3
+        assert streamer_pace.metrics["frames_deduped"] >= 1
+        assert len(tr_pace.frames) == 1
+        await streamer_pace.stop()
+
+    asyncio.run(_run())

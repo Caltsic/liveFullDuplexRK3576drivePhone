@@ -573,3 +573,223 @@ def test_orchestrator_sliding_transcript_stop_queued_notices_and_go_away_resumpt
         await orch.shutdown()
 
     asyncio.run(_run())
+
+
+def test_orchestrator_regressions_h2_h3_h5_m2_m3_m4() -> None:
+    """Regressions for H2 (batch short-circuit + re-block), H3 (interrupt/TTL vision resume), H5 (goAway failure teardown), M2 (model_speaking notice queue + extended speech flush), M3 (counter & subturn), M4 (stop-phrase negation)."""
+
+    class _CountingPhoneCtrl(FakePhoneCtrl):
+        def __init__(self) -> None:
+            self.taps: list[dict[str, Any]] = []
+            self.reblock_once = False
+
+        def tap(self, **kwargs: Any) -> dict[str, Any]:
+            self.taps.append(dict(kwargs))
+            if kwargs.get("text") == "二次校验":
+                if self.reblock_once and kwargs.get("confirm_token") == "tok_dir_1":
+                    self.reblock_once = False
+
+                    class _Guard2(RuntimeError):
+                        code = "confirmation_required"
+                        confirmation = {
+                            "confirm_token": "tok_dir_2",
+                            "action_summary": "tap:text:二次校验(step2)",
+                            "reasons": ["second_step"],
+                            "risk_level": "critical",
+                            "expires_in_sec": 60.0,
+                        }
+
+                    raise _Guard2("second guard")
+                if kwargs.get("confirm_token") not in ("tok_dir_1", "tok_dir_2"):
+                    class _Guard1(RuntimeError):
+                        code = "confirmation_required"
+                        confirmation = {
+                            "confirm_token": "tok_dir_1",
+                            "action_summary": "tap:text:二次校验",
+                            "reasons": ["first_step"],
+                            "risk_level": "critical",
+                            "expires_in_sec": 60.0,
+                        }
+
+                    raise _Guard1("first guard")
+                return {"ok": True, "action": "tap", "point": [100, 200], "text": kwargs.get("text")}
+            return super().tap(**kwargs)
+
+    async def _run() -> None:
+        # --- Part A: H2 (batch short-circuit + nested re-block), H3 (interrupt + TTL), M2, M3, M4 ---
+        tr = FakeVoiceTransport()
+        audio = NullAudioIO(record_playback=True)
+        ctrl = _CountingPhoneCtrl()
+        ctrl.reblock_once = True
+        bridge = PhoneBridge(controller=ctrl, fastpath=FakeFastPath())
+        slow = FakeSlowBrain(bridge)
+        vsrc = _FakeVideoSource()
+        vcfg = VisionConfig(enabled=True, idle_fps=0.0, post_action_delay_sec=0.03)
+        streamer = PhoneScreenStreamer(VideoSourceMux(vsrc), vcfg)
+        cfg = AppConfig(
+            live=LiveConfig(token="fake", idle_timeout_sec=60.0),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="null"),
+            vision=vcfg,
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        orch = DualBrainOrchestrator(
+            cfg,
+            transport_factory=lambda: tr,
+            audio_io=audio,
+            phone_bridge=bridge,
+            slow_brain=slow,
+            vision_streamer=streamer,
+        )
+        await orch.start()
+        await orch.open_session(start_capture=False, start_vision=True)
+
+        # H2: Multi-call batch [blocked_tap, innocent_tap] MUST short-circuit innocent_tap
+        # while still returning functionResponses for BOTH call_ids!
+        taps_before = len(ctrl.taps)
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(
+                    ToolCallItem(call_id="c_blk", name="phone_tap", args={"text": "二次校验"}),
+                    ToolCallItem(call_id="c_after", name="phone_tap", args={"text": "蓝牙"}),
+                ),
+            )
+        )
+        await asyncio.sleep(0.08)
+        assert len(ctrl.taps) == taps_before + 1  # second tap NEVER ran!
+        assert orch.state == AssistantState.NEED_CONFIRM
+        assert streamer.is_paused is True
+        batch_resp = tr.sent_tool_responses[-1]
+        assert [r["id"] for r in batch_resp] == ["c_blk", "c_after"]
+        assert batch_resp[0]["scheduling"] == "INTERRUPT"
+        assert batch_resp[1]["response"]["error"] == "aborted_pending_confirmation"
+
+        # H2: Approving tok_dir_1 triggers nested guard block (tok_dir_2) -> vision MUST stay paused & scheduling=INTERRUPT!
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(
+                    ToolCallItem(
+                        call_id="c_app1",
+                        name="phone_confirm_action",
+                        args={"decision": "approve", "confirm_token": "tok_dir_1"},
+                    ),
+                ),
+            )
+        )
+        await asyncio.sleep(0.08)
+        assert orch.state == AssistantState.NEED_CONFIRM
+        assert streamer.is_paused is True
+        assert tr.sent_tool_responses[-1][0]["response"]["need_confirm"] is True
+        assert tr.sent_tool_responses[-1][0]["scheduling"] == "INTERRUPT"
+
+        # H3: interrupt_all() MUST clear pending confirmation and resume paused vision!
+        await orch.interrupt_all(reason="test_cancel_confirm")
+        assert bridge.pending_confirmation is None
+        assert streamer.is_paused is False
+        assert orch.state == AssistantState.LISTENING
+
+        # H3: Expired NEED_CONFIRM TTL MUST resume vision and exit NEED_CONFIRM!
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_exp", name="phone_tap", args={"text": "立刻付款"}),),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert orch.state == AssistantState.NEED_CONFIRM and streamer.is_paused is True
+        # Force expiry of pending confirmation
+        from dataclasses import replace as _dc_replace
+
+        assert bridge._pending_confirmation is not None
+        bridge._pending_confirmation = _dc_replace(bridge._pending_confirmation, expires_at=0.0)
+        # Trigger watchdog check via short wait (loop polls every 1s)
+        await asyncio.sleep(1.15)
+        assert bridge.pending_confirmation is None
+        assert streamer.is_paused is False
+        assert orch.state == AssistantState.LISTENING
+
+        # M4: Negated/question stop phrases MUST NOT trigger interrupt; real stop phrases MUST!
+        tok = bridge.tasks.begin_task("m4_test")
+        orch._direct_action_in_flight = True
+        tr.push_event(VoiceEvent(kind="input_transcript", text="千万别停下", detail={"finished": True}))
+        await asyncio.sleep(0.03)
+        assert tok.is_cancelled is False
+        tr.push_event(VoiceEvent(kind="input_transcript", text="帮我看看怎么取消", detail={"finished": True}))
+        await asyncio.sleep(0.03)
+        assert tok.is_cancelled is False
+        tr.push_event(VoiceEvent(kind="input_transcript", text="好了，先停下", detail={"finished": True}))
+        await asyncio.sleep(0.03)
+        assert tok.is_cancelled is True
+        orch._direct_action_in_flight = False
+
+        # M2: Background notice arriving while _model_speaking=True MUST queue even if state became NEED_CONFIRM!
+        tr.sent_text_turns.clear()
+        tr.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x02" * 20))
+        await asyncio.sleep(0.03)
+        assert orch._model_speaking is True
+        await orch._set_state(AssistantState.NEED_CONFIRM, reason="sim_slow_confirm_mid_speech")
+        await orch._notify_live_background("[系统通知·需要用户二次确认] 测试排队")
+        assert len(tr.sent_text_turns) == 0  # queued because _model_speaking is True!
+        tr.push_event(VoiceEvent(kind="turn_complete"))
+        await asyncio.sleep(0.04)
+        assert len(tr.sent_text_turns) == 1
+        assert "测试排队" in tr.sent_text_turns[0]
+
+        # M3: NON_BLOCKING tool whose 0-audio sub-turn already arrived MUST NOT swallow the real turn_complete!
+        tr.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_m3", name="phone_get_status", args={}),),
+            )
+        )
+        await asyncio.sleep(0.04)
+        # First turn_complete (0 audio) is suppressed as sub-turn; second turn_complete with audio finishes turn!
+        tr.push_event(VoiceEvent(kind="turn_complete"))
+        await asyncio.sleep(0.02)
+        tr.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x02\x03" * 20))
+        tr.push_event(VoiceEvent(kind="turn_complete"))
+        await asyncio.sleep(0.04)
+        assert orch._model_speaking is False
+        assert orch.state == AssistantState.LISTENING
+
+        await orch.shutdown()
+
+        # --- Part B: H5 (goAway reconnect failure after old transport died tears down cleanly, no zombie session!) ---
+        class _FailConnectTransport(FakeVoiceTransport):
+            async def connect(self, **kwargs: Any) -> None:
+                raise RuntimeError("upstream refused reconnect")
+
+        tr_live = FakeVoiceTransport()
+        call_n = 0
+
+        def _factory_fail() -> FakeVoiceTransport:
+            nonlocal call_n
+            call_n += 1
+            return tr_live if call_n == 1 else _FailConnectTransport()
+
+        orch2 = DualBrainOrchestrator(
+            AppConfig(
+                live=LiveConfig(token="fake", idle_timeout_sec=60.0, enable_session_resumption=True),
+                slow_brain=SlowBrainConfig(api_key="fake"),
+                audio=AudioConfig(backend="null"),
+                vision=VisionConfig(enabled=False),
+                ui_bus=UIBusConfig(enabled=False),
+            ),
+            transport_factory=_factory_fail,
+            audio_io=NullAudioIO(),
+            phone_bridge=PhoneBridge(controller=FakePhoneCtrl(), fastpath=FakeFastPath()),
+        )
+        await orch2.start()
+        await orch2.open_session(start_capture=False, start_vision=False)
+        tr_live.push_event(VoiceEvent(kind="session_resumption_update", detail={"handle": "h_fail", "resumable": True}))
+        tr_live.push_event(VoiceEvent(kind="go_away", detail={"timeLeft": "1s"}))
+        # Simulate old transport closing while reconnect fails
+        await tr_live.close()
+        await asyncio.sleep(0.12)
+        assert orch2.is_session_active is False
+        assert orch2.state == AssistantState.SLEEP_KWS
+        await orch2.shutdown()
+
+    asyncio.run(_run())
