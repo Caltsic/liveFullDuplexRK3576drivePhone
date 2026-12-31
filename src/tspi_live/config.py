@@ -99,6 +99,26 @@ def normalize_model_name(name: str, *, with_models_prefix: bool) -> str:
     return f"models/{bare}" if with_models_prefix else bare
 
 
+def _parse_bool_env(raw: str, default: bool) -> bool:
+    low = (raw or "").strip().lower()
+    if not low:
+        return default
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _parse_optional_enum(raw: str, default: str | None) -> str | None:
+    clean = (raw or "").strip().upper()
+    if not clean:
+        return default
+    if clean in ("NONE", "OFF", "NULL", "DISABLE", "DISABLED"):
+        return None
+    return clean
+
+
 @dataclass(frozen=True)
 class LiveConfig:
     """Configuration for the fast-brain Gemini Live WebSocket channel."""
@@ -111,6 +131,11 @@ class LiveConfig:
     fallback_model: str = DEFAULT_LIVE_FALLBACK_MODEL
     response_modalities: tuple[str, ...] = ("AUDIO",)
     voice_name: str = "Aoede"
+    thinking_level: str | None = "MINIMAL"
+    media_resolution: str | None = None
+    enable_non_blocking_tools: bool = True
+    enable_session_resumption: bool = True
+    enable_context_compression: bool = True
     enable_input_transcription: bool = True
     enable_output_transcription: bool = True
     connect_timeout_sec: float = 15.0
@@ -136,6 +161,11 @@ class LiveConfig:
             "fallback_model": self.fallback_model,
             "response_modalities": list(self.response_modalities),
             "voice_name": self.voice_name,
+            "thinking_level": self.thinking_level,
+            "media_resolution": self.media_resolution,
+            "enable_non_blocking_tools": self.enable_non_blocking_tools,
+            "enable_session_resumption": self.enable_session_resumption,
+            "enable_context_compression": self.enable_context_compression,
             "enable_input_transcription": self.enable_input_transcription,
             "enable_output_transcription": self.enable_output_transcription,
             "idle_timeout_sec": self.idle_timeout_sec,
@@ -186,6 +216,11 @@ class LiveConfig:
             ),
             response_modalities=mods,
             voice_name=_get("TSPI_LIVE_VOICE", "Aoede"),
+            thinking_level=_parse_optional_enum(_get("TSPI_LIVE_THINKING_LEVEL", ""), "MINIMAL"),
+            media_resolution=_parse_optional_enum(_get("TSPI_LIVE_MEDIA_RESOLUTION", ""), None),
+            enable_non_blocking_tools=_parse_bool_env(_get("TSPI_LIVE_NON_BLOCKING_TOOLS", ""), True),
+            enable_session_resumption=_parse_bool_env(_get("TSPI_LIVE_SESSION_RESUMPTION", ""), True),
+            enable_context_compression=_parse_bool_env(_get("TSPI_LIVE_CONTEXT_COMPRESSION", ""), True),
             idle_timeout_sec=_float("TSPI_LIVE_IDLE_TIMEOUT_SEC", 60.0, 5.0, 600.0),
             farewell_timeout_sec=_float("TSPI_LIVE_FAREWELL_TIMEOUT_SEC", 12.0, 2.0, 60.0),
         )
@@ -304,12 +339,76 @@ class UIBusConfig:
 
 
 @dataclass(frozen=True)
+class VisionConfig:
+    """Event-driven adaptive Live Vision Stream configuration (0 FPS idle -> 1-2 FPS active)."""
+
+    enabled: bool = True
+    max_width: int = 540
+    jpeg_quality: int = 72
+    max_jpeg_bytes: int = 98304
+    idle_fps: float = 0.0
+    active_fps: float = 1.5
+    active_burst_sec: float = 4.0
+    post_action_delay_sec: float = 0.12
+    post_swipe_delay_sec: float = 0.42
+    enable_som_overlay: bool = True
+    enable_click_echo: bool = True
+    som_font_size: int = 16
+    skip_container_area_ratio: float = 0.60
+    dedup_identical_frames: bool = True
+    dedup_luma_threshold: float = 2.0
+
+    def as_safe_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "max_width": self.max_width,
+            "jpeg_quality": self.jpeg_quality,
+            "max_jpeg_bytes": self.max_jpeg_bytes,
+            "idle_fps": self.idle_fps,
+            "active_fps": self.active_fps,
+            "active_burst_sec": self.active_burst_sec,
+            "post_action_delay_sec": self.post_action_delay_sec,
+            "post_swipe_delay_sec": self.post_swipe_delay_sec,
+            "enable_som_overlay": self.enable_som_overlay,
+            "enable_click_echo": self.enable_click_echo,
+            "som_font_size": self.som_font_size,
+            "dedup_identical_frames": self.dedup_identical_frames,
+        }
+
+    @classmethod
+    def from_env(cls, *, environ: Mapping[str, str] | None = None) -> "VisionConfig":
+        src_env = os.environ if environ is None else environ
+
+        def _float(key: str, default: float, lo: float, hi: float) -> float:
+            raw = (src_env.get(key) or "").strip()
+            if not raw:
+                return default
+            try:
+                v = float(raw)
+            except ValueError:
+                return default
+            return max(lo, min(hi, v))
+
+        return cls(
+            enabled=_parse_bool_env(src_env.get("TSPI_VISION_ENABLED", ""), True),
+            active_fps=_float("TSPI_VISION_ACTIVE_FPS", 1.5, 0.2, 4.0),
+            idle_fps=_float("TSPI_VISION_IDLE_FPS", 0.0, 0.0, 1.0),
+            active_burst_sec=_float("TSPI_VISION_ACTIVE_BURST_SEC", 4.0, 0.5, 30.0),
+            post_action_delay_sec=_float("TSPI_VISION_POST_ACTION_DELAY_SEC", 0.12, 0.02, 2.0),
+            post_swipe_delay_sec=_float("TSPI_VISION_POST_SWIPE_DELAY_SEC", 0.42, 0.05, 2.5),
+            enable_som_overlay=_parse_bool_env(src_env.get("TSPI_VISION_SOM", ""), True),
+            enable_click_echo=_parse_bool_env(src_env.get("TSPI_VISION_CLICK_ECHO", ""), True),
+        )
+
+
+@dataclass(frozen=True)
 class AppConfig:
     """Top-level configuration bundle for `DualBrainOrchestrator`."""
 
     live: LiveConfig = field(default_factory=LiveConfig)
     slow_brain: SlowBrainConfig = field(default_factory=SlowBrainConfig)
     audio: AudioConfig = field(default_factory=AudioConfig)
+    vision: VisionConfig = field(default_factory=VisionConfig)
     ui_bus: UIBusConfig = field(default_factory=UIBusConfig)
     phone_serial: str | None = None
     enable_camera: bool = False
@@ -328,6 +427,7 @@ class AppConfig:
                 "capture_device": self.audio.capture_device,
                 "playback_device": self.audio.playback_device,
             },
+            "vision": self.vision.as_safe_dict(),
             "ui_bus": {
                 "enabled": self.ui_bus.enabled,
                 "unix_socket_path": self.ui_bus.unix_socket_path,
@@ -350,6 +450,7 @@ class AppConfig:
         return cls(
             live=LiveConfig.from_env(env_file=live_env_file, environ=src_env),
             slow_brain=SlowBrainConfig.from_env(env_file=slow_env_file, environ=src_env),
+            vision=VisionConfig.from_env(environ=src_env),
             phone_serial=src_env.get("TSPI_PHONE_SERIAL", "").strip() or None,
         )
 

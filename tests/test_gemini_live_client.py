@@ -189,5 +189,144 @@ def test_build_live_setup_payload_explicit_audio_modality() -> None:
     payload = build_live_setup_payload(cfg)
     assert payload["setup"]["model"] == "models/gemini-3.1-flash-live-preview"
     assert payload["setup"]["generationConfig"]["responseModalities"] == ["AUDIO"]
+    # Fallback 3.1-flash omits Gemini 4 thinkingLevel automatically
+    assert "thinkingConfig" not in payload["setup"]["generationConfig"]
     assert "inputAudioTranscription" in payload["setup"]
     assert "outputAudioTranscription" in payload["setup"]
+    assert payload["setup"]["contextWindowCompression"] == {"slidingWindow": {}}
+    assert payload["setup"]["sessionResumption"] == {}
+
+    # Primary gemini-4-live includes thinkingLevel, mediaResolution, NON_BLOCKING, and resumption handle
+    cfg4 = LiveConfig(
+        model="gemini-4-live",
+        thinking_level="MINIMAL",
+        media_resolution="MEDIA_RESOLUTION_MEDIUM",
+    )
+    tools = [{"name": "phone_tap", "behavior": "NON_BLOCKING", "parameters": {"type": "OBJECT", "properties": {}}}]
+    p4 = build_live_setup_payload(cfg4, tool_declarations=tools, resumption_handle="h_123")
+    assert p4["setup"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
+    assert p4["setup"]["generationConfig"]["mediaResolution"] == "MEDIA_RESOLUTION_MEDIUM"
+    assert p4["setup"]["sessionResumption"] == {"handle": "h_123"}
+    assert p4["setup"]["tools"][0]["functionDeclarations"][0]["behavior"] == "NON_BLOCKING"
+
+    # Compat mode strips NON_BLOCKING without mutating caller's tool dict
+    p4_compat = build_live_setup_payload(
+        cfg4,
+        tool_declarations=tools,
+        include_non_blocking=False,
+        include_thinking=False,
+        include_media_resolution=False,
+        include_resumption=False,
+        include_compression=False,
+    )
+    assert "behavior" not in p4_compat["setup"]["tools"][0]["functionDeclarations"][0]
+    assert tools[0]["behavior"] == "NON_BLOCKING"
+    assert "thinkingConfig" not in p4_compat["setup"]["generationConfig"]
+    assert "sessionResumption" not in p4_compat["setup"]
+
+
+def test_gemini_live_client_video_scheduling_resumption_and_1007_compat() -> None:
+    async def _run() -> None:
+        received_setups: list[dict] = []
+        received_msgs: list[dict] = []
+
+        async def _mock_server(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                raw = await reader.readuntil(b"\r\n\r\n")
+                headers = {}
+                for ln in raw.decode("iso-8859-1").split("\r\n")[1:]:
+                    if ":" in ln:
+                        k, v = ln.split(":", 1)
+                        headers[k.strip().lower()] = v.strip()
+                accept = compute_ws_accept(headers["sec-websocket-key"])
+                writer.write(
+                    (
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                    ).encode("ascii")
+                )
+                await writer.drain()
+
+                _, _, setup_raw = await read_ws_frame(reader, require_masked=True)
+                setup_msg = json.loads(setup_raw.decode("utf-8"))
+                received_setups.append(setup_msg)
+
+                # Reject first attempt with 1007 if thinkingConfig present (test auto-downgrade!)
+                if len(received_setups) == 1 and "thinkingConfig" in setup_msg["setup"]["generationConfig"]:
+                    writer.write(
+                        encode_ws_frame(
+                            OPCODE_CLOSE,
+                            struct.pack("!H", 1007) + b"unsupported thinkingConfig",
+                            fin=True,
+                            masked=False,
+                        )
+                    )
+                    await writer.drain()
+                    return
+
+                writer.write(encode_ws_frame(OPCODE_TEXT, json.dumps({"setupComplete": {}}).encode(), fin=True, masked=False))
+                writer.write(
+                    encode_ws_frame(
+                        OPCODE_TEXT,
+                        json.dumps({"sessionResumptionUpdate": {"newHandle": "tok_resume_abc", "resumable": True}}).encode(),
+                        fin=True,
+                        masked=False,
+                    )
+                )
+                await writer.drain()
+
+                for _ in range(2):
+                    _, op, payload = await read_ws_frame(reader, require_masked=True)
+                    if op == OPCODE_CLOSE:
+                        break
+                    received_msgs.append(json.loads(payload.decode("utf-8")))
+
+                writer.write(encode_ws_frame(OPCODE_CLOSE, struct.pack("!H", 1000), fin=True, masked=False))
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(_mock_server, host="127.0.0.1", port=0)
+        port = int(server.sockets[0].getsockname()[1])
+        try:
+            cfg = LiveConfig(
+                ws_url=f"ws://127.0.0.1:{port}/ws",
+                token="test-token",
+                model="models/gemini-4-live",
+                ping_interval_sec=0.0,
+            )
+            client = GeminiLiveClient(cfg, allow_fallback=False)
+            tools = [{"name": "phone_tap", "behavior": "NON_BLOCKING", "parameters": {"type": "OBJECT", "properties": {}}}]
+            await client.connect(tool_declarations=tools)
+
+            # Should have downgraded cleanly on 1007 to compat mode (still on primary model!)
+            assert len(received_setups) == 2
+            assert client.compat_downgraded is True
+            assert client.non_blocking_supported is False
+            assert "behavior" not in received_setups[1]["setup"]["tools"][0]["functionDeclarations"][0]
+
+            # Send video frame + tool response (scheduling MUST be stripped in compat mode)
+            await client.send_video_jpeg(b"\xff\xd8FAKEJPG\xff\xd9")
+            await client.send_tool_responses(
+                [{"id": "c1", "name": "phone_tap", "response": {"ok": True}, "scheduling": "SILENT"}]
+            )
+
+            ev_kinds = []
+            async for ev in client.events():
+                ev_kinds.append(ev.kind)
+                if ev.kind == "closed":
+                    break
+            assert "session_resumption_update" in ev_kinds
+            assert client.latest_resumption_handle == "tok_resume_abc"
+            assert received_msgs[0]["realtimeInput"]["video"]["mimeType"] == "image/jpeg"
+            assert base64.b64decode(received_msgs[0]["realtimeInput"]["video"]["data"]) == b"\xff\xd8FAKEJPG\xff\xd9"
+            assert "scheduling" not in received_msgs[1]["toolResponse"]["functionResponses"][0]
+            await client.close()
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(_run())

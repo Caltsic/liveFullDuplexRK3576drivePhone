@@ -1,11 +1,13 @@
 # liveFullDuplexRK3576drivePhone (`tspi-live`)
 
-Stage-2 **Full-Duplex Live Voice + Persistent Slow-Brain Dual-Loop Smartphone Control** runtime for the **LCSC TaishanPi 3M (RK3576, Debian 12 arm64, non-root `lckfb`)**.
+Stage-2 **Skydive-Class Native Full-Duplex Audio + Live Vision Smartphone Control** runtime for the **LCSC TaishanPi 3M (RK3576, Debian 12 arm64, non-root `lckfb`)**.
+
+> Detailed design, verified RK3576 + `RMX5090` probe benchmarks, and the 4-PR evolution roadmap live in [docs/ARCHITECTURE_AND_ROADMAP.md](docs/ARCHITECTURE_AND_ROADMAP.md).
 
 ## Architecture
 
 ```text
-  Bluetooth HFP / ES8388 / WAV            3.1" MIPI Screen / Local Clients
+  Bluetooth HFP / ES8388 / WAV              3.1" MIPI Screen / Local Clients
       (16kHz in / 24kHz out)                    (Unix Socket / Local WS)
                 │                                          ▲
                 ▼                                          │ JSON state & control
@@ -18,32 +20,39 @@ Stage-2 **Full-Duplex Live Voice + Persistent Slow-Brain Dual-Loop Smartphone Co
                ▼                                           │
      ┌─────────────────────────────────────────────────────┴────────────┐
      │                     DualBrainOrchestrator                        │
-     │  - Full-duplex barge-in (`interrupted` -> instant flush + <2ms)  │
+     │  - Full-duplex barge-in (`interrupted` + sliding ASR stop <2ms)  │
+     │  - `goAway` transparent reconnect (`sessionResumption` handle)   │
+     │  - Queued background notices (no mid-turn collision)             │
      │  - Graceful `end_voice_session` (toolResponse -> farewell -> end)│
-     │  - Idle/silence fallback timeout (default 60s)                   │
      └────────────┬──────────────────────┬───────────────────────┬──────┘
                   │                      │                       │
-        Fast Brain (WSS)          L0 FastPath (<150ms)     Slow Brain (HTTP Keep-Alive)
+        Primary Pilot (WSS)     Adaptive Live Vision     Unattended Deep Tasks
+     Audio + Video + NON_BLOCK  (0 FPS idle / 1-2 FPS)    (HTTP/1.1 Keep-Alive)
                   ▼                      ▼                       ▼
      ┌────────────────────┐   ┌────────────────────┐   ┌────────────────────────┐
-     │  GeminiLiveClient  │   │    PhoneBridge     │◄──┤    HeliumSlowBrain     │
-     │ models/gemini-4-live   │ (in-process SDK:   │   │ gemini-helium-low/med  │
-     │ fallback 3.1-flash │   │  PhoneController,  │   │ Keep-Alive direct POST │
-     │ 16k in / 24k out   │   │  FastPathRouter,   │   │ + Vision + Guard pause │
-     └────────────────────┘   │  TaskController,   │   └────────────────────────┘
-                              │  ActionGuard)      │
-                              └─────────┬──────────┘
-                                        │ USB ADB (anti-emulator isolated)
-                                        ▼
+     │  GeminiLiveClient  │◄──┤PhoneScreenStreamer │   │    HeliumSlowBrain     │
+     │ models/gemini-4-live   │  VideoSourceMux    │   │ gemini-helium-low/med  │
+     │ fallback 3.1-flash │   │  Leaf SoM + Echo   │   │ UI-tree first + v0.3.0 │
+     │ 16k in / 24k out   │   │  FLAG_SECURE gate  │   │ diff/plan/scroll/roi   │
+     └─────────┬──────────┘   └──────────┬─────────┘   └───────────┬────────────┘
+               │ Direct Hand-Eye (85%)   │                         │
+               ▼                         ▼                         ▼
+     ┌──────────────────────────────────────────────────────────────────────────┐
+     │              PhoneBridge (in-process `tspi_phone` v0.3.0 SDK)            │
+     │  Hybrid tap(text/ref/x,y) · swipe · type_text · key · open_app ·         │
+     │  scroll_find · ActionGuard mandatory human confirmation · <2ms interrupt │
+     └───────────────────────────────────┬──────────────────────────────────────┘
+                                         │ USB ADB (anti-emulator isolated)
+                                         ▼
                                Physical Android Phone
 ```
 
 ### Core Engineering Principles
-- **Zero External Runtime Dependencies**: Pure Python 3.10+ stdlib (`asyncio` RFC 6455 WebSocket + HTTP/1.1 Keep-Alive + `tspi_phone` public SDK). Runs cleanly on RK3576 Debian 12 without `pip`.
-- **Zero Per-Utterance CLI Spawn**: Keeps `PhoneController`, preloaded tool schemas, and HTTP/1.1 Keep-Alive connections warm in-process.
-- **Strict Secret Isolation**: Loads credentials solely from `/home/lckfb/.config/tspi-live/.env` (`0600`) and `~/.gemini/antigravity-cli/.env` (`0600`); secrets are never committed or logged.
-- **Mandatory `ActionGuard` Human Confirmation**: Payment, banking, password, and `FLAG_SECURE` screens pause into `NEED_CONFIRM` and require explicit user approval with a single-use `confirm_token`.
-- **Graceful `end_voice_session`**: Sends `toolResponse` → waits for farewell audio & `turnComplete` → drains playback queue → disconnects cleanly back to `SLEEP_KWS`.
+- **Live Eyes + Direct Hand-Eye Pilot**: Streams event-driven `540px` phone frames (`0 FPS` when idle/static, `1–2 FPS` when active, `+120 ms` / `+420 ms` async Push-on-Change after actions) with leaf-only `#ref` SoM badges and faint click-echo circles directly into `models/gemini-4-live` via `realtimeInput.video`.
+- **Zero-Wait `NON_BLOCKING` Execution**: Direct hand-eye primitives (`phone_tap`, `phone_swipe`, `phone_type_text`, `phone_key`, `phone_open_app`, `phone_scroll_find`) execute immediately through `PhoneBridge` with `SILENT`/`WHEN_IDLE`/`INTERRUPT` scheduling and automatic `1007` compat fallback.
+- **Unattended Deep Batch Specialist**: `HeliumSlowBrain` handles complex multi-page tasks (`delegate_deep_task`) using the full `tspi_phone v0.3.0` toolkit (`observe_after="diff"`, `ui_epoch`, `phone_plan`, `phone_scroll_find`, `phone_collect_list`, `phone_observe_roi`, `open_deeplink`, UI-tree first).
+- **Zero External Runtime Dependencies**: Pure Python 3.10+ stdlib + `tspi_phone` (Pillow optional for SoM/echo drawing; `tspi_cam` strictly optional via `VideoSourceMux`).
+- **Strict Secret Isolation & Mandatory `ActionGuard`**: Credentials live strictly in `0600` board `.env` files; `FLAG_SECURE` and password screens are never streamed to video; sensitive/payment actions always pause into `NEED_CONFIRM` requiring an explicit single-use `confirm_token`.
 
 ## Quick Start (TaishanPi RK3576, non-root `lckfb`)
 
@@ -51,19 +60,19 @@ Stage-2 **Full-Duplex Live Voice + Persistent Slow-Brain Dual-Loop Smartphone Co
 # 1. Health check (Live REST, Slow-Brain REST, tspi_phone, RK3576 NPU, audio tools)
 tspi-live doctor
 
-# 2. Scripted Live voice + tool-calling test (saves 24kHz reply audio to WAV)
-tspi-live text-session \
-  --prompt "帮我查一下手机电量和当前打开的界面" \
+# 2. Live Vision + Direct Hand-Eye scripted session (saves 24kHz reply audio to WAV)
+tspi-live text-session --vision \
+  --prompt "看看屏幕上有什么，帮我打开蓝牙设置" \
   --output-wav /tmp/reply.wav --json
 
 # 3. Full-duplex 16kHz WAV input -> 24kHz WAV output test (no headset required)
 tspi-live wav-test --input-wav /tmp/query_16k.wav --output-wav /tmp/reply_24k.wav
 
-# 4. Direct persistent-HTTP Helium slow-brain test
-tspi-live slow-brain "查看手机当前电量并告诉我"
+# 4. Direct persistent-HTTP Helium slow-brain test (v0.3.0 primitives)
+tspi-live slow-brain "打开设置并收集首页可见的主要设置项"
 
-# 5. Persistent assistant daemon (PipeWire BT HFP / ES8388 + Local UI Event Bus)
-tspi-live run --audio-backend pipewire --auto-wake
+# 5. Persistent Skydive assistant daemon (Live Vision + PipeWire + Local UI Event Bus)
+tspi-live run --audio-backend pipewire --vision --auto-wake
 ```
 
 ## Running Tests

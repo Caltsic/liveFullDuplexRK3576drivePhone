@@ -1,8 +1,13 @@
-"""In-process persistent bridge to Stage-1 `tspi_phone` SDK (zero CLI subprocess spawn).
+"""In-process persistent bridge to Stage-1 `tspi_phone` v0.3.0 SDK (zero CLI subprocess spawn).
 
 Responsibilities:
 - Owns a warm `PhoneController`, `FastPathRouter`, and `TaskController`.
 - Preserves Stage-1 anti-emulator isolation, non-root `lckfb` execution, and `ActionGuard`.
+- Exposes direct Live hand-eye primitives (`execute_direct_tool`) with Hybrid `tap(text/ref/x,y)`
+  grounding, click-echo coordinate extraction, and `StaleElementError` refresh hints.
+- Exposes the full Stage-1 `tspi_phone v0.3.0` high-leverage toolkit to `HeliumSlowBrain`
+  (`observe_after='diff'`, `ui_epoch`/`expected_epoch`, `phone_plan`, `phone_scroll_find`,
+  `phone_collect_list`, `phone_observe_roi`, `open_deeplink`, UI-tree first).
 - Implements the single-use `PendingConfirmation` state machine for `GuardBlockedError`
   (NEVER disables or auto-bypasses `ActionGuard`).
 - Exposes lock-free `< 2 ms` `interrupt()` via `TaskController.interrupt()`.
@@ -12,6 +17,7 @@ Responsibilities:
 from __future__ import annotations
 
 import asyncio
+import base64
 import secrets
 import threading
 import time
@@ -20,39 +26,71 @@ from typing import Any, Callable
 from .events import PendingConfirmation
 from .exceptions import ConfirmationError, LiveError
 
-# Compact preloaded Gemini functionDeclarations matching `tspi_phone`'s public SDK
+# Compact preloaded Gemini functionDeclarations matching `tspi_phone` v0.3.0 public SDK
 SLOW_BRAIN_TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
         "name": "phone_status",
-        "description": "Fast read-only screen state: on/off, locked, foreground package/activity, flag_secure, resolution; optional battery/wifi/bt/volume.",
+        "description": (
+            "Fast read-only screen state: on/off, locked, foreground package/activity, flag_secure, "
+            "resolution; optional battery/wifi/bt/volume and zero-screenshot IME state."
+        ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "include_sysinfo": {"type": "BOOLEAN", "description": "Include battery, Wi-Fi, Bluetooth, and media volume."},
+                "include_ime": {"type": "BOOLEAN", "description": "Include IME visibility, focus, password inputType, and Enter action."},
             },
         },
     },
     {
         "name": "phone_observe",
-        "description": "Unified low-context perception: screen state + #ref interactive UI elements + downscaled JPEG screenshot (<=96KiB). Prefer #ref for taps/inputs.",
+        "description": (
+            "Low-context perception: screen state + #ref interactive UI elements (with ui_epoch/ui_hash/sparse/text_omitted). "
+            "UI-tree first (include_screenshot defaults to false); set include_screenshot=true only when sparse/text_omitted or visual inspection is needed."
+        ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "include_screenshot": {"type": "BOOLEAN", "description": "Capture downscaled JPEG screenshot (default true)."},
+                "include_screenshot": {"type": "BOOLEAN", "description": "Capture downscaled JPEG screenshot (default false; UI-tree first)."},
                 "ui_mode": {"type": "STRING", "enum": ["auto", "full", "fast", "none"], "description": "UI hierarchy mode (default auto)."},
                 "max_nodes": {"type": "INTEGER", "description": "Max pruned UI elements (default 60)."},
+                "max_chars": {"type": "INTEGER", "description": "Max JSON chars for UI tree (default 4500)."},
                 "force_refresh": {"type": "BOOLEAN", "description": "Bypass UI cache."},
                 "annotate_som": {"type": "BOOLEAN", "description": "Overlay #ref boxes on screenshot for dense visual UIs."},
             },
         },
     },
     {
+        "name": "phone_observe_roi",
+        "description": (
+            "Native-resolution normalized ROI crop & zoom (2-4x sharper than 540px preview, <=96KiB JPEG) "
+            "for dense icons, small prices/text, or sparse UI regions."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "roi": {
+                    "type": "ARRAY",
+                    "items": {"type": "NUMBER"},
+                    "description": "Normalized crop box [x1, y1, x2, y2] in [0.0, 1.0].",
+                },
+                "max_width": {"type": "INTEGER", "description": "Output crop width cap in px (default 1080)."},
+                "annotate_som": {"type": "BOOLEAN", "description": "Draw crop-local #ref boxes."},
+            },
+            "required": ["roi"],
+        },
+    },
+    {
         "name": "phone_tap",
-        "description": "Tap, double-tap, or long-press by #ref, text/desc/res_id locator, or (x,y) coordinates (pixel or normalized 0..1). Guard-checked.",
+        "description": (
+            "Tap, double-tap, or long-press by #ref (+ optional expected_epoch), text/desc/res_id locator, or (x,y). "
+            "Supports atomic observe_after='diff'|'full'. Guard-checked."
+        ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "ref": {"type": "INTEGER", "description": "Element #ref from last phone_observe."},
+                "expected_epoch": {"type": "INTEGER", "description": "ui_epoch guard to reject stale #ref taps."},
                 "text": {"type": "STRING", "description": "Visible text or content-desc substring."},
                 "desc": {"type": "STRING"},
                 "res_id": {"type": "STRING"},
@@ -62,12 +100,14 @@ SLOW_BRAIN_TOOL_DECLARATIONS: list[dict[str, Any]] = [
                 "normalized": {"type": "BOOLEAN", "description": "Interpret (x,y) in [0,1] ratio."},
                 "double_tap": {"type": "BOOLEAN"},
                 "long_press_ms": {"type": "INTEGER"},
+                "observe_after": {"type": "STRING", "enum": ["none", "diff", "full"], "description": "Atomic Act-and-Diff post perception."},
+                "settle_sec": {"type": "NUMBER"},
             },
         },
     },
     {
         "name": "phone_swipe",
-        "description": "Scroll by direction (up|down|left|right), swipe (x1,y1)->(x2,y2), or drag-and-drop (drag=true). Guard-checked.",
+        "description": "Scroll by direction (up|down|left|right), swipe (x1,y1)->(x2,y2), or drag-and-drop (drag=true). Supports observe_after='diff'. Guard-checked.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -80,35 +120,42 @@ SLOW_BRAIN_TOOL_DECLARATIONS: list[dict[str, Any]] = [
                 "drag": {"type": "BOOLEAN"},
                 "distance_ratio": {"type": "NUMBER"},
                 "duration_ms": {"type": "INTEGER"},
+                "observe_after": {"type": "STRING", "enum": ["none", "diff", "full"]},
+                "settle_sec": {"type": "NUMBER"},
             },
         },
     },
     {
         "name": "phone_input",
-        "description": "Input Chinese, Unicode, Emoji, or ASCII text into focused field or target ref/locator. Guard-checked.",
+        "description": "Input Chinese, Unicode, Emoji, or ASCII text into focused field or target ref/locator. Supports expected_epoch & observe_after='diff'. Guard-checked.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "text": {"type": "STRING", "description": "Text to input."},
                 "ref": {"type": "INTEGER", "description": "Optional #ref of input box to focus first."},
+                "expected_epoch": {"type": "INTEGER", "description": "Optional ui_epoch guard for #ref."},
                 "locator_text": {"type": "STRING"},
                 "desc": {"type": "STRING"},
                 "res_id": {"type": "STRING"},
                 "clear_first": {"type": "BOOLEAN"},
                 "submit": {"type": "BOOLEAN", "description": "Press Enter after input."},
+                "observe_after": {"type": "STRING", "enum": ["none", "diff", "full"]},
+                "settle_sec": {"type": "NUMBER"},
             },
             "required": ["text"],
         },
     },
     {
         "name": "phone_key",
-        "description": "Press a single Android key (home|back|enter|volume_up|volume_down|wake|sleep|...) or multi-key chord (keys=['ctrl','a']).",
+        "description": "Press a single Android key (home|back|enter|volume_up|volume_down|wake|sleep|...) or multi-key chord (keys=['ctrl','a']). Supports observe_after='diff'.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "key": {"type": "STRING"},
                 "keys": {"type": "ARRAY", "items": {"type": "STRING"}},
                 "long_press": {"type": "BOOLEAN"},
+                "observe_after": {"type": "STRING", "enum": ["none", "diff", "full"]},
+                "settle_sec": {"type": "NUMBER"},
             },
         },
     },
@@ -126,15 +173,31 @@ SLOW_BRAIN_TOOL_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "name": "phone_app",
-        "description": "Launch/stop/list apps, open URL/deep-link, open Android Settings (wifi|bluetooth|display|...), global search, or statusbar.",
+        "description": (
+            "Launch/stop/list apps, open allowlisted deep-links (open_deeplink/list_deeplinks), discover Android 16 AppFunctions, "
+            "open URL/Android Settings (wifi|bluetooth|display|...), global search, or statusbar. Supports observe_after='diff'."
+        ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "action": {
                     "type": "STRING",
-                    "enum": ["launch", "stop", "list", "open_url", "open_setting", "open_search", "statusbar"],
+                    "enum": [
+                        "launch",
+                        "stop",
+                        "list",
+                        "open_deeplink",
+                        "list_deeplinks",
+                        "app_functions",
+                        "open_url",
+                        "open_setting",
+                        "open_search",
+                        "statusbar",
+                    ],
                 },
                 "app": {"type": "STRING"},
+                "route": {"type": "STRING", "description": "Allowlisted deep-link route (for open_deeplink)."},
+                "params": {"type": "OBJECT", "description": "Template params dict (for open_deeplink)."},
                 "url": {"type": "STRING"},
                 "setting": {"type": "STRING"},
                 "package": {"type": "STRING"},
@@ -142,8 +205,67 @@ SLOW_BRAIN_TOOL_DECLARATIONS: list[dict[str, Any]] = [
                 "query": {"type": "STRING"},
                 "third_party_only": {"type": "BOOLEAN"},
                 "limit": {"type": "INTEGER"},
+                "observe_after": {"type": "STRING", "enum": ["none", "diff", "full"]},
+                "settle_sec": {"type": "NUMBER"},
             },
             "required": ["action"],
+        },
+    },
+    {
+        "name": "phone_plan",
+        "description": (
+            "Controlled speculative micro-plan (1-5 steps, typical 2-3) with per-step fresh ActionGuard, "
+            "fail-fast expect assertions, and final diff. Use for deterministic multi-step UI sequences."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "steps": {
+                    "type": "ARRAY",
+                    "items": {"type": "OBJECT"},
+                    "description": "Ordered step objects with 'op' (tap|double_tap|swipe|input|key|wait|launch|open_deeplink|open_setting|open_search|sleep) and optional 'expect'.",
+                },
+                "settle_sec": {"type": "NUMBER"},
+                "observe_after": {"type": "STRING", "enum": ["none", "diff", "full"]},
+            },
+            "required": ["steps"],
+        },
+    },
+    {
+        "name": "phone_scroll_find",
+        "description": "Scroll locally on RK3576 until a target UI element appears or end-of-list is reached (zero per-swipe LLM turns). Optional tap_on_found (guard-checked).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "text": {"type": "STRING"},
+                "desc": {"type": "STRING"},
+                "res_id": {"type": "STRING"},
+                "exact": {"type": "BOOLEAN"},
+                "direction": {"type": "STRING", "enum": ["up", "down", "left", "right"]},
+                "max_swipes": {"type": "INTEGER"},
+                "distance_ratio": {"type": "NUMBER"},
+                "duration_ms": {"type": "INTEGER"},
+                "settle_sec": {"type": "NUMBER"},
+                "tap_on_found": {"type": "BOOLEAN"},
+                "observe_after": {"type": "STRING", "enum": ["none", "diff", "full"]},
+            },
+        },
+    },
+    {
+        "name": "phone_collect_list",
+        "description": "Scroll locally across pages and collect deduplicated visible list items within budget for 1-turn synthesis/comparison.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "direction": {"type": "STRING", "enum": ["up", "down", "left", "right"]},
+                "max_pages": {"type": "INTEGER"},
+                "max_items": {"type": "INTEGER"},
+                "max_chars": {"type": "INTEGER"},
+                "distance_ratio": {"type": "NUMBER"},
+                "duration_ms": {"type": "INTEGER"},
+                "settle_sec": {"type": "NUMBER"},
+                "clickable_only": {"type": "BOOLEAN"},
+            },
         },
     },
     {
@@ -174,6 +296,39 @@ def is_guard_blocked_exception(exc: BaseException) -> bool:
 def is_task_cancelled_exception(exc: BaseException) -> bool:
     """Detect `tspi_phone.TaskCancelledError` (or compatible cancellation error)."""
     return getattr(exc, "code", "") == "task_cancelled" or isinstance(exc, asyncio.CancelledError)
+
+
+def is_stale_or_missing_element_exception(exc: BaseException) -> bool:
+    """Detect `tspi_phone.StaleElementError` or `ElementNotFoundError`."""
+    code = str(getattr(exc, "code", "") or "")
+    name = type(exc).__name__
+    return code in ("stale_element", "element_not_found") or name in ("StaleElementError", "ElementNotFoundError")
+
+
+def _extract_tap_xy(res: Any) -> tuple[int, int] | None:
+    if not isinstance(res, dict):
+        return None
+    pt = res.get("point")
+    if isinstance(pt, (list, tuple)) and len(pt) == 2:
+        try:
+            return (int(round(float(pt[0]))), int(round(float(pt[1]))))
+        except (TypeError, ValueError):
+            pass
+    if "x" in res and "y" in res:
+        try:
+            return (int(round(float(res["x"]))), int(round(float(res["y"]))))
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _optional_post_observe_kwargs(args: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if args.get("observe_after") is not None:
+        out["observe_after"] = str(args["observe_after"])
+    if args.get("settle_sec") is not None:
+        out["settle_sec"] = float(args["settle_sec"])
+    return out
 
 
 class _FallbackCancellationToken:
@@ -307,7 +462,7 @@ def _create_default_task_controller() -> Any:
 
 
 class PhoneBridge:
-    """Thread-safe, warm, in-process bridge wrapping `tspi_phone` public Python SDK."""
+    """Thread-safe, warm, in-process bridge wrapping `tspi_phone` v0.3.0 public Python SDK."""
 
     def __init__(
         self,
@@ -387,6 +542,7 @@ class PhoneBridge:
         ttl = float(conf.get("expires_in_sec", 60.0) or 60.0)
         reasons_raw = conf.get("reasons") or ()
         reasons = tuple(str(r) for r in reasons_raw) if isinstance(reasons_raw, (list, tuple)) else (str(reasons_raw),)
+        clean_replay = {k: v for k, v in dict(replay_args).items() if k != "confirm_token"}
 
         pending = PendingConfirmation(
             confirm_token=token,
@@ -396,7 +552,7 @@ class PhoneBridge:
             screen_context=dict(conf.get("screen_context") or {}),
             source=source,
             replay_kind=replay_kind,
-            replay_args=dict(replay_args),
+            replay_args=clean_replay,
             expires_at=time.monotonic() + max(1.0, ttl),
             expires_in_sec=ttl,
             task_id=task_id,
@@ -442,6 +598,16 @@ class PhoneBridge:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return {"ok": True, "interrupted": interrupted, "reason": reason, "elapsed_ms": elapsed_ms}
 
+    @staticmethod
+    def create_cancel_token(name: str = "direct") -> Any:
+        """Create a standalone thread-safe `CancellationToken` without clobbering `TaskController`."""
+        try:
+            from tspi_phone import CancellationToken
+
+            return CancellationToken(name=name)
+        except ImportError:
+            return _FallbackCancellationToken(name=name)
+
     def is_interrupt_utterance(self, command: str) -> bool:
         """Fast check whether a short utterance maps to an L0 emergency stop."""
         try:
@@ -451,6 +617,131 @@ class PhoneBridge:
         except Exception:
             low = (command or "").strip().strip(" 。，！？!?.").lower()
             return low in {"stop", "cancel", "abort", "停", "停下", "停止", "别动", "取消", "住手", "别操作了"}
+
+    def capture_vision_frame_sync(
+        self,
+        *,
+        max_width: int = 540,
+        max_inline_bytes: int = 98304,
+        fast_screenshot_only: bool = False,
+        force_refresh: bool = True,
+        cancel_token: Any | None = None,
+    ) -> dict[str, Any] | None:
+        """Capture a raw phone JPEG + UI elements + privacy flags for `PhoneScreenSource`."""
+        ctrl, _ = self._ensure_ready()
+        t0 = time.perf_counter()
+
+        if fast_screenshot_only:
+            if not hasattr(ctrl, "screenshot"):
+                return None
+            st = ctrl.state(cancel_token=cancel_token) if hasattr(ctrl, "state") else None
+            pkg = str(getattr(st, "package", "") or "")
+            act = str(getattr(st, "activity", "") or "")
+            if bool(getattr(st, "flag_secure", False)):
+                return {
+                    "jpeg_bytes": b"",
+                    "package": pkg,
+                    "activity": act,
+                    "flag_secure": True,
+                    "has_password": False,
+                    "ui_epoch": getattr(ctrl, "ui_epoch", None),
+                    "capture_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+            ss = ctrl.screenshot(
+                max_width=max_width,
+                include_base64=True,
+                max_inline_bytes=max_inline_bytes,
+                cancel_token=cancel_token,
+            )
+            b64 = getattr(ss, "inline_base64", "") or ""
+            jpeg_bytes = base64.b64decode(b64) if b64 else b""
+            return {
+                "jpeg_bytes": jpeg_bytes,
+                "width": int(getattr(ss, "width", 0) or 0),
+                "height": int(getattr(ss, "height", 0) or 0),
+                "orig_width": int(getattr(ss, "orig_width", 0) or 0),
+                "orig_height": int(getattr(ss, "orig_height", 0) or 0),
+                "elements": (),
+                "ui_epoch": getattr(ctrl, "ui_epoch", None),
+                "package": pkg,
+                "activity": act,
+                "flag_secure": False,
+                "has_password": False,
+                "capture_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+        if not hasattr(ctrl, "observe"):
+            return None
+        obs = ctrl.observe(
+            include_screenshot=True,
+            ui_mode="auto",
+            max_width=max_width,
+            include_base64=True,
+            max_inline_bytes=max_inline_bytes,
+            annotate_som=False,
+            force_refresh=force_refresh,
+            cancel_token=cancel_token,
+        )
+        st = getattr(obs, "state", None)
+        ui = getattr(obs, "ui", None)
+        ss = getattr(obs, "screenshot", None)
+        pkg = str(getattr(st, "package", "") or "")
+        act = str(getattr(st, "activity", "") or "")
+        flag_secure = bool(getattr(st, "flag_secure", False))
+        has_password = False
+        if ui is not None and hasattr(ui, "has_password_field"):
+            try:
+                has_password = bool(ui.has_password_field())
+            except Exception:
+                has_password = False
+
+        ui_epoch = getattr(ui, "ui_epoch", None) if ui is not None else getattr(ctrl, "ui_epoch", None)
+        if flag_secure or has_password:
+            return {
+                "jpeg_bytes": b"",
+                "package": pkg,
+                "activity": act,
+                "flag_secure": flag_secure,
+                "has_password": has_password,
+                "ui_epoch": ui_epoch,
+                "capture_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+        b64 = getattr(ss, "inline_base64", "") or "" if ss is not None else ""
+        jpeg_bytes = base64.b64decode(b64) if b64 else b""
+        elements = tuple(getattr(ui, "elements", ()) or ()) if ui is not None else ()
+        return {
+            "jpeg_bytes": jpeg_bytes,
+            "width": int(getattr(ss, "width", 0) or 0) if ss is not None else 0,
+            "height": int(getattr(ss, "height", 0) or 0) if ss is not None else 0,
+            "orig_width": int(getattr(ss, "orig_width", 0) or 0) if ss is not None else 0,
+            "orig_height": int(getattr(ss, "orig_height", 0) or 0) if ss is not None else 0,
+            "elements": elements,
+            "ui_epoch": ui_epoch,
+            "package": pkg,
+            "activity": act,
+            "flag_secure": False,
+            "has_password": False,
+            "capture_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    async def capture_vision_frame(
+        self,
+        *,
+        max_width: int = 540,
+        max_inline_bytes: int = 98304,
+        fast_screenshot_only: bool = False,
+        force_refresh: bool = True,
+        cancel_token: Any | None = None,
+    ) -> dict[str, Any] | None:
+        return await asyncio.to_thread(
+            self.capture_vision_frame_sync,
+            max_width=max_width,
+            max_inline_bytes=max_inline_bytes,
+            fast_screenshot_only=fast_screenshot_only,
+            force_refresh=force_refresh,
+            cancel_token=cancel_token,
+        )
 
     def execute_fastpath_sync(
         self,
@@ -509,7 +800,261 @@ class PhoneBridge:
             cancel_token=cancel_token,
         )
 
-    def get_status_sync(self, *, include_sysinfo: bool = False, cancel_token: Any | None = None) -> dict[str, Any]:
+    def execute_direct_tool_sync(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        confirm_token: str | None = None,
+        cancel_token: Any | None = None,
+    ) -> dict[str, Any]:
+        """Execute a direct Live hand-eye primitive strictly through `ActionGuard`.
+
+        Returns a structured JSON-safe dict; on `GuardBlockedError` records a `PendingConfirmation`
+        (`source="direct"`) and returns `need_confirm=True` (NEVER bypasses `ActionGuard`).
+        """
+        ctrl, _ = self._ensure_ready()
+        a = dict(args or {})
+        eff_token = confirm_token if confirm_token is not None else a.get("confirm_token")
+        t0 = time.perf_counter()
+
+        try:
+            if name == "phone_tap":
+                txt = str(a["text"]).strip() if a.get("text") else None
+                desc = str(a["desc"]).strip() if a.get("desc") else None
+                res_id = str(a["res_id"]).strip() if a.get("res_id") else None
+                ref = int(a["ref"]) if a.get("ref") is not None else None
+                x_val = float(a["x"]) if a.get("x") is not None else None
+                y_val = float(a["y"]) if a.get("y") is not None else None
+                exact = bool(a.get("exact", False))
+                dbl = bool(a.get("double_tap", False))
+                lp = int(a.get("long_press_ms") or 0)
+
+                def _do_tap(**kw: Any) -> dict[str, Any]:
+                    if dbl:
+                        return ctrl.double_tap(
+                            interval_ms=int(a.get("interval_ms") or 80),
+                            confirm_token=eff_token,
+                            cancel_token=cancel_token,
+                            **kw,
+                        )
+                    return ctrl.tap(
+                        long_press_ms=lp,
+                        confirm_token=eff_token,
+                        cancel_token=cancel_token,
+                        **kw,
+                    )
+
+                res: dict[str, Any]
+                # Hybrid grounding order: visible text/desc/res_id first -> fallback to ref -> normalized (x,y)
+                if txt or desc or res_id:
+                    try:
+                        res = _do_tap(text=txt, desc=desc, res_id=res_id, exact=exact)
+                    except Exception as exc:
+                        if is_stale_or_missing_element_exception(exc) and ref is not None:
+                            res = _do_tap(ref=ref)
+                        else:
+                            raise
+                elif ref is not None:
+                    res = _do_tap(ref=ref)
+                elif x_val is not None and y_val is not None:
+                    norm = a.get("normalized")
+                    if norm is None:
+                        norm = 0.0 <= x_val <= 1.0 and 0.0 <= y_val <= 1.0
+                    res = _do_tap(x=x_val, y=y_val, normalized=bool(norm))
+                else:
+                    return {"ok": False, "error": "missing_tap_target", "message": "Provide text, ref, or (x, y)."}
+
+                out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
+                out.setdefault("ok", True)
+                tap_xy = _extract_tap_xy(out)
+                if tap_xy is not None:
+                    out["tap_xy"] = list(tap_xy)
+                out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                return out
+
+            if name == "phone_swipe":
+                if bool(a.get("drag", False)):
+                    x1, y1, x2, y2 = float(a["x1"]), float(a["y1"]), float(a["x2"]), float(a["y2"])
+                    norm = a.get("normalized")
+                    if norm is None:
+                        norm = all(0.0 <= v <= 1.0 for v in (x1, y1, x2, y2))
+                    res = ctrl.drag_and_drop(
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        normalized=bool(norm),
+                        duration_ms=int(a.get("duration_ms") or 600),
+                        confirm_token=eff_token,
+                        cancel_token=cancel_token,
+                    )
+                else:
+                    x1, y1, x2, y2 = a.get("x1"), a.get("y1"), a.get("x2"), a.get("y2")
+                    norm = a.get("normalized")
+                    if norm is None and None not in (x1, y1, x2, y2):
+                        norm = all(0.0 <= float(v) <= 1.0 for v in (x1, y1, x2, y2))
+                    res = ctrl.swipe(
+                        direction=a.get("direction"),
+                        x1=x1,
+                        y1=y1,
+                        x2=x2,
+                        y2=y2,
+                        normalized=bool(norm) if norm is not None else False,
+                        distance_ratio=float(a.get("distance_ratio") or 0.55),
+                        duration_ms=int(a.get("duration_ms") or 280),
+                        confirm_token=eff_token,
+                        cancel_token=cancel_token,
+                    )
+                out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
+                out.setdefault("ok", True)
+                out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                return out
+
+            if name == "phone_type_text":
+                res = ctrl.input_text(
+                    str(a.get("text", "")),
+                    ref=int(a["ref"]) if a.get("ref") is not None else None,
+                    locator_text=a.get("locator_text"),
+                    desc=a.get("desc"),
+                    res_id=a.get("res_id"),
+                    strategy=str(a.get("strategy") or "auto"),
+                    clear_first=bool(a.get("clear_first", False)),
+                    submit=bool(a.get("submit", False)),
+                    clear_clipboard_after=bool(a.get("clear_clipboard_after", False)),
+                    restore_clipboard=bool(a.get("restore_clipboard", False)),
+                    confirm_token=eff_token,
+                    cancel_token=cancel_token,
+                )
+                out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
+                out.setdefault("ok", True)
+                out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                return out
+
+            if name == "phone_key":
+                if a.get("keys") is not None:
+                    res = ctrl.key_combo(
+                        a["keys"],
+                        hold_ms=int(a.get("hold_ms") or 0),
+                        confirm_token=eff_token,
+                        cancel_token=cancel_token,
+                    )
+                else:
+                    if not a.get("key"):
+                        return {"ok": False, "error": "missing_key", "message": "Provide key or keys."}
+                    res = ctrl.key(
+                        a["key"],
+                        long_press=bool(a.get("long_press", False)),
+                        confirm_token=eff_token,
+                        cancel_token=cancel_token,
+                    )
+                out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
+                out.setdefault("ok", True)
+                out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                return out
+
+            if name == "phone_open_app":
+                setting = str(a.get("setting") or "").strip()
+                app = str(a.get("app") or "").strip()
+                dl_route = str(a.get("deeplink_route") or a.get("route") or "").strip()
+                url = str(a.get("url") or "").strip()
+                if setting:
+                    res = ctrl.open_setting(
+                        setting,
+                        package=a.get("package"),
+                        confirm_token=eff_token,
+                        cancel_token=cancel_token,
+                    )
+                elif app and dl_route:
+                    params = a.get("deeplink_params") if a.get("deeplink_params") is not None else a.get("params")
+                    res = ctrl.open_deeplink(
+                        app,
+                        dl_route,
+                        params if isinstance(params, dict) else None,
+                        confirm_token=eff_token,
+                        cancel_token=cancel_token,
+                    )
+                elif url:
+                    res = ctrl.open_url(url, confirm_token=eff_token, cancel_token=cancel_token)
+                elif app:
+                    res = ctrl.launch_app(app, confirm_token=eff_token, cancel_token=cancel_token)
+                else:
+                    return {"ok": False, "error": "missing_target", "message": "Provide app, setting, or url."}
+                out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
+                out.setdefault("ok", True)
+                out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                return out
+
+            if name == "phone_scroll_find":
+                res = ctrl.scroll_find(
+                    text=a.get("text"),
+                    desc=a.get("desc"),
+                    res_id=a.get("res_id"),
+                    exact=bool(a.get("exact", False)),
+                    direction=str(a.get("direction") or "down"),
+                    max_swipes=int(a.get("max_swipes") if a.get("max_swipes") is not None else 6),
+                    distance_ratio=float(a.get("distance_ratio") or 0.48),
+                    duration_ms=int(a.get("duration_ms") or 500),
+                    settle_sec=float(a.get("settle_sec") or 0.3),
+                    tap_on_found=bool(a.get("tap_on_found", False)),
+                    cancel_token=cancel_token,
+                )
+                out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
+                out.setdefault("ok", True)
+                out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                return out
+
+            return {"ok": False, "error": f"unsupported_direct_tool:{name}"}
+        except Exception as exc:
+            if is_guard_blocked_exception(exc):
+                pending = self.register_guard_block(
+                    exc,
+                    source="direct",
+                    replay_kind=name,
+                    replay_args=a,
+                )
+                return {
+                    "ok": False,
+                    "need_confirm": True,
+                    "error": "confirmation_required",
+                    "message": str(exc),
+                    "confirmation": pending.to_public_dict(),
+                }
+            if is_stale_or_missing_element_exception(exc):
+                return {
+                    "ok": False,
+                    "error": getattr(exc, "code", type(exc).__name__),
+                    "needs_frame_refresh": True,
+                    "message": str(exc),
+                    "hint": "Screen changed or element not found; a fresh frame is being pushed. Retry with visible text or updated #ref.",
+                }
+            if is_task_cancelled_exception(exc):
+                return {"ok": False, "error": "task_cancelled", "message": str(exc)}
+            return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}
+
+    async def execute_direct_tool(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        confirm_token: str | None = None,
+        cancel_token: Any | None = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.execute_direct_tool_sync,
+            name,
+            args,
+            confirm_token=confirm_token,
+            cancel_token=cancel_token,
+        )
+
+    def get_status_sync(
+        self,
+        *,
+        include_sysinfo: bool = False,
+        include_ime: bool = False,
+        cancel_token: Any | None = None,
+    ) -> dict[str, Any]:
         ctrl, _ = self._ensure_ready()
         st = ctrl.state(cancel_token=cancel_token)
         caps = ctrl.capabilities(cancel_token=cancel_token)
@@ -524,12 +1069,21 @@ class PhoneBridge:
         }
         if include_sysinfo:
             out["sysinfo"] = ctrl.system_info(cancel_token=cancel_token).as_dict()
+        if include_ime and hasattr(ctrl, "ime_state"):
+            out["ime"] = ctrl.ime_state(cancel_token=cancel_token).as_dict()
         return out
 
-    async def get_status(self, *, include_sysinfo: bool = False, cancel_token: Any | None = None) -> dict[str, Any]:
+    async def get_status(
+        self,
+        *,
+        include_sysinfo: bool = False,
+        include_ime: bool = False,
+        cancel_token: Any | None = None,
+    ) -> dict[str, Any]:
         return await asyncio.to_thread(
             self.get_status_sync,
             include_sysinfo=include_sysinfo,
+            include_ime=include_ime,
             cancel_token=cancel_token,
         )
 
@@ -551,18 +1105,21 @@ class PhoneBridge:
         ctrl, router = self._ensure_ready()
         a = dict(args or {})
         eff_token = confirm_token if confirm_token is not None else a.get("confirm_token")
+        post_obs = _optional_post_observe_kwargs(a)
 
         if name == "phone_status":
             return (
                 self.get_status_sync(
                     include_sysinfo=bool(a.get("include_sysinfo", False)),
+                    include_ime=bool(a.get("include_ime", False)),
                     cancel_token=cancel_token,
                 ),
                 None,
             )
 
         if name == "phone_observe":
-            include_ss = bool(a.get("include_screenshot", True))
+            # UI-tree first by default (`include_screenshot=False`) for low-token slow-brain loops
+            include_ss = bool(a.get("include_screenshot", False))
             obs = ctrl.observe(
                 include_screenshot=include_ss,
                 ui_mode=str(a.get("ui_mode") or "auto"),
@@ -574,13 +1131,41 @@ class PhoneBridge:
                 annotate_som=bool(a.get("annotate_som", False)),
                 cancel_token=cancel_token,
             )
-            meta = obs.to_compact_dict(max_ui_chars=4500, include_base64=False)
+            max_ui_chars = int(a.get("max_chars") or 4500)
+            meta = obs.to_compact_dict(max_ui_chars=max_ui_chars, include_base64=False)
             img: tuple[str, str] | None = None
             if include_ss and obs.screenshot and obs.screenshot.inline_base64:
                 img = (obs.screenshot.inline_mime or "image/jpeg", obs.screenshot.inline_base64)
             return meta, img
 
+        if name == "phone_observe_roi":
+            roi = a.get("roi")
+            if not isinstance(roi, list) or len(roi) != 4:
+                raise ValueError("phone_observe_roi requires 'roi' as a 4-number array [x1, y1, x2, y2]")
+            res = ctrl.observe_roi(
+                roi,
+                max_width=int(a["max_width"]) if a.get("max_width") is not None else None,
+                include_base64=True,
+                max_inline_bytes=int(a.get("max_inline_bytes") or max_inline_image_bytes),
+                annotate_som=bool(a.get("annotate_som", False)),
+                cancel_token=cancel_token,
+            )
+            meta = dict(res)
+            img = None
+            shot = meta.get("screenshot")
+            if isinstance(shot, dict) and shot.get("inline_base64"):
+                img = (str(shot.get("inline_mime") or "image/jpeg"), str(shot["inline_base64"]))
+                shot = dict(shot)
+                shot.pop("inline_base64", None)
+                meta["screenshot"] = shot
+            elif meta.get("inline_base64"):
+                img = (str(meta.get("inline_mime") or "image/jpeg"), str(meta.pop("inline_base64")))
+            return meta, img
+
         if name == "phone_tap":
+            extra: dict[str, Any] = dict(post_obs)
+            if a.get("expected_epoch") is not None:
+                extra["expected_epoch"] = int(a["expected_epoch"])
             if bool(a.get("double_tap", False)):
                 res = ctrl.double_tap(
                     x=a.get("x"),
@@ -594,6 +1179,7 @@ class PhoneBridge:
                     interval_ms=int(a.get("interval_ms") or 80),
                     confirm_token=eff_token,
                     cancel_token=cancel_token,
+                    **extra,
                 )
             else:
                 res = ctrl.tap(
@@ -608,6 +1194,7 @@ class PhoneBridge:
                     long_press_ms=int(a.get("long_press_ms") or 0),
                     confirm_token=eff_token,
                     cancel_token=cancel_token,
+                    **extra,
                 )
             return res, None
 
@@ -622,6 +1209,7 @@ class PhoneBridge:
                     duration_ms=int(a.get("duration_ms") or 600),
                     confirm_token=eff_token,
                     cancel_token=cancel_token,
+                    **post_obs,
                 )
             else:
                 res = ctrl.swipe(
@@ -635,10 +1223,14 @@ class PhoneBridge:
                     duration_ms=int(a.get("duration_ms") or 280),
                     confirm_token=eff_token,
                     cancel_token=cancel_token,
+                    **post_obs,
                 )
             return res, None
 
         if name == "phone_input":
+            extra = dict(post_obs)
+            if a.get("expected_epoch") is not None:
+                extra["expected_epoch"] = int(a["expected_epoch"])
             res = ctrl.input_text(
                 str(a.get("text", "")),
                 ref=a.get("ref"),
@@ -652,6 +1244,7 @@ class PhoneBridge:
                 restore_clipboard=bool(a.get("restore_clipboard", False)),
                 confirm_token=eff_token,
                 cancel_token=cancel_token,
+                **extra,
             )
             return res, None
 
@@ -662,6 +1255,7 @@ class PhoneBridge:
                     hold_ms=int(a.get("hold_ms") or 0),
                     confirm_token=eff_token,
                     cancel_token=cancel_token,
+                    **post_obs,
                 )
             else:
                 res = ctrl.key(
@@ -669,6 +1263,7 @@ class PhoneBridge:
                     long_press=bool(a.get("long_press", False)),
                     confirm_token=eff_token,
                     cancel_token=cancel_token,
+                    **post_obs,
                 )
             return res, None
 
@@ -685,9 +1280,9 @@ class PhoneBridge:
         if name == "phone_app":
             act = str(a.get("action") or "").strip().lower()
             if act == "launch":
-                return ctrl.launch_app(str(a["app"]), confirm_token=eff_token, cancel_token=cancel_token), None
+                return ctrl.launch_app(str(a["app"]), confirm_token=eff_token, cancel_token=cancel_token, **post_obs), None
             if act == "stop":
-                return ctrl.stop_app(str(a["app"]), confirm_token=eff_token, cancel_token=cancel_token), None
+                return ctrl.stop_app(str(a["app"]), confirm_token=eff_token, cancel_token=cancel_token, **post_obs), None
             if act == "list":
                 return (
                     ctrl.list_apps(
@@ -698,8 +1293,34 @@ class PhoneBridge:
                     ),
                     None,
                 )
+            if act == "open_deeplink":
+                params = a.get("params")
+                if params is not None and not isinstance(params, dict):
+                    raise ValueError("phone_app(action='open_deeplink') 'params' must be an object")
+                return (
+                    ctrl.open_deeplink(
+                        str(a["app"]),
+                        str(a["route"]),
+                        params,
+                        confirm_token=eff_token,
+                        cancel_token=cancel_token,
+                        **post_obs,
+                    ),
+                    None,
+                )
+            if act == "list_deeplinks":
+                return {"ok": True, "routes": ctrl.list_safe_deeplinks()}, None
+            if act == "app_functions":
+                return (
+                    ctrl.list_app_functions(
+                        package=a.get("package"),
+                        limit=int(a.get("limit") or 40),
+                        cancel_token=cancel_token,
+                    ),
+                    None,
+                )
             if act == "open_url":
-                return ctrl.open_url(str(a["url"]), confirm_token=eff_token, cancel_token=cancel_token), None
+                return ctrl.open_url(str(a["url"]), confirm_token=eff_token, cancel_token=cancel_token, **post_obs), None
             if act == "open_setting":
                 return (
                     ctrl.open_setting(
@@ -707,21 +1328,66 @@ class PhoneBridge:
                         package=a.get("package"),
                         confirm_token=eff_token,
                         cancel_token=cancel_token,
+                        **post_obs,
                     ),
                     None,
                 )
             if act == "open_search":
-                return ctrl.open_global_search(confirm_token=eff_token, cancel_token=cancel_token), None
+                return ctrl.open_global_search(confirm_token=eff_token, cancel_token=cancel_token, **post_obs), None
             if act == "statusbar":
                 return (
                     ctrl.statusbar(
                         str(a.get("panel") or "notifications"),
                         confirm_token=eff_token,
                         cancel_token=cancel_token,
+                        **post_obs,
                     ),
                     None,
                 )
             raise ValueError(f"Unknown phone_app action: {act!r}")
+
+        if name == "phone_plan":
+            steps = a.get("steps")
+            if not isinstance(steps, list) or not steps:
+                raise ValueError("phone_plan requires a non-empty 'steps' array")
+            res = ctrl.run_plan(
+                steps,
+                settle_sec=float(a.get("settle_sec") if a.get("settle_sec") is not None else 0.25),
+                observe_after=str(a.get("observe_after") or "diff"),
+                cancel_token=cancel_token,
+            )
+            return res, None
+
+        if name == "phone_scroll_find":
+            res = ctrl.scroll_find(
+                text=a.get("text"),
+                desc=a.get("desc"),
+                res_id=a.get("res_id"),
+                exact=bool(a.get("exact", False)),
+                direction=str(a.get("direction") or "down"),
+                max_swipes=int(a.get("max_swipes") if a.get("max_swipes") is not None else 6),
+                distance_ratio=float(a.get("distance_ratio") or 0.48),
+                duration_ms=int(a.get("duration_ms") or 500),
+                settle_sec=float(a.get("settle_sec") or 0.3),
+                tap_on_found=bool(a.get("tap_on_found", False)),
+                observe_after=str(a.get("observe_after") or "none"),
+                cancel_token=cancel_token,
+            )
+            return res, None
+
+        if name == "phone_collect_list":
+            res = ctrl.collect_list(
+                direction=str(a.get("direction") or "down"),
+                max_pages=int(a.get("max_pages") if a.get("max_pages") is not None else 4),
+                max_items=int(a.get("max_items") if a.get("max_items") is not None else 40),
+                max_chars=int(a["max_chars"]) if a.get("max_chars") is not None else None,
+                distance_ratio=float(a.get("distance_ratio") or 0.45),
+                duration_ms=int(a.get("duration_ms") or 500),
+                settle_sec=float(a.get("settle_sec") or 0.35),
+                clickable_only=bool(a.get("clickable_only", False)),
+                cancel_token=cancel_token,
+            )
+            return res, None
 
         if name == "phone_wait":
             res = ctrl.wait_for(

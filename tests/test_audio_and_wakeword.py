@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from tspi_live.audio_io import (
-    NullAudioIO,
     WavFileAudioIO,
     downmix_pcm16_to_mono,
     generate_sine_pcm16,

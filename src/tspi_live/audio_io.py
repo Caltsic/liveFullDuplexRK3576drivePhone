@@ -12,11 +12,9 @@ from __future__ import annotations
 import abc
 import array
 import asyncio
-import io
 import math
 import os
 import shutil
-import struct
 import subprocess
 import sys
 import wave
