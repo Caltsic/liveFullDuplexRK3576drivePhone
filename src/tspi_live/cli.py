@@ -290,7 +290,7 @@ async def _run_daemon(args: argparse.Namespace) -> int:
     live_cfg = replace(cfg.live, idle_timeout_sec=args.idle_timeout)
     if args.model:
         live_cfg = replace(live_cfg, model=args.model)
-    vision_cfg = replace(cfg.vision, enabled=bool(args.vision))
+    vision_cfg = cfg.vision if args.vision is None else replace(cfg.vision, enabled=bool(args.vision))
     cfg = replace(cfg, live=live_cfg, audio=audio_cfg, vision=vision_cfg, ui_bus=bus_cfg)
 
     stop_evt = asyncio.Event()
@@ -380,7 +380,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--ui-ws-port", type=int, default=0, help="Optional localhost WebSocket port for UI clients")
     p_run.add_argument("--idle-timeout", type=float, default=60.0)
     p_run.add_argument("--model", default=None)
-    p_run.add_argument("--vision", dest="vision", action="store_true", default=True, help="Enable adaptive live vision stream (default on)")
+    p_run.add_argument("--vision", dest="vision", action="store_true", default=None, help="Force-enable adaptive live vision stream (default: env/on)")
     p_run.add_argument("--no-vision", dest="vision", action="store_false", help="Disable live vision stream")
     p_run.add_argument("--auto-wake", action="store_true", help="Connect Live session immediately on startup")
 

@@ -112,3 +112,13 @@ def test_vision_config_loads_from_live_env_file(tmp_path: Path) -> None:
     assert cfg.vision.idle_fps == 0.5
     assert cfg.vision.enable_som_overlay is False
     assert cfg.vision.enable_click_echo is False
+
+
+def test_cli_run_vision_flag_preserves_env_default() -> None:
+    """Regression for Reviewer 2 #10: `tspi-live run` without --vision/--no-vision does not override TSPI_VISION_ENABLED=0."""
+    from tspi_live.cli import build_parser
+
+    p = build_parser()
+    assert p.parse_args(["run"]).vision is None
+    assert p.parse_args(["run", "--no-vision"]).vision is False
+    assert p.parse_args(["run", "--vision"]).vision is True

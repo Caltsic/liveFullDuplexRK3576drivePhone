@@ -325,6 +325,21 @@ def _extract_tap_xy(res: Any) -> tuple[int, int] | None:
     return None
 
 
+def _ime_is_password(ime: Any) -> bool:
+    """Return True if an `ImeState` indicates a password input field (Stage-1 `is_password_input`)."""
+    if ime is None:
+        return False
+    return bool(getattr(ime, "is_password_input", False) or getattr(ime, "is_password", False))
+
+
+def _is_flag_secure_exception(exc: BaseException) -> bool:
+    """Return True if a Stage-1 screenshot/observe error indicates a `FLAG_SECURE` screen."""
+    details = getattr(exc, "details", None)
+    if isinstance(details, dict) and details.get("flag_secure_suspected"):
+        return True
+    return "flag_secure" in str(exc).lower()
+
+
 def _coerce_optional_int(val: Any) -> int | None:
     if val is None or isinstance(val, bool):
         return None
@@ -859,7 +874,7 @@ class PhoneBridge:
             if not flag_secure and hasattr(ctrl, "ime_state"):
                 try:
                     ime = ctrl.ime_state(cancel_token=cancel_token)
-                    has_password = bool(getattr(ime, "is_password", False))
+                    has_password = _ime_is_password(ime)
                 except Exception as exc:
                     if is_task_cancelled_exception(exc):
                         raise
@@ -875,12 +890,25 @@ class PhoneBridge:
                     "ui_epoch": getattr(ctrl, "ui_epoch", None),
                     "capture_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 }
-            ss = ctrl.screenshot(
-                max_width=max_width,
-                include_base64=True,
-                max_inline_bytes=max_inline_bytes,
-                cancel_token=cancel_token,
-            )
+            try:
+                ss = ctrl.screenshot(
+                    max_width=max_width,
+                    include_base64=True,
+                    max_inline_bytes=max_inline_bytes,
+                    cancel_token=cancel_token,
+                )
+            except Exception as exc:
+                if _is_flag_secure_exception(exc):
+                    return {
+                        "jpeg_bytes": b"",
+                        "package": pkg,
+                        "activity": act,
+                        "flag_secure": True,
+                        "has_password": False,
+                        "ui_epoch": getattr(ctrl, "ui_epoch", None),
+                        "capture_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }
+                raise
             b64 = getattr(ss, "inline_base64", "") or ""
             jpeg_bytes = base64.b64decode(b64) if b64 else b""
             return {
@@ -900,16 +928,40 @@ class PhoneBridge:
 
         if not hasattr(ctrl, "observe"):
             return None
-        obs = ctrl.observe(
-            include_screenshot=True,
-            ui_mode="auto",
-            max_width=max_width,
-            include_base64=True,
-            max_inline_bytes=max_inline_bytes,
-            annotate_som=False,
-            force_refresh=force_refresh,
-            cancel_token=cancel_token,
-        )
+        pre_st = ctrl.state(cancel_token=cancel_token) if hasattr(ctrl, "state") else None
+        if bool(getattr(pre_st, "flag_secure", False)):
+            return {
+                "jpeg_bytes": b"",
+                "package": str(getattr(pre_st, "package", "") or ""),
+                "activity": str(getattr(pre_st, "activity", "") or ""),
+                "flag_secure": True,
+                "has_password": False,
+                "ui_epoch": getattr(ctrl, "ui_epoch", None),
+                "capture_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        try:
+            obs = ctrl.observe(
+                include_screenshot=True,
+                ui_mode="auto",
+                max_width=max_width,
+                include_base64=True,
+                max_inline_bytes=max_inline_bytes,
+                annotate_som=False,
+                force_refresh=force_refresh,
+                cancel_token=cancel_token,
+            )
+        except Exception as exc:
+            if _is_flag_secure_exception(exc):
+                return {
+                    "jpeg_bytes": b"",
+                    "package": str(getattr(pre_st, "package", "") or ""),
+                    "activity": str(getattr(pre_st, "activity", "") or ""),
+                    "flag_secure": True,
+                    "has_password": False,
+                    "ui_epoch": getattr(ctrl, "ui_epoch", None),
+                    "capture_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+            raise
         st = getattr(obs, "state", None)
         ui = getattr(obs, "ui", None)
         ss = getattr(obs, "screenshot", None)
@@ -923,15 +975,18 @@ class PhoneBridge:
             except Exception:
                 # Fail closed on privacy check failure
                 has_password = True
+        ui_omitted = bool(getattr(ui, "text_omitted", False)) if ui is not None else False
+        ui_sparse = bool(getattr(ui, "is_sparse", False)) if ui is not None else False
+        ime_visible = bool(getattr(st, "ime_visible", False))
         if (
             not has_password
             and not flag_secure
-            and (ui is None or getattr(ui, "text_omitted", False))
+            and (ui is None or ui_omitted or ui_sparse or ime_visible)
             and hasattr(ctrl, "ime_state")
         ):
             try:
                 ime = ctrl.ime_state(cancel_token=cancel_token)
-                has_password = bool(getattr(ime, "is_password", False))
+                has_password = _ime_is_password(ime)
             except Exception as exc:
                 if is_task_cancelled_exception(exc):
                     raise
@@ -1165,7 +1220,7 @@ class PhoneBridge:
             if name == "phone_type_text":
                 res = ctrl.input_text(
                     str(a.get("text", "")),
-                    ref=int(a["ref"]) if a.get("ref") is not None else None,
+                    ref=_coerce_optional_int(a.get("ref")),
                     locator_text=a.get("locator_text"),
                     desc=a.get("desc"),
                     res_id=a.get("res_id"),
@@ -1479,13 +1534,18 @@ class PhoneBridge:
             meta = dict(res)
             img = None
             shot = meta.get("screenshot")
-            if isinstance(shot, dict) and shot.get("inline_base64"):
-                img = (str(shot.get("inline_mime") or "image/jpeg"), str(shot["inline_base64"]))
-                shot = dict(shot)
-                shot.pop("inline_base64", None)
-                meta["screenshot"] = shot
-            elif meta.get("inline_base64"):
-                img = (str(meta.get("inline_mime") or "image/jpeg"), str(meta.pop("inline_base64")))
+            if isinstance(shot, dict):
+                b64_val = shot.get("base64_data") or shot.get("inline_base64")
+                if b64_val:
+                    img = (str(shot.get("inline_mime") or "image/jpeg"), str(b64_val))
+                    shot = dict(shot)
+                    shot.pop("base64_data", None)
+                    shot.pop("inline_base64", None)
+                    meta["screenshot"] = shot
+            elif meta.get("base64_data") or meta.get("inline_base64"):
+                b64_val = meta.pop("base64_data", None) or meta.pop("inline_base64", None)
+                if b64_val:
+                    img = (str(meta.get("inline_mime") or "image/jpeg"), str(b64_val))
             return meta, img
 
         if name == "phone_tap":

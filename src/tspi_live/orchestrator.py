@@ -507,7 +507,9 @@ class DualBrainOrchestrator:
             self._input_transcript_chunks.clear()
             self._pending_bg_notices.clear()
             self._cancelled_call_ids.clear()
+            self._cancel_active_direct_tokens("new_session")
             self._active_direct_tokens.clear()
+            self._clear_pending_confirmation()
             self._user_speaking_until = 0.0
             self.metrics["farewell_completed"] = False
 
@@ -896,7 +898,7 @@ class DualBrainOrchestrator:
                         "message": "Skipped because an earlier action in this batch requires user confirmation.",
                     },
                 }
-                if transport.non_blocking_supported:
+                if transport.non_blocking_supported and call.name != "end_voice_session":
                     item_abort["scheduling"] = "SILENT"
                 responses.append(item_abort)
                 continue
@@ -1277,27 +1279,78 @@ class DualBrainOrchestrator:
         self._pending_bg_notices.clear()
         await self._send_bg_notice_now(combined)
 
+    def _cancel_active_direct_tokens(self, reason: str) -> None:
+        for tok in list(self._active_direct_tokens.values()):
+            if hasattr(tok, "cancel"):
+                tok.cancel(reason)
+
+    def _clear_pending_confirmation(self) -> None:
+        pending = self.phone.deny_confirmation()
+        if pending is not None and pending.source == "slow_brain":
+            self.slow_brain.discard_paused_task(pending.confirm_token)
+
     async def _reconnect_on_go_away(self, detail: dict[str, Any]) -> None:
         """Transparently reconnect Live WebSocket using `sessionResumption` handle upon `goAway`."""
         should_teardown = False
         should_flush_bg = False
+        stale_new_transport: VoiceTransport | None = None
+
+        # Phase 1: snapshot reconnect inputs under `_session_lock`, then release lock during network I/O
+        # so `close_session()` / `shutdown()` is never blocked by a 15-30s connect timeout.
         async with self._session_lock:
             old_transport = self._transport
             handle = self._resumption_handle
+            sys_prompt = self._active_sys_prompt
+            tools = self._active_tools
             if old_transport is None or not handle or self._ending_session or self._stop_requested:
                 self._reconnecting = False
                 return
             self._reconnecting = True
+
+        new_transport = self._transport_factory()
+        try:
+            await new_transport.connect(
+                system_instruction=sys_prompt,
+                tool_declarations=tools,
+                resumption_handle=handle,
+            )
+        except asyncio.CancelledError:
+            self._reconnecting = False
             try:
-                new_transport = self._transport_factory()
-                await new_transport.connect(
-                    system_instruction=self._active_sys_prompt,
-                    tool_declarations=self._active_tools,
-                    resumption_handle=handle,
-                )
+                await new_transport.close()
+            except Exception:
+                pass
+            raise
+        except Exception as exc:
+            async with self._session_lock:
+                self._reconnecting = False
+                if self._transport is not old_transport:
+                    return
+                await self._emit_ui("session_error", {"error": f"go_away_resumption_failed: {exc}"})
+                if (
+                    old_transport is None
+                    or not old_transport.is_connected
+                    or (self._recv_task is not None and self._recv_task.done())
+                ):
+                    should_teardown = True
+                else:
+                    should_flush_bg = True
+            if should_teardown:
+                await self._finalize_session_teardown(reason="go_away_resumption_failed")
+            elif should_flush_bg:
+                await self._flush_pending_bg_notices()
+            return
+
+        # Phase 3: atomically swap transports if session is still alive and unchanged.
+        async with self._session_lock:
+            try:
+                if self._stop_requested or self._ending_session or self._transport is not old_transport:
+                    stale_new_transport = new_transport
+                    return
 
                 old_recv = self._recv_task
                 old_cap = self._capture_task
+                was_speaking = self._model_speaking or self._state == AssistantState.SPEAKING
                 self._transport = new_transport
                 self.vision.rebind_transport(new_transport)
 
@@ -1315,14 +1368,28 @@ class DualBrainOrchestrator:
                     await old_transport.close()
                 except Exception:
                     pass
+                if was_speaking:
+                    await self.audio.flush_playback()
 
-                # Reset per-connection turn flags & sync fresh resumption handle
+                # Reset per-connection turn flags, transition out of SPEAKING/THINKING, & sync handle
                 self._resumption_handle = new_transport.latest_resumption_handle
                 self._awaiting_tool_followup = False
                 self._saw_post_tool_content = False
                 self._subturn_pending_seq = None
                 self._model_speaking = False
                 self._turn_saw_audio = False
+
+                if self._state in (AssistantState.SPEAKING, AssistantState.THINKING):
+                    next_state = (
+                        AssistantState.NEED_CONFIRM
+                        if self.phone.pending_confirmation is not None
+                        else (
+                            AssistantState.EXECUTING_PHONE
+                            if (self._is_slow_brain_running() or self._direct_action_in_flight)
+                            else AssistantState.LISTENING
+                        )
+                    )
+                    await self._set_state(next_state, reason="go_away_resumed")
 
                 self._recv_task = asyncio.create_task(self._recv_loop(new_transport), name="tspi-live-recv")
                 if self._session_start_capture:
@@ -1339,21 +1406,14 @@ class DualBrainOrchestrator:
                         "setup_elapsed_ms": getattr(new_transport, "setup_elapsed_ms", None),
                     },
                 )
-            except Exception as exc:
-                await self._emit_ui("session_error", {"error": f"go_away_resumption_failed: {exc}"})
-                if (
-                    old_transport is None
-                    or not old_transport.is_connected
-                    or (self._recv_task is not None and self._recv_task.done())
-                ):
-                    should_teardown = True
-                else:
-                    should_flush_bg = True
             finally:
                 self._reconnecting = False
 
-        if should_teardown:
-            await self._finalize_session_teardown(reason="go_away_resumption_failed")
+        if stale_new_transport is not None:
+            try:
+                await stale_new_transport.close()
+            except Exception:
+                pass
         elif should_flush_bg:
             await self._flush_pending_bg_notices()
 
@@ -1369,16 +1429,12 @@ class DualBrainOrchestrator:
 
     async def interrupt_all(self, *, reason: str = "user_interrupt") -> dict[str, Any]:
         """Preempt any in-flight phone task (<2ms) and flush outgoing TTS playback immediately."""
-        for tok in list(self._active_direct_tokens.values()):
-            if hasattr(tok, "cancel"):
-                tok.cancel(reason)
+        self._cancel_active_direct_tokens(reason)
         phone_res = self.phone.interrupt(reason=reason)
         dropped = await self.audio.flush_playback()
         if self._is_slow_brain_running() and self._slow_bg_task is not None:
             self._slow_bg_task.cancel()
-        pending = self.phone.deny_confirmation()
-        if pending is not None and pending.source == "slow_brain":
-            self.slow_brain.discard_paused_task(pending.confirm_token)
+        self._clear_pending_confirmation()
         if not self._ending_session:
             self.vision.resume()
         self._model_speaking = False
@@ -1472,6 +1528,13 @@ class DualBrainOrchestrator:
                     AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
                     reason="confirm_direct_done",
                 )
+            if res.get("needs_frame_refresh") and self.vision.is_running and not self._ending_session:
+                pushed = await self.vision.push_now(
+                    force=True,
+                    annotate_som=True,
+                    reason=f"confirm_stale_refresh:{pending.replay_kind}",
+                )
+                res["refreshed_frame_pushed"] = pushed
             if res.get("ok"):
                 raw_xy = res.get("tap_xy")
                 tap_xy = (
@@ -1480,7 +1543,7 @@ class DualBrainOrchestrator:
                     else None
                 )
                 self.vision.notify_action_completed(pending.replay_kind, tap_xy=tap_xy)
-            return {"ok": True, "decision": "approved", "source": "direct", "result": res}
+            return {"ok": bool(res.get("ok", False)), "decision": "approved", "source": "direct", "result": res}
 
         if pending.source == "fastpath":
             self._direct_actions_in_flight += 1
@@ -1535,9 +1598,10 @@ class DualBrainOrchestrator:
                 )
             if res.get("executed"):
                 self.vision.notify_action_completed("confirm_fastpath")
-            return {"ok": True, "decision": "approved", "source": "fastpath", "result": res}
+            return {"ok": bool(res.get("executed", False)), "decision": "approved", "source": "fastpath", "result": res}
 
         if pending.source == "slow_brain":
+            self._slow_bg_call_id = call_id or self._slow_bg_call_id
             self._slow_bg_task = asyncio.create_task(
                 self._run_slow_brain_resume_bg(pending=pending),
                 name=f"tspi-slow-resume-{pending.task_id}",
@@ -1610,6 +1674,8 @@ class DualBrainOrchestrator:
             self._user_speaking_until = 0.0
 
             await self.vision.stop()
+            self._clear_pending_confirmation()
+            self._cancel_active_direct_tokens(f"session_closed:{reason}")
 
             cur = asyncio.current_task()
             for task in list(self._direct_tool_tasks):
@@ -1693,6 +1759,7 @@ class DualBrainOrchestrator:
     async def shutdown(self) -> None:
         """Unconditional zero-residue shutdown of all subsystems."""
         self._stop_requested = True
+        self._cancel_active_direct_tokens("orchestrator_shutdown")
         self.phone.interrupt("orchestrator_shutdown")
         if self._slow_bg_task is not None and not self._slow_bg_task.done():
             self._slow_bg_task.cancel()

@@ -104,7 +104,7 @@ class FakeController:
 
     def observe_roi(self, roi: list[float], **kwargs: Any) -> dict[str, Any]:
         self.roi_calls.append({"roi": roi, **kwargs})
-        return {"ok": True, "ui_epoch": 7, "screenshot": {"inline_mime": "image/jpeg", "inline_base64": "RkFLRQ=="}}
+        return {"ok": True, "ui_epoch": 7, "screenshot": {"inline_mime": "image/jpeg", "base64_data": "RkFLRQ=="}}
 
     def tap(self, **kwargs: Any) -> dict[str, Any]:
         self.tap_calls.append(kwargs)
@@ -233,6 +233,7 @@ def test_phone_bridge_direct_hand_eye_hybrid_tap_guard_and_v030_primitives() -> 
 
         roi_meta, roi_img = bridge.execute_phone_tool_sync("phone_observe_roi", {"roi": [0.1, 0.2, 0.9, 0.6]})
         assert roi_img == ("image/jpeg", "RkFLRQ==")
+        assert "base64_data" not in roi_meta.get("screenshot", {})
         assert "inline_base64" not in roi_meta.get("screenshot", {})
 
         plan_res, _ = bridge.execute_phone_tool_sync("phone_plan", {"steps": [{"op": "key", "key": "home"}]})
@@ -275,10 +276,10 @@ def test_phone_bridge_regressions_h1_h2_h3_l1() -> None:
 
         def ime_state(self, **kwargs: Any) -> Any:
             if self.ime_mode == "password":
-                return type("_I", (), {"is_password": True})()
+                return type("_I", (), {"is_password_input": True})()
             if self.ime_mode == "error":
                 raise RuntimeError("ime probe failed")
-            return type("_I", (), {"is_password": False})()
+            return type("_I", (), {"is_password_input": False})()
 
         def screenshot(self, **kwargs: Any) -> Any:
             return type("_SS", (), {"inline_base64": "RkFLRQ==", "width": 270, "height": 594, "orig_width": 1080, "orig_height": 2400})()
@@ -450,7 +451,7 @@ def test_phone_bridge_r2_plan_expect_epoch_clipboard_and_text_omitted_privacy() 
             return type("_S", (), {"package": "com.actual.pkg", "activity": "Main", "flag_secure": False, "ime_visible": False})()
 
         def ime_state(self, **kwargs: Any) -> Any:
-            return type("_I", (), {"is_password": self.ime_is_password})()
+            return type("_I", (), {"is_password_input": self.ime_is_password})()
 
         def observe(self, **kwargs: Any) -> Any:
             self.observe_calls.append(kwargs)
@@ -539,9 +540,107 @@ def test_phone_bridge_r2_plan_expect_epoch_clipboard_and_text_omitted_privacy() 
     assert r_untrusted["ok"] is True
     assert len(ctrl.plan_calls) == 1
 
-    # R2-L1 (1): observe() with ui.text_omitted=True MUST still fall back to ime_state().is_password!
+    # R2-L1 (1): observe() with ui.text_omitted=True MUST still fall back to ime_state().is_password_input!
     ctrl.ime_is_password = True
     vf = bridge.capture_vision_frame_sync(fast_screenshot_only=False)
     assert vf is not None and vf["has_password"] is True and vf["jpeg_bytes"] == b""
 
     bridge.close()
+
+
+def test_phone_bridge_reviewer2_regressions() -> None:
+    """Regressions for Reviewer 2 #1 (ImeState.is_password_input + ime_visible/is_sparse), #2 (observe_roi base64_data), #5 (FLAG_SECURE default path), #8 (phone_type_text ref coercion)."""
+
+    class _R2SecCtrl(FakeController):
+        def __init__(self) -> None:
+            super().__init__()
+            self.flag_secure = False
+            self.ime_visible = False
+            self.is_sparse = False
+            self.is_password_input = False
+            self.observe_raise_flag_secure = False
+            self.input_calls: list[dict[str, Any]] = []
+
+        def state(self, **kwargs: Any) -> Any:
+            return type(
+                "_S",
+                (),
+                {
+                    "package": "com.bank.app",
+                    "activity": "Login",
+                    "flag_secure": self.flag_secure,
+                    "ime_visible": self.ime_visible,
+                },
+            )()
+
+        def ime_state(self, **kwargs: Any) -> Any:
+            return type("_ImeState", (), {"is_password_input": self.is_password_input})()
+
+        def observe(self, **kwargs: Any) -> Any:
+            self.observe_calls.append(kwargs)
+            if self.observe_raise_flag_secure:
+                err = RuntimeError("screencap failed")
+                err.details = {"flag_secure_suspected": True}  # type: ignore[attr-defined]
+                raise err
+            st = self.state()
+            sparse_flag = self.is_sparse
+            ui = type(
+                "_Ui",
+                (),
+                {
+                    "text_omitted": False,
+                    "is_sparse": sparse_flag,
+                    "ui_epoch": 11,
+                    "elements": (),
+                    "has_password_field": lambda self: False,
+                },
+            )()
+            ss = type("_SS", (), {"inline_base64": "RkFLRQ==", "width": 270, "height": 594, "orig_width": 1080, "orig_height": 2400})()
+            return type("_Obs", (), {"state": st, "ui": ui, "screenshot": ss})()
+
+        def input_text(self, text: str, **kwargs: Any) -> dict[str, Any]:
+            self.input_calls.append({"text": text, **kwargs})
+            return {"ok": True, "text": text, "ref": kwargs.get("ref")}
+
+    async def _run() -> None:
+        ctrl = _R2SecCtrl()
+        bridge = PhoneBridge(controller=ctrl, fastpath=FakeFastPath())
+
+        # #1a: default observe() with ime_visible=True MUST query ime_state().is_password_input and suppress!
+        ctrl.ime_visible = True
+        ctrl.is_password_input = True
+        f_ime = bridge.capture_vision_frame_sync(fast_screenshot_only=False)
+        assert f_ime is not None and f_ime["has_password"] is True and f_ime["jpeg_bytes"] == b""
+
+        # #1b: default observe() with ui.is_sparse=True MUST query ime_state().is_password_input and suppress!
+        ctrl.ime_visible = False
+        ctrl.is_sparse = True
+        f_sparse = bridge.capture_vision_frame_sync(fast_screenshot_only=False)
+        assert f_sparse is not None and f_sparse["has_password"] is True and f_sparse["jpeg_bytes"] == b""
+
+        # #5a: pre-check state().flag_secure=True suppresses WITHOUT calling observe()!
+        ctrl.is_sparse = False
+        ctrl.is_password_input = False
+        ctrl.flag_secure = True
+        obs_before = len(ctrl.observe_calls)
+        f_sec1 = bridge.capture_vision_frame_sync(fast_screenshot_only=False)
+        assert f_sec1 is not None and f_sec1["flag_secure"] is True and f_sec1["jpeg_bytes"] == b""
+        assert len(ctrl.observe_calls) == obs_before
+
+        # #5b: runtime flag_secure_suspected error from observe() converts to suppressed flag_secure=True (NOT error!)
+        ctrl.flag_secure = False
+        ctrl.observe_raise_flag_secure = True
+        f_sec2 = bridge.capture_vision_frame_sync(fast_screenshot_only=False)
+        assert f_sec2 is not None and f_sec2["flag_secure"] is True and f_sec2["jpeg_bytes"] == b""
+
+        # #8: phone_type_text coerces float/string/empty/bool ref cleanly via _coerce_optional_int
+        r1 = await bridge.execute_direct_tool("phone_type_text", {"text": "abc", "ref": "3.0"})
+        assert r1["ok"] is True and ctrl.input_calls[-1]["ref"] == 3
+        r2 = await bridge.execute_direct_tool("phone_type_text", {"text": "abc", "ref": ""})
+        assert r2["ok"] is True and ctrl.input_calls[-1]["ref"] is None
+        r3 = await bridge.execute_direct_tool("phone_type_text", {"text": "abc", "ref": True})
+        assert r3["ok"] is True and ctrl.input_calls[-1]["ref"] is None
+
+        bridge.close()
+
+    asyncio.run(_run())
