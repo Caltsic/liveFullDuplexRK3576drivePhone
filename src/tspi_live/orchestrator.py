@@ -1346,66 +1346,65 @@ class DualBrainOrchestrator:
             try:
                 if self._stop_requested or self._ending_session or self._transport is not old_transport:
                     stale_new_transport = new_transport
-                    return
+                else:
+                    old_recv = self._recv_task
+                    old_cap = self._capture_task
+                    was_speaking = self._model_speaking or self._state == AssistantState.SPEAKING
+                    self._transport = new_transport
+                    self.vision.rebind_transport(new_transport)
 
-                old_recv = self._recv_task
-                old_cap = self._capture_task
-                was_speaking = self._model_speaking or self._state == AssistantState.SPEAKING
-                self._transport = new_transport
-                self.vision.rebind_transport(new_transport)
+                    # Cancel & await old capture/recv BEFORE starting new capture subprocess to avoid
+                    # overlapping `arecord`/`pw-record` handles (H5).
+                    cur = asyncio.current_task()
+                    for task in (old_cap, old_recv):
+                        if task is not None and task is not cur and not task.done():
+                            task.cancel()
+                            try:
+                                await task
+                            except BaseException:
+                                pass
+                    try:
+                        await old_transport.close()
+                    except Exception:
+                        pass
+                    if was_speaking:
+                        await self.audio.flush_playback()
 
-                # Cancel & await old capture/recv BEFORE starting new capture subprocess to avoid
-                # overlapping `arecord`/`pw-record` handles (H5).
-                cur = asyncio.current_task()
-                for task in (old_cap, old_recv):
-                    if task is not None and task is not cur and not task.done():
-                        task.cancel()
-                        try:
-                            await task
-                        except BaseException:
-                            pass
-                try:
-                    await old_transport.close()
-                except Exception:
-                    pass
-                if was_speaking:
-                    await self.audio.flush_playback()
+                    # Reset per-connection turn flags, transition out of SPEAKING/THINKING, & sync handle
+                    self._resumption_handle = new_transport.latest_resumption_handle
+                    self._awaiting_tool_followup = False
+                    self._saw_post_tool_content = False
+                    self._subturn_pending_seq = None
+                    self._model_speaking = False
+                    self._turn_saw_audio = False
 
-                # Reset per-connection turn flags, transition out of SPEAKING/THINKING, & sync handle
-                self._resumption_handle = new_transport.latest_resumption_handle
-                self._awaiting_tool_followup = False
-                self._saw_post_tool_content = False
-                self._subturn_pending_seq = None
-                self._model_speaking = False
-                self._turn_saw_audio = False
-
-                if self._state in (AssistantState.SPEAKING, AssistantState.THINKING):
-                    next_state = (
-                        AssistantState.NEED_CONFIRM
-                        if self.phone.pending_confirmation is not None
-                        else (
-                            AssistantState.EXECUTING_PHONE
-                            if (self._is_slow_brain_running() or self._direct_action_in_flight)
-                            else AssistantState.LISTENING
+                    if self._state in (AssistantState.SPEAKING, AssistantState.THINKING):
+                        next_state = (
+                            AssistantState.NEED_CONFIRM
+                            if self.phone.pending_confirmation is not None
+                            else (
+                                AssistantState.EXECUTING_PHONE
+                                if (self._is_slow_brain_running() or self._direct_action_in_flight)
+                                else AssistantState.LISTENING
+                            )
                         )
+                        await self._set_state(next_state, reason="go_away_resumed")
+
+                    self._recv_task = asyncio.create_task(self._recv_loop(new_transport), name="tspi-live-recv")
+                    if self._session_start_capture:
+                        self._capture_task = asyncio.create_task(self._capture_loop(new_transport), name="tspi-live-capture")
+
+                    self.metrics["resumptions_completed"] += 1
+                    self._touch_activity()
+                    should_flush_bg = True
+                    await self._emit_ui(
+                        "session_resumed",
+                        {
+                            "model": new_transport.active_model,
+                            "go_away": detail,
+                            "setup_elapsed_ms": getattr(new_transport, "setup_elapsed_ms", None),
+                        },
                     )
-                    await self._set_state(next_state, reason="go_away_resumed")
-
-                self._recv_task = asyncio.create_task(self._recv_loop(new_transport), name="tspi-live-recv")
-                if self._session_start_capture:
-                    self._capture_task = asyncio.create_task(self._capture_loop(new_transport), name="tspi-live-capture")
-
-                self.metrics["resumptions_completed"] += 1
-                self._touch_activity()
-                should_flush_bg = True
-                await self._emit_ui(
-                    "session_resumed",
-                    {
-                        "model": new_transport.active_model,
-                        "go_away": detail,
-                        "setup_elapsed_ms": getattr(new_transport, "setup_elapsed_ms", None),
-                    },
-                )
             finally:
                 self._reconnecting = False
 

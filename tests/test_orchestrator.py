@@ -1106,4 +1106,55 @@ def test_orchestrator_reviewer2_regressions() -> None:
         assert orch3.state == AssistantState.SLEEP_KWS
         await orch3.shutdown()
 
+        # --- Part 4: end_voice_session racing with in-flight goAway connect MUST close stale new_transport (zero socket leak!) ---
+        connect_started4 = asyncio.Event()
+        release_connect4 = asyncio.Event()
+
+        class _SlowReconnectTransport4(FakeVoiceTransport):
+            async def connect(self, **kwargs: Any) -> None:
+                connect_started4.set()
+                await release_connect4.wait()
+                await super().connect(**kwargs)
+
+        t_init4 = FakeVoiceTransport()
+        t_stale4 = _SlowReconnectTransport4()
+        seq4 = 0
+
+        def _f_slow4() -> FakeVoiceTransport:
+            nonlocal seq4
+            seq4 += 1
+            return t_init4 if seq4 == 1 else t_stale4
+
+        orch4 = DualBrainOrchestrator(
+            AppConfig(
+                live=LiveConfig(token="fake", idle_timeout_sec=60.0, enable_session_resumption=True),
+                slow_brain=SlowBrainConfig(api_key="fake"),
+                audio=AudioConfig(backend="null"),
+                vision=VisionConfig(enabled=False),
+                ui_bus=UIBusConfig(enabled=False),
+            ),
+            transport_factory=_f_slow4,
+            audio_io=NullAudioIO(),
+            phone_bridge=PhoneBridge(controller=FakePhoneCtrl(), fastpath=FakeFastPath()),
+        )
+        await orch4.start()
+        await orch4.open_session(start_capture=False, start_vision=False)
+        t_init4.push_event(VoiceEvent(kind="session_resumption_update", detail={"handle": "h_end_race", "resumable": True}))
+        t_init4.push_event(VoiceEvent(kind="go_away", detail={"timeLeft": "5s"}))
+        await asyncio.wait_for(connect_started4.wait(), timeout=1.0)
+        # end_voice_session arrives while connect() is in flight -> sets _ending_session = True
+        t_init4.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_end_race", name="end_voice_session", args={"reason": "bye"}),),
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert orch4._ending_session is True
+        release_connect4.set()
+        await asyncio.sleep(0.08)
+        assert t_stale4.close_called >= 1
+        assert t_stale4.is_connected is False
+        await orch4.shutdown()
+
     asyncio.run(_run())
