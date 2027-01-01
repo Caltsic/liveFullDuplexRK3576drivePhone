@@ -1158,3 +1158,167 @@ def test_orchestrator_reviewer2_regressions() -> None:
         await orch4.shutdown()
 
     asyncio.run(_run())
+
+
+def test_orchestrator_bt_hfp_auto_lock_reconnect_and_live_capture_recovery() -> None:
+    """PR #2: BT HFP mSBC auto-lock on wake, resilient live capture recovery on BT drop, and stop_playback on standby."""
+    import json
+    from tspi_live.audio_io import AudioIO
+    from tspi_live.bluetooth_audio import BluetoothAudioManager
+
+    class _FakeLiveAudioIO(AudioIO):
+        def __init__(self) -> None:
+            super().__init__(AudioConfig(backend="pipewire"))
+            self.rebinds: list[tuple[str | None, str | None, bool]] = []
+            self.warmups = 0
+            self.stops = 0
+            self.capture_opens = 0
+            self._drop_first_stream = True
+            self._release_second = asyncio.Event()
+
+        @property
+        def is_live_stream(self) -> bool:
+            return True
+
+        async def warm_up_playback(self) -> None:
+            self.warmups += 1
+
+        async def stop_playback(self) -> None:
+            self.stops += 1
+
+        async def rebind_devices(
+            self,
+            *,
+            capture_device: str | None = None,
+            playback_device: str | None = None,
+            force_restart: bool = False,
+        ) -> None:
+            self.rebinds.append((capture_device, playback_device, force_restart))
+            if force_restart:
+                self._release_second.set()
+
+        async def capture_frames(self) -> AsyncIterator[bytes]:
+            self.capture_opens += 1
+            yield b"\x10\x00" * 640
+            if self._drop_first_stream:
+                self._drop_first_stream = False
+                return  # Simulate sudden BT HFP stream drop!
+            await self._release_second.wait()
+            yield b"\x20\x00" * 640
+            await asyncio.sleep(5.0)
+
+        async def play_chunk(self, pcm_24k: bytes) -> None:
+            return None
+
+        async def flush_playback(self) -> int:
+            return 0
+
+        async def drain_playback(self, timeout_sec: float = 10.0) -> bool:
+            return True
+
+        async def close(self) -> None:
+            return None
+
+    async def _run() -> None:
+        bt_state = {"connected": True, "hfp": False}
+
+        def _dump() -> str:
+            if not bt_state["connected"]:
+                return json.dumps([])
+            prof = {"index": 261, "name": "headset-head-unit-msbc"} if bt_state["hfp"] else {"index": 5, "name": "a2dp-sink-sbc"}
+            objs: list[dict[str, Any]] = [
+                {
+                    "id": 91,
+                    "type": "PipeWire:Interface:Device",
+                    "info": {
+                        "props": {
+                            "device.name": "bluez_card.20_AF_1B_4D_42_DC",
+                            "device.description": "Arctis Nova 3P Wireless",
+                            "api.bluez5.address": "20:AF:1B:4D:42:DC",
+                        },
+                        "params": {
+                            "Profile": [prof],
+                            "EnumProfile": [
+                                {"index": 5, "name": "a2dp-sink-sbc", "available": "yes"},
+                                {"index": 261, "name": "headset-head-unit-msbc", "available": "yes"},
+                            ],
+                        },
+                    },
+                },
+                {
+                    "id": 96,
+                    "type": "PipeWire:Interface:Node",
+                    "info": {"props": {"node.name": "bluez_output.20_AF_1B_4D_42_DC.1", "media.class": "Audio/Sink", "device.id": 91, "api.bluez5.codec": "msbc" if bt_state["hfp"] else "sbc"}},
+                },
+            ]
+            if bt_state["hfp"]:
+                objs.append(
+                    {
+                        "id": 95,
+                        "type": "PipeWire:Interface:Node",
+                        "info": {"props": {"node.name": "bluez_input.20_AF_1B_4D_42_DC.0", "media.class": "Audio/Source", "device.id": 91, "api.bluez5.codec": "msbc"}},
+                    }
+                )
+            return json.dumps(objs)
+
+        async def _fake_bt_cmd(argv: Sequence[str], timeout_sec: float) -> tuple[int, str, str]:
+            cmd = list(argv)
+            if cmd == ["pw-dump"]:
+                return (0, _dump(), "")
+            if cmd[:2] == ["wpctl", "set-profile"]:
+                bt_state["hfp"] = True
+                return (0, "", "")
+            if cmd[:2] == ["wpctl", "set-default"]:
+                return (0, "", "")
+            if cmd[:2] == ["bluetoothctl", "connect"]:
+                bt_state["connected"] = True
+                bt_state["hfp"] = False
+                return (0, "Connection successful", "")
+            return (1, "", "err")
+
+        tr = FakeVoiceTransport()
+        audio = _FakeLiveAudioIO()
+        bt_mgr = BluetoothAudioManager(reconnect_interval_sec=0.2, cmd_runner=_fake_bt_cmd)
+        ev_types: list[str] = []
+        cfg = AppConfig(
+            live=LiveConfig(token="fake", idle_timeout_sec=60.0),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="pipewire", bt_auto_hfp=True, bt_auto_reconnect=True),
+            vision=VisionConfig(enabled=False),
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        orch = DualBrainOrchestrator(
+            cfg,
+            transport_factory=lambda: tr,
+            audio_io=audio,
+            bt_audio=bt_mgr,
+            phone_bridge=PhoneBridge(controller=FakePhoneCtrl(), fastpath=FakeFastPath()),
+            event_listener=lambda e: ev_types.append(e.type),
+        )
+        await orch.start()
+        await orch.open_session(start_capture=True, start_vision=False)
+
+        assert "bt_audio_ready" in ev_types
+        assert audio.warmups >= 1
+        assert audio.rebinds[0] == ("bluez_input.20_AF_1B_4D_42_DC.0", "bluez_output.20_AF_1B_4D_42_DC.1", False)
+
+        # Simulate BT headset disconnecting mid-session -> monitor reconnects & capture loop recovers without closing session!
+        bt_state["connected"] = False
+        bt_state["hfp"] = False
+        await asyncio.sleep(0.85)
+        assert orch.is_session_active is True
+        assert "bt_audio_disconnected" in ev_types
+        assert "bt_audio_reconnected" in ev_types
+        assert orch.metrics["bt_disconnects"] >= 1
+        assert orch.metrics["bt_reconnects"] >= 1
+        assert orch.metrics["audio_capture_restarts"] >= 1
+        assert audio.capture_opens >= 2
+        assert audio.rebinds[-1][2] is True  # force_restart=True on reconnect!
+
+        # Closing session stops persistent playback & BT monitor cleanly
+        await orch.close_session(reason="test_done")
+        assert audio.stops >= 1
+        assert bt_mgr._monitor_task is None
+        await orch.shutdown()
+
+    asyncio.run(_run())

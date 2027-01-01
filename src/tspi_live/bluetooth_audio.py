@@ -1,0 +1,501 @@
+"""Bluetooth HFP mSBC full-duplex audio discovery, profile locking, and auto-reconnect for PipeWire.
+
+Designed for LCSC TaishanPi 3M (RK3576, Debian 12, PipeWire 0.3.x / 1.x + WirePlumber + BlueZ)
+running strictly as non-root user `lckfb`, with zero third-party pip dependencies.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Sequence
+
+from .audio_io import _build_posix_audio_env
+
+DEFAULT_HFP_PROFILE_PREFERENCE: tuple[str, ...] = (
+    "headset-head-unit-msbc",
+    "headset-head-unit",
+    "headset-head-unit-cvsd",
+)
+
+_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?:[:_-][0-9A-Fa-f]{2}){5}$")
+_CARD_MAC_RE = re.compile(r"^bluez_card\.([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})$")
+_NODE_MAC_RE = re.compile(r"^bluez_(?:output|input)\.([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})(?:\.|$)")
+
+
+def normalize_mac(raw: str | None) -> str | None:
+    """Validate and normalize a Bluetooth MAC address to uppercase colon format `AA:BB:CC:DD:EE:FF`."""
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if not _MAC_RE.match(s):
+        return None
+    parts = re.split(r"[:_-]", s)
+    return ":".join(p.upper() for p in parts)
+
+
+def mac_to_bluez_token(mac: str) -> str:
+    """Convert `AA:BB:CC:DD:EE:FF` to `AA_BB_CC_DD_EE_FF` for PipeWire BlueZ node matching."""
+    norm = normalize_mac(mac)
+    if not norm:
+        raise ValueError(f"Invalid Bluetooth MAC address: {mac!r}")
+    return norm.replace(":", "_")
+
+
+@dataclass(frozen=True)
+class BluetoothAudioDevice:
+    """Snapshot of a PipeWire BlueZ audio device and its active HFP/A2DP nodes."""
+
+    card_id: int
+    card_name: str
+    mac: str
+    description: str
+    active_profile: str
+    available_profiles: tuple[tuple[int, str], ...] = ()
+    sink_id: int | None = None
+    sink_name: str | None = None
+    sink_codec: str = ""
+    source_id: int | None = None
+    source_name: str | None = None
+    source_codec: str = ""
+
+    @property
+    def is_hfp_duplex_ready(self) -> bool:
+        """Return True when both HFP Sink and HFP Source nodes exist for full-duplex voice."""
+        return bool(self.sink_name and self.source_name and self.has_hfp_active)
+
+    @property
+    def has_hfp_active(self) -> bool:
+        prof = (self.active_profile or "").lower()
+        return "headset-head-unit" in prof or self.sink_codec.lower() in ("msbc", "cvsd", "lc3")
+
+    @property
+    def has_msbc(self) -> bool:
+        return any(name == "headset-head-unit-msbc" for _, name in self.available_profiles)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "card_id": self.card_id,
+            "card_name": self.card_name,
+            "mac": self.mac,
+            "description": self.description,
+            "active_profile": self.active_profile,
+            "available_profiles": [{"index": idx, "name": name} for idx, name in self.available_profiles],
+            "sink_id": self.sink_id,
+            "sink_name": self.sink_name,
+            "sink_codec": self.sink_codec,
+            "source_id": self.source_id,
+            "source_name": self.source_name,
+            "source_codec": self.source_codec,
+            "is_hfp_duplex_ready": self.is_hfp_duplex_ready,
+            "has_msbc": self.has_msbc,
+        }
+
+
+def select_hfp_profile(
+    profiles: Sequence[tuple[int, str]],
+    *,
+    preferred_profiles: Sequence[str] = DEFAULT_HFP_PROFILE_PREFERENCE,
+) -> tuple[int, str] | None:
+    """Choose the best available full-duplex HFP profile (preferring 16 kHz wideband mSBC)."""
+    for pref in preferred_profiles:
+        for idx, name in profiles:
+            if name == pref:
+                return (idx, name)
+    for idx, name in profiles:
+        if "headset-head-unit" in name.lower():
+            return (idx, name)
+    return None
+
+
+def parse_pw_dump_bluetooth_devices(pw_dump_objs: Sequence[dict[str, Any]]) -> list[BluetoothAudioDevice]:
+    """Parse `pw-dump` JSON output into structured `BluetoothAudioDevice` records."""
+    sinks_by_dev_id: dict[int, tuple[int, str, str]] = {}
+    sources_by_dev_id: dict[int, tuple[int, str, str]] = {}
+    sinks_by_mac: dict[str, tuple[int, str, str]] = {}
+    sources_by_mac: dict[str, tuple[int, str, str]] = {}
+
+    for obj in pw_dump_objs:
+        if obj.get("type") != "PipeWire:Interface:Node":
+            continue
+        info = obj.get("info")
+        if not isinstance(info, dict):
+            continue
+        props = info.get("props")
+        if not isinstance(props, dict):
+            continue
+        node_name = str(props.get("node.name") or "")
+        if not (node_name.startswith("bluez_output.") or node_name.startswith("bluez_input.")):
+            continue
+        node_id = int(obj.get("id") or 0)
+        codec = str(props.get("api.bluez5.codec") or "")
+        media_class = str(props.get("media.class") or "")
+        dev_id_raw = props.get("device.id")
+        dev_id = int(dev_id_raw) if isinstance(dev_id_raw, int) else None
+        m = _NODE_MAC_RE.match(node_name)
+        mac = normalize_mac(m.group(1)) if m else None
+        rec = (node_id, node_name, codec)
+
+        if node_name.startswith("bluez_output.") or media_class == "Audio/Sink":
+            if dev_id is not None:
+                sinks_by_dev_id[dev_id] = rec
+            if mac:
+                sinks_by_mac[mac] = rec
+        elif node_name.startswith("bluez_input.") or media_class == "Audio/Source":
+            if dev_id is not None:
+                sources_by_dev_id[dev_id] = rec
+            if mac:
+                sources_by_mac[mac] = rec
+
+    devices: list[BluetoothAudioDevice] = []
+    for obj in pw_dump_objs:
+        if obj.get("type") != "PipeWire:Interface:Device":
+            continue
+        info = obj.get("info")
+        if not isinstance(info, dict):
+            continue
+        props = info.get("props")
+        if not isinstance(props, dict):
+            continue
+        card_name = str(props.get("device.name") or "")
+        if not card_name.startswith("bluez_card."):
+            continue
+        card_id = int(obj.get("id") or 0)
+        mac = normalize_mac(props.get("api.bluez5.address"))
+        if not mac:
+            cm = _CARD_MAC_RE.match(card_name)
+            mac = normalize_mac(cm.group(1)) if cm else ""
+        desc = str(props.get("device.description") or props.get("device.nick") or card_name)
+        params = info.get("params") if isinstance(info.get("params"), dict) else {}
+
+        active_profile = ""
+        prof_list = params.get("Profile")
+        if isinstance(prof_list, list) and prof_list and isinstance(prof_list[0], dict):
+            active_profile = str(prof_list[0].get("name") or "")
+
+        avail: list[tuple[int, str]] = []
+        enum_list = params.get("EnumProfile")
+        if isinstance(enum_list, list):
+            for ep in enum_list:
+                if not isinstance(ep, dict):
+                    continue
+                if str(ep.get("available") or "").lower() == "no":
+                    continue
+                idx = ep.get("index")
+                name = str(ep.get("name") or "")
+                if isinstance(idx, int) and name:
+                    avail.append((idx, name))
+
+        sink = sinks_by_dev_id.get(card_id) or (sinks_by_mac.get(mac) if mac else None)
+        source = sources_by_dev_id.get(card_id) or (sources_by_mac.get(mac) if mac else None)
+
+        devices.append(
+            BluetoothAudioDevice(
+                card_id=card_id,
+                card_name=card_name,
+                mac=mac or "",
+                description=desc,
+                active_profile=active_profile,
+                available_profiles=tuple(avail),
+                sink_id=sink[0] if sink else None,
+                sink_name=sink[1] if sink else None,
+                sink_codec=sink[2] if sink else "",
+                source_id=source[0] if source else None,
+                source_name=source[1] if source else None,
+                source_codec=source[2] if source else "",
+            )
+        )
+
+    return devices
+
+
+CmdRunner = Callable[[Sequence[str], float], Awaitable[tuple[int, str, str]]]
+
+
+async def _default_run_cmd(argv: Sequence[str], timeout_sec: float) -> tuple[int, str, str]:
+    if not argv or not shutil.which(argv[0]):
+        return (127, "", f"binary not found: {argv[0] if argv else ''}")
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=_build_posix_audio_env(),
+    )
+    try:
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+    except asyncio.TimeoutError:
+        try:
+            proc.terminate()
+            await asyncio.wait_for(proc.wait(), timeout=1.0)
+        except Exception:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        return (124, "", f"timeout after {timeout_sec:.1f}s")
+    except asyncio.CancelledError:
+        try:
+            proc.kill()
+            await proc.wait()
+        except Exception:
+            pass
+        raise
+    return (
+        int(proc.returncode or 0),
+        out_b.decode("utf-8", errors="replace"),
+        err_b.decode("utf-8", errors="replace"),
+    )
+
+
+class BluetoothAudioManager:
+    """Manages PipeWire Bluetooth HFP mSBC profile locking and transparent disconnect recovery."""
+
+    def __init__(
+        self,
+        *,
+        target_mac: str | None = None,
+        name_hint: str | None = None,
+        preferred_profiles: Sequence[str] = DEFAULT_HFP_PROFILE_PREFERENCE,
+        auto_reconnect: bool = True,
+        reconnect_interval_sec: float = 3.0,
+        cmd_runner: CmdRunner | None = None,
+    ) -> None:
+        self.target_mac = normalize_mac(target_mac) if target_mac else None
+        self.name_hint = (name_hint or "").strip() or None
+        self.preferred_profiles = tuple(preferred_profiles)
+        self.auto_reconnect = bool(auto_reconnect)
+        self.reconnect_interval_sec = max(0.2, float(reconnect_interval_sec))
+        self._run = cmd_runner or _default_run_cmd
+        self._last_device: BluetoothAudioDevice | None = None
+        self._last_mac: str | None = self.target_mac
+        self._monitor_task: asyncio.Task[None] | None = None
+        self._ensure_lock = asyncio.Lock()
+
+    @property
+    def last_device(self) -> BluetoothAudioDevice | None:
+        return self._last_device
+
+    @property
+    def last_mac(self) -> str | None:
+        return self._last_mac
+
+    async def discover_devices(self) -> list[BluetoothAudioDevice]:
+        rc, out, _ = await self._run(["pw-dump"], 5.0)
+        if rc != 0 or not out.strip():
+            return []
+        try:
+            objs = json.loads(out)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(objs, list):
+            return []
+        return parse_pw_dump_bluetooth_devices(objs)
+
+    def _pick_device(
+        self,
+        devices: Sequence[BluetoothAudioDevice],
+        *,
+        target_mac: str | None = None,
+        name_hint: str | None = None,
+    ) -> BluetoothAudioDevice | None:
+        want_mac = normalize_mac(target_mac) if target_mac else self.target_mac
+        want_name = (name_hint if name_hint is not None else self.name_hint) or ""
+        if want_mac:
+            for d in devices:
+                if d.mac == want_mac:
+                    return d
+            return None
+        if want_name:
+            needle = want_name.lower()
+            for d in devices:
+                if needle in d.description.lower() or needle in d.card_name.lower():
+                    return d
+            return None
+        # Auto-pick: prefer already HFP-ready headset, else first device advertising an HFP profile
+        for d in devices:
+            if d.is_hfp_duplex_ready:
+                return d
+        for d in devices:
+            if select_hfp_profile(d.available_profiles, preferred_profiles=self.preferred_profiles) is not None:
+                return d
+        return devices[0] if devices else None
+
+    async def _connect_bluez_mac(self, mac: str) -> bool:
+        norm = normalize_mac(mac)
+        if not norm:
+            return False
+        rc, out, _ = await self._run(["bluetoothctl", "connect", norm], 8.0)
+        return rc == 0 or "Connection successful" in out
+
+    async def ensure_hfp_duplex(
+        self,
+        *,
+        target_mac: str | None = None,
+        name_hint: str | None = None,
+        set_default: bool = True,
+        reconnect_if_missing: bool = True,
+        profile_wait_sec: float = 3.0,
+    ) -> BluetoothAudioDevice | None:
+        """Ensure the Bluetooth headset is connected, locked to HFP mSBC, and exposes both Sink & Source."""
+        async with self._ensure_lock:
+            eff_mac = normalize_mac(target_mac) if target_mac else (self.target_mac or self._last_mac)
+            devices = await self.discover_devices()
+            dev = self._pick_device(devices, target_mac=eff_mac, name_hint=name_hint)
+
+            if dev is None and reconnect_if_missing and eff_mac:
+                connected = await self._connect_bluez_mac(eff_mac)
+                if connected:
+                    deadline = asyncio.get_running_loop().time() + max(0.5, profile_wait_sec)
+                    while asyncio.get_running_loop().time() < deadline:
+                        devices = await self.discover_devices()
+                        dev = self._pick_device(devices, target_mac=eff_mac, name_hint=name_hint)
+                        if dev is not None:
+                            break
+                        await asyncio.sleep(0.2)
+
+            if dev is None:
+                return None
+
+            if dev.mac:
+                self._last_mac = dev.mac
+
+            target_prof = select_hfp_profile(dev.available_profiles, preferred_profiles=self.preferred_profiles)
+            if target_prof is None:
+                return None
+
+            prof_idx, prof_name = target_prof
+            needs_switch = (dev.active_profile != prof_name) or not dev.is_hfp_duplex_ready
+            if needs_switch:
+                await self._run(["wpctl", "set-profile", str(dev.card_id), str(prof_idx)], 5.0)
+                deadline = asyncio.get_running_loop().time() + max(0.4, profile_wait_sec)
+                while True:
+                    devices = await self.discover_devices()
+                    refreshed = self._pick_device(
+                        devices,
+                        target_mac=dev.mac or eff_mac,
+                        name_hint=name_hint,
+                    )
+                    if refreshed is not None:
+                        dev = refreshed
+                        if dev.is_hfp_duplex_ready and (dev.active_profile == prof_name or dev.has_hfp_active):
+                            break
+                    if asyncio.get_running_loop().time() >= deadline:
+                        break
+                    await asyncio.sleep(0.15)
+
+            if not dev.is_hfp_duplex_ready:
+                return None
+
+            if set_default:
+                if dev.sink_id is not None:
+                    await self._run(["wpctl", "set-default", str(dev.sink_id)], 3.0)
+                if dev.source_id is not None:
+                    await self._run(["wpctl", "set-default", str(dev.source_id)], 3.0)
+
+            self._last_device = dev
+            if dev.mac:
+                self._last_mac = dev.mac
+            return dev
+
+    def start_monitor(
+        self,
+        *,
+        on_reconnected: Callable[[BluetoothAudioDevice], Awaitable[None]],
+        on_disconnected: Callable[[str], Awaitable[None]] | None = None,
+    ) -> None:
+        """Start background HFP link monitor to auto-recover from BT headset drops or A2DP regressions."""
+        if not self.auto_reconnect:
+            return
+        if self._monitor_task is not None and not self._monitor_task.done():
+            return
+        self._monitor_task = asyncio.create_task(
+            self._monitor_loop(on_reconnected=on_reconnected, on_disconnected=on_disconnected),
+            name="tspi-bt-audio-monitor",
+        )
+
+    async def stop_monitor(self) -> None:
+        task = self._monitor_task
+        self._monitor_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+
+    async def _monitor_loop(
+        self,
+        *,
+        on_reconnected: Callable[[BluetoothAudioDevice], Awaitable[None]],
+        on_disconnected: Callable[[str], Awaitable[None]] | None,
+    ) -> None:
+        disconnected_notified = False
+        try:
+            while True:
+                await asyncio.sleep(self.reconnect_interval_sec)
+                watch_mac = self.target_mac or self._last_mac
+                if not watch_mac and not self.name_hint:
+                    continue
+
+                devices = await self.discover_devices()
+                cur = self._pick_device(devices, target_mac=watch_mac, name_hint=self.name_hint)
+                if cur is not None and cur.is_hfp_duplex_ready:
+                    prev = self._last_device
+                    self._last_device = cur
+                    if disconnected_notified or (
+                        prev is not None
+                        and (prev.sink_name != cur.sink_name or prev.source_name != cur.source_name)
+                    ):
+                        disconnected_notified = False
+                        await on_reconnected(cur)
+                    continue
+
+                # Device disconnected or profile flipped away from HFP duplex
+                if not disconnected_notified:
+                    disconnected_notified = True
+                    if on_disconnected is not None:
+                        await on_disconnected(watch_mac or (cur.mac if cur else "unknown"))
+
+                recovered = await self.ensure_hfp_duplex(
+                    target_mac=watch_mac,
+                    name_hint=self.name_hint,
+                    set_default=True,
+                    reconnect_if_missing=True,
+                )
+                if recovered is not None and recovered.is_hfp_duplex_ready:
+                    disconnected_notified = False
+                    await on_reconnected(recovered)
+        except asyncio.CancelledError:
+            raise
+
+
+def probe_bluetooth_audio_sync() -> dict[str, Any]:
+    """Synchronous diagnostic helper for `tspi-live doctor`."""
+    if not shutil.which("pw-dump"):
+        return {"available": False, "reason": "pw-dump not found", "devices": []}
+    try:
+        proc = subprocess.run(
+            ["pw-dump"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=4.0,
+            env=_build_posix_audio_env(),
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {"available": False, "reason": proc.stderr.strip() or f"rc={proc.returncode}", "devices": []}
+        objs = json.loads(proc.stdout)
+        devs = parse_pw_dump_bluetooth_devices(objs if isinstance(objs, list) else [])
+        return {
+            "available": True,
+            "count": len(devs),
+            "devices": [d.as_dict() for d in devs],
+        }
+    except Exception as exc:
+        return {"available": False, "reason": str(exc), "devices": []}

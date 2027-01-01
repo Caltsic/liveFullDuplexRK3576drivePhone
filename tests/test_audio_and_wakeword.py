@@ -4,18 +4,23 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from tspi_live.audio_io import (
+    PipeWireAudioIO,
     WavFileAudioIO,
+    apply_fade_in_pcm16,
     downmix_pcm16_to_mono,
     generate_sine_pcm16,
+    make_fade_ramp_from_sample,
     pcm16_rms,
     read_wav_as_pcm16_mono,
     resample_pcm16_mono,
     write_pcm16_to_wav,
 )
+from tspi_live.config import AudioConfig
 from tspi_live.wakeword import EnergyVadDetector, ManualWakeWordDetector, RknnWakeWordDetector, probe_rk3576_npu
 
 
@@ -94,3 +99,123 @@ def test_wakeword_detectors_and_rknn_seam() -> None:
     assert rknn.process_frame(loud) is None
     with pytest.raises((RuntimeError, FileNotFoundError)):
         rknn.load()
+
+
+def test_fade_helpers_pipewire_argv_and_persistent_pop_free_barge_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tspi_live.audio_io as aio_mod
+
+    # 1) Cosine fade-in and fade-out ramp continuity (pop-free transitions)
+    tone = generate_sine_pcm16(freq_hz=500.0, duration_sec=0.05, sample_rate=24000, amplitude=0.5)
+    faded_in = apply_fade_in_pcm16(tone, fade_ms=3.0, sample_rate=24000)
+    assert len(faded_in) == len(tone)
+    assert int.from_bytes(faded_in[:2], "little", signed=True) == 0
+
+    ramp = make_fade_ramp_from_sample(12000, fade_ms=5.0, sample_rate=24000)
+    assert len(ramp) == 240  # 120 samples * 2B
+    assert abs(int.from_bytes(ramp[-2:], "little", signed=True)) == 0
+    assert abs(int.from_bytes(ramp[:2], "little", signed=True)) < 12000
+    assert make_fade_ramp_from_sample(0) == b""
+
+    # 2) PipeWire argv omits --raw on Debian 12 PipeWire 0.3.65, includes --raw on PipeWire 1.x
+    monkeypatch.setattr(aio_mod, "detect_pw_cat_supports_raw", lambda binary="pw-play": False)
+    pw_old = PipeWireAudioIO(AudioConfig(backend="pipewire", latency_ms=40, capture_device="bluez_input.x", playback_device="bluez_output.x"))
+    cap_argv_old = pw_old._capture_argv()
+    play_argv_old = pw_old._playback_argv()
+    assert "--raw" not in cap_argv_old and "--raw" not in play_argv_old
+    assert "--media-role" in cap_argv_old and "Communication" in cap_argv_old
+    assert "--latency" in play_argv_old and "40ms" in play_argv_old
+    assert "--target" in cap_argv_old and "bluez_input.x" in cap_argv_old
+
+    monkeypatch.setattr(aio_mod, "detect_pw_cat_supports_raw", lambda binary="pw-play": True)
+    assert "--raw" in pw_old._capture_argv()
+    assert "--raw" in pw_old._playback_argv()
+
+    # 3) Persistent PipeWireAudioIO keeps single playback process alive across in-place barge-in flush
+    #    and plays Turn 2 audio immediately without dropping post-flush chunks!
+    class _FakeStdin:
+        def __init__(self) -> None:
+            self.writes: list[bytes] = []
+            self.closed = False
+
+        def write(self, data: bytes) -> None:
+            self.writes.append(bytes(data))
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            return None
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = _FakeStdin()
+            self.returncode: int | None = None
+            self.terminated = False
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.terminated = True
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            if self.returncode is None:
+                self.returncode = 0
+            return self.returncode
+
+    async def _run() -> None:
+        spawned: list[_FakeProc] = []
+        audio = PipeWireAudioIO(
+            AudioConfig(
+                backend="pipewire",
+                latency_ms=40,
+                frame_ms=40,
+                persistent_playback=True,
+                keepalive_interval_sec=0.15,
+            )
+        )
+
+        async def _fake_spawn() -> Any:
+            p = _FakeProc()
+            spawned.append(p)
+            audio._play_proc = p  # type: ignore[assignment]
+            return p
+
+        monkeypatch.setattr(audio, "_spawn_play_proc", _fake_spawn)
+
+        await audio.warm_up_playback()
+        await asyncio.sleep(0.04)
+        assert len(spawned) == 1
+
+        # Enqueue Turn 1 (200ms) + extra queued chunk, then barge-in flush in-place
+        turn1 = generate_sine_pcm16(freq_hz=440.0, duration_sec=0.20, sample_rate=24000, amplitude=0.3)
+        await audio.play_chunk(turn1)
+        await audio.play_chunk(turn1)
+        await asyncio.sleep(0.03)
+        dropped = await audio.flush_playback()
+        assert dropped > 0
+        # Persistent process MUST still be alive (zero kill/respawn!)
+        assert len(spawned) == 1
+        assert spawned[0].terminated is False
+
+        # Immediately enqueue Turn 2 -> MUST play on same process and NOT be dropped by flush!
+        writes_before_t2 = len(spawned[0].stdin.writes)
+        turn2 = generate_sine_pcm16(freq_hz=880.0, duration_sec=0.04, sample_rate=24000, amplitude=0.3)
+        await audio.play_chunk(turn2)
+        assert await audio.drain_playback(timeout_sec=1.5) is True
+        assert len(spawned) == 1
+        assert len(spawned[0].stdin.writes) > writes_before_t2
+        # Post-flush writes must contain non-zero Turn 2 audio (not dropped!)
+        assert any(any(w) for w in spawned[0].stdin.writes[writes_before_t2:])
+
+        # Standby stop_playback() MUST terminate persistent process cleanly (zero idle processes)
+        await audio.stop_playback()
+        assert spawned[0].terminated is True
+        await audio.close()
+
+    asyncio.run(_run())

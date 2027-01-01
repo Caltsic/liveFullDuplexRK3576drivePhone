@@ -20,6 +20,7 @@ import time
 from typing import Any, Callable
 
 from .audio_io import AudioIO, create_audio_io, pcm16_rms
+from .bluetooth_audio import BluetoothAudioDevice, BluetoothAudioManager
 from .config import AppConfig
 from .events import AssistantState, PendingConfirmation, ToolCallItem, UIEvent, VoiceEvent
 from .exceptions import ConfirmationError
@@ -77,6 +78,7 @@ LIVE_VOICE_SYSTEM_INSTRUCTION = (
     "   - 打开应用/系统设置/直达链接：调用 `phone_open_app`；长列表找某一项调用 `phone_scroll_find`。\n"
     "   - 查电量/Wi-Fi/蓝牙/当前状态：调用 `phone_get_status(include_sysinfo=true)`。\n"
     "   - 连续快速微调（如连滑多下、连续调音量）不需要每次播报时，可传 `silent=true`。\n"
+    "   - 实时口头纠偏（Live Steering）：用户边看边说「往回滑一点 / 再往下 / 别点那个点上面那个 / 停一下看看这个」时，立刻按当前最新画面执行微调并只用半句话确认。\n"
     "2) 仅当需要后台无人值守的批量多页整理对比或复杂长表单流程时，调用 `delegate_deep_task` 交由后台专家异步执行，并简短告知用户正在处理。\n"
     "3) 用户说「停下/别动/取消/不要操作了」时，立刻调用 `phone_interrupt` 急停。\n"
     "4) 当任何操作触发安全防护返回 `need_confirm=true` 和 `confirm_token` 时，必须先口头向用户说明风险并征得明确同意，"
@@ -319,6 +321,7 @@ class DualBrainOrchestrator:
         *,
         transport_factory: Callable[[], VoiceTransport] | None = None,
         audio_io: AudioIO | None = None,
+        bt_audio: BluetoothAudioManager | None = None,
         wakeword: WakeWordDetector | None = None,
         phone_bridge: PhoneBridge | None = None,
         slow_brain: HeliumSlowBrain | None = None,
@@ -331,6 +334,17 @@ class DualBrainOrchestrator:
         self.config = config
         self._transport_factory = transport_factory or (lambda: GeminiLiveClient(config.live))
         self.audio: AudioIO = audio_io if audio_io is not None else create_audio_io(config.audio)
+        if bt_audio is not None:
+            self.bt_audio: BluetoothAudioManager | None = bt_audio
+        elif audio_io is None and config.audio.backend == "pipewire" and config.audio.bt_auto_hfp:
+            self.bt_audio = BluetoothAudioManager(
+                target_mac=config.audio.bt_device_mac,
+                name_hint=config.audio.bt_name_hint,
+                auto_reconnect=config.audio.bt_auto_reconnect,
+                reconnect_interval_sec=config.audio.bt_reconnect_interval_sec,
+            )
+        else:
+            self.bt_audio = None
         self.wakeword: WakeWordDetector = wakeword if wakeword is not None else ManualWakeWordDetector()
         self.phone: PhoneBridge = phone_bridge if phone_bridge is not None else PhoneBridge(
             serial=config.phone_serial,
@@ -418,6 +432,9 @@ class DualBrainOrchestrator:
             "tool_calls": 0,
             "direct_tool_calls": 0,
             "barge_in_count": 0,
+            "bt_disconnects": 0,
+            "bt_reconnects": 0,
+            "audio_capture_restarts": 0,
             "farewell_completed": False,
             "last_close_reason": "",
             "input_transcripts": [],
@@ -552,7 +569,45 @@ class DualBrainOrchestrator:
             if eff_vision:
                 await self.vision.start(transport, push_initial=True)
             if start_capture:
+                await self._prepare_bluetooth_hfp_audio()
+                await self.audio.warm_up_playback()
                 self._capture_task = asyncio.create_task(self._capture_loop(transport), name="tspi-live-capture")
+
+    async def _prepare_bluetooth_hfp_audio(self) -> None:
+        """Auto-lock connected Bluetooth headset to HFP mSBC full-duplex & start reconnect monitor."""
+        if self.bt_audio is None:
+            return
+        try:
+            dev = await self.bt_audio.ensure_hfp_duplex(set_default=True, reconnect_if_missing=True)
+        except Exception as exc:
+            await self._emit_ui("bt_audio_error", {"error": str(exc)})
+            return
+        if dev is not None and dev.is_hfp_duplex_ready:
+            await self.audio.rebind_devices(
+                capture_device=(None if self.config.audio.capture_device else dev.source_name),
+                playback_device=(None if self.config.audio.playback_device else dev.sink_name),
+            )
+            await self._emit_ui("bt_audio_ready", dev.as_dict())
+        if dev is not None or self.config.audio.bt_device_mac or self.config.audio.bt_name_hint:
+            self.bt_audio.start_monitor(
+                on_reconnected=self._on_bt_audio_reconnected,
+                on_disconnected=self._on_bt_audio_disconnected,
+            )
+
+    async def _on_bt_audio_disconnected(self, mac: str) -> None:
+        self.metrics["bt_disconnects"] += 1
+        await self._emit_ui("bt_audio_disconnected", {"mac": mac})
+
+    async def _on_bt_audio_reconnected(self, dev: BluetoothAudioDevice) -> None:
+        self.metrics["bt_reconnects"] += 1
+        await self._emit_ui("bt_audio_reconnected", dev.as_dict())
+        if self.is_session_active and not self._ending_session and not self._stop_requested:
+            await self.audio.rebind_devices(
+                capture_device=(None if self.config.audio.capture_device else dev.source_name),
+                playback_device=(None if self.config.audio.playback_device else dev.sink_name),
+                force_restart=True,
+            )
+            await self.audio.warm_up_playback()
 
     async def send_text(self, text: str) -> None:
         """Send a user text utterance into the active Live session."""
@@ -569,26 +624,53 @@ class DualBrainOrchestrator:
         await self._transport.send_text_turn(text, role="user", end_of_turn=True)
 
     async def _capture_loop(self, transport: VoiceTransport) -> None:
+        backoff = 0.35
         try:
-            async for frame in self.audio.capture_frames():
-                if self._stop_requested or self._transport is not transport:
+            while not self._stop_requested and self._transport is transport and transport.is_connected:
+                saw_frame = False
+                try:
+                    async for frame in self.audio.capture_frames():
+                        saw_frame = True
+                        backoff = 0.35
+                        if self._stop_requested or self._transport is not transport:
+                            break
+                        if self._ending_session:
+                            # Stop sending mic audio during farewell so room noise cannot interrupt goodbye
+                            continue
+                        if pcm16_rms(frame) >= self._speech_rms_threshold:
+                            self._touch_activity()
+                            self.vision.notify_user_speech()
+                        await transport.send_audio_pcm16(frame)
+                        self.metrics["audio_bytes_sent"] += len(frame)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await self._emit_ui("audio_error", {"error": str(exc)})
+                    if not self.audio.is_live_stream or "not found" in str(exc).lower():
+                        break
+
+                if not self.audio.is_live_stream:
+                    # Finite source (e.g. WavFileAudioIO EOF): notify end of audio turn and exit
+                    if not self._ending_session and self._transport is transport and transport.is_connected:
+                        self._turn_sent_mono = time.perf_counter()
+                        self._turn_saw_audio = False
+                        await transport.send_audio_stream_end()
                     break
-                if self._ending_session:
-                    # Stop sending mic audio during farewell so room noise cannot interrupt goodbye
-                    continue
-                if pcm16_rms(frame) >= self._speech_rms_threshold:
-                    self._touch_activity()
-                    self.vision.notify_user_speech()
-                await transport.send_audio_pcm16(frame)
-                self.metrics["audio_bytes_sent"] += len(frame)
-            if not self._ending_session and self._transport is transport and transport.is_connected:
-                self._turn_sent_mono = time.perf_counter()
-                self._turn_saw_audio = False
-                await transport.send_audio_stream_end()
+
+                if self._stop_requested or self._ending_session or self._transport is not transport or not transport.is_connected:
+                    break
+
+                # Live hardware mic stream ended unexpectedly (e.g. BT headset disconnect/rebind):
+                # keep Live session alive and retry capture with bounded backoff.
+                self.metrics["audio_capture_restarts"] += 1
+                await self._emit_ui(
+                    "audio_capture_restarting",
+                    {"backoff_sec": round(backoff, 2), "had_frames": saw_frame},
+                )
+                await asyncio.sleep(backoff)
+                backoff = min(2.0, backoff * 1.5)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
-            await self._emit_ui("audio_error", {"error": str(exc)})
 
     async def _recv_loop(self, transport: VoiceTransport) -> None:
         try:
@@ -1673,6 +1755,8 @@ class DualBrainOrchestrator:
             self._user_speaking_until = 0.0
 
             await self.vision.stop()
+            if self.bt_audio is not None:
+                await self.bt_audio.stop_monitor()
             self._clear_pending_confirmation()
             self._cancel_active_direct_tokens(f"session_closed:{reason}")
 
@@ -1706,6 +1790,7 @@ class DualBrainOrchestrator:
 
             if not self.metrics["farewell_completed"]:
                 await self.audio.flush_playback()
+            await self.audio.stop_playback()
 
             self._session_closed_evt.set()
             if self._state != AssistantState.SLEEP_KWS:
@@ -1769,6 +1854,8 @@ class DualBrainOrchestrator:
         self._slow_bg_task = None
 
         await self.close_session(reason="shutdown")
+        if self.bt_audio is not None:
+            await self.bt_audio.stop_monitor()
         await self.video_mux.close()
         await self.audio.close()
         self.wakeword.close()

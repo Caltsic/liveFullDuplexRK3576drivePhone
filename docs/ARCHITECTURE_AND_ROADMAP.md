@@ -85,19 +85,26 @@ Before writing PR #1, protocol and real-device probes were executed as non-root 
 - **Grounding accuracy breakthrough**:
   - Pure visual `tap(ref)` alone suffers badge misreads at 81 tok/frame (`0/1` with 6px default font, `0/2` with container-cluttered left badges) and triggers `StaleElementError` loops after 120Hz fling inertia unless frames auto-refresh.
   - **Hybrid `tap(text / ref / normalized x,y)` + leaf-only right-aligned SoM + `thinkingLevel: MINIMAL`** achieved **`4/4 (100%)` first-shot hit rate** across real Android Settings navigation (tap Bluetooth → visual verify & back → swipe down → tap Battery, hitting both `text="电池"` and exact `ref=8` on the first shot!), with prompt-to-tap completion in **`1.49–1.56 s`** and `toolResponse` decoupled from async `+120 ms` (`+420 ms` post-swipe) Push-on-Change frame delivery.
-- **Privacy / `FLAG_SECURE` video gate**: `PhoneScreenSource` suppresses video frames whenever `state.flag_secure` or `ui.has_password_field()` is active so sensitive/password windows are never streamed to the cloud model.
+- **Privacy / `FLAG_SECURE` video gate**: `PhoneScreenSource` suppresses video frames whenever `state.flag_secure`, `ui.has_password_field()`, or `ImeState.is_password_input` is active so sensitive/password windows are never streamed to the cloud model.
+
+### Probe C — TaishanPi PipeWire `0.3.65` + Bluetooth HFP mSBC (`Arctis Nova 3P Wireless`)
+- **BlueZ + PipeWire Profile Lock**: Switching `bluez_card.20_AF_1B_4D_42_DC` to `headset-head-unit-msbc` (16 kHz wideband full-duplex) via `wpctl set-profile` succeeded in `1.25 s`, exposing paired `bluez_output.*` (`msbc`) and `bluez_input.*` (`msbc`) nodes.
+- **PipeWire `0.3.65` CLI Compatibility**: Debian 12 `pw-play`/`pw-record` reject `--raw` (`unrecognized option '--raw'`) and stream raw PCM16 natively on `-`, whereas PipeWire 1.x requires `--raw`; `detect_pw_cat_supports_raw()` auto-detects support at runtime.
+- **Full-Duplex Persistent Keep-Open**: Initial HFP SCO link activation takes `~609.5 ms`, while steady-state 40 ms capture averages `41.4 ms` (`--media-role Communication --latency 40ms`) with zero profile flip back to A2DP — proving persistent `pw-play` keepalive + paced 40 ms writes + 5 ms cosine fade-out barge-in eliminates per-turn SCO pops and warm-up stalls.
 
 ---
 
 ## 3. Four-PR Evolution Roadmap
 
-- **PR #1 — Live Eyes + Direct Hand-Eye Pilot + `tspi_phone v0.3.0` Alignment (Current)**
+- **PR #1 — Live Eyes + Direct Hand-Eye Pilot + `tspi_phone v0.3.0` Alignment (Merged: `b39c5aa`)**
   - Upgrade `voice_transport.py` / `config.py` / `events.py`: `realtimeInput.video`, `NON_BLOCKING` + `scheduling` (`SILENT`/`WHEN_IDLE`/`INTERRUPT`) with automatic `1007` compat downgrade, `thinkingLevel`, optional `mediaResolution`, `contextWindowCompression`, and `sessionResumption` + `goAway` reconnect.
   - Add `vision_stream.py`: `VideoSource` / `VideoSourceMux` abstraction, event-driven `PhoneScreenStreamer` (`0 FPS` idle → `1–2 FPS` active → `+120 ms`/`+420 ms` async Push-on-Change), fast RGB leaf-only SoM + click-echo ring, perceptual/content-region frame dedup, and `FLAG_SECURE`/password suppression.
   - Invert `DualBrainOrchestrator` master/worker split: give Live direct `NON_BLOCKING` hand-eye primitives (`phone_tap`, `phone_swipe`, `phone_type_text`, `phone_key`, `phone_open_app`, `phone_scroll_find`) with full `ActionGuard` confirmation flow and `StaleElementError` auto frame refresh; upgrade `PhoneBridge` & `HeliumSlowBrain` to `tspi_phone v0.3.0` (`observe_after="diff"`, `ui_epoch`, `phone_plan`, `phone_scroll_find`, `phone_collect_list`, `phone_observe_roi`, `open_deeplink`, UI-tree first).
   - Fix Round 1 baseline hygiene: `pyproject.toml` `pythonpath = ["src"]`, zero `pyflakes` warnings, sliding `input_transcript` buffer for fragmented ASR emergency stop, and queued background notices to prevent mid-turn collisions.
-- **PR #2 — Seamless Bluetooth HFP Full-Duplex Audio & Live Steering**
-  - Persistent PipeWire HFP mSBC 16 kHz playback/capture keep-open to eliminate profile-switch pops, Bluetooth auto-reconnect, and real-headset continuous verbal steering stress tests on Douyin / Bilibili / Taobao.
+- **PR #2 — Seamless Bluetooth HFP Full-Duplex Audio & Live Steering (Current)**
+  - Add `bluetooth_audio.py` (`BluetoothAudioManager`) for PipeWire BlueZ discovery, `headset-head-unit-msbc` 16 kHz locking, default/target binding, and automatic disconnect/reconnect recovery.
+  - Upgrade `PipeWireAudioIO` with `--raw` auto-detection (PipeWire 0.3.x & 1.x), `--media-role Communication --latency 40ms`, persistent SCO warm-up & silence keepalive, paced 40 ms playback with generation-tagged pop-free 5 ms cosine fade-out barge-in, and resilient live mic capture auto-restart.
+  - Real-headset continuous verbal Live Steering stress testing on `RMX5090`.
 - **PR #3 — RK3576 NPU Low-Power Wake-Word & Standby Loop**
   - Wire `SLEEP_KWS` standby microphone loop in `DualBrainOrchestrator` and deploy RK3576 RKNPU (`librknnrt.so` + `.rknn`) local KWS for hands-free "Wake → Skydive Control → Goodbye drain → Standby".
 - **PR #4 — Physical-World Vision Crossover & 3.1" MIPI Local UI**

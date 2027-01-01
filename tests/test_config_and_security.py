@@ -115,10 +115,46 @@ def test_vision_config_loads_from_live_env_file(tmp_path: Path) -> None:
 
 
 def test_cli_run_vision_flag_preserves_env_default() -> None:
-    """Regression for Reviewer 2 #10: `tspi-live run` without --vision/--no-vision does not override TSPI_VISION_ENABLED=0."""
+    """Regression for Reviewer 2 #10 & PR #2: `tspi-live run` CLI defaults do not clobber `.env` AudioConfig/VisionConfig."""
     from tspi_live.cli import build_parser
 
     p = build_parser()
-    assert p.parse_args(["run"]).vision is None
+    ns = p.parse_args(["run"])
+    assert ns.vision is None
+    assert ns.audio_backend is None
+    assert ns.bt_mac is None
+    assert ns.bt_auto_hfp is None
+    assert ns.latency_ms is None
+    assert ns.persistent_playback is None
+
     assert p.parse_args(["run", "--no-vision"]).vision is False
     assert p.parse_args(["run", "--vision"]).vision is True
+    ns2 = p.parse_args(["run", "--bt-mac", "20:AF:1B:4D:42:DC", "--no-bt-auto-hfp", "--latency-ms", "60", "--no-persistent-playback"])
+    assert ns2.bt_mac == "20:AF:1B:4D:42:DC"
+    assert ns2.bt_auto_hfp is False
+    assert ns2.latency_ms == 60
+    assert ns2.persistent_playback is False
+
+
+def test_audio_config_loads_from_live_env_file(tmp_path: Path) -> None:
+    live_env = tmp_path / "live.env"
+    live_env.write_text(
+        "TSPI_LIVE_TOKEN=tok-audio-env\n"
+        "TSPI_AUDIO_BACKEND=alsa\n"
+        "TSPI_AUDIO_LATENCY_MS=60\n"
+        "TSPI_AUDIO_PERSISTENT_PLAYBACK=0\n"
+        "TSPI_BT_AUTO_HFP=false\n"
+        "TSPI_BT_MAC=20:AF:1B:4D:42:DC\n"
+        "TSPI_BT_NAME=Arctis Nova 3P\n",
+        encoding="utf-8",
+    )
+    slow_env = tmp_path / "slow.env"
+    slow_env.write_text("GEMINI_API_KEY=key-audio-env\n", encoding="utf-8")
+
+    cfg = AppConfig.from_env(live_env_file=live_env, slow_env_file=slow_env, environ={})
+    assert cfg.audio.backend == "alsa"
+    assert cfg.audio.latency_ms == 60
+    assert cfg.audio.persistent_playback is False
+    assert cfg.audio.bt_auto_hfp is False
+    assert cfg.audio.bt_device_mac == "20:AF:1B:4D:42:DC"
+    assert cfg.audio.bt_name_hint == "Arctis Nova 3P"

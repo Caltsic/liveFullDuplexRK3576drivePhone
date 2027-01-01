@@ -17,12 +17,78 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import wave
 from pathlib import Path
 from typing import AsyncIterator
 
 from .config import AudioConfig
 from .exceptions import AudioIOError
+
+_PW_RAW_SUPPORT_CACHE: dict[str, bool] = {}
+
+
+def detect_pw_cat_supports_raw(binary: str = "pw-play") -> bool:
+    """Detect whether `pw-play`/`pw-record` supports `--raw` (PipeWire 1.x yes; Debian 12 0.3.65 no)."""
+    resolved = shutil.which(binary)
+    if not resolved:
+        return False
+    cached = _PW_RAW_SUPPORT_CACHE.get(resolved)
+    if cached is not None:
+        return cached
+    supported = False
+    try:
+        proc = subprocess.run(
+            [resolved, "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=2.0,
+            env=_build_posix_audio_env(),
+        )
+        supported = "--raw" in (proc.stdout + proc.stderr)
+    except Exception:
+        supported = False
+    _PW_RAW_SUPPORT_CACHE[resolved] = supported
+    return supported
+
+
+def _last_pcm16_sample(pcm: bytes) -> int:
+    if len(pcm) < 2:
+        return 0
+    return int.from_bytes(pcm[-2:], byteorder="little", signed=True)
+
+
+def apply_fade_in_pcm16(pcm: bytes, *, fade_ms: float = 3.0, sample_rate: int = 24000) -> bytes:
+    """Apply a short half-cosine fade-in to eliminate start-of-speech clicks."""
+    n_total = len(pcm) // 2
+    n_fade = min(n_total, max(0, int(round(sample_rate * (fade_ms / 1000.0)))))
+    if n_fade <= 1:
+        return pcm
+    samples = array.array("h")
+    samples.frombytes(pcm[: n_total * 2])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    for i in range(n_fade):
+        gain = 0.5 * (1.0 - math.cos(math.pi * i / n_fade))
+        samples[i] = int(round(samples[i] * gain))
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return samples.tobytes() + (pcm[n_total * 2 :] if len(pcm) % 2 else b"")
+
+
+def make_fade_ramp_from_sample(last_sample: int, *, fade_ms: float = 5.0, sample_rate: int = 24000) -> bytes:
+    """Generate a smooth cosine fade-out ramp from `last_sample` down to 0 (pop-free barge-in)."""
+    if last_sample == 0:
+        return b""
+    n_fade = max(2, int(round(sample_rate * (fade_ms / 1000.0))))
+    out = array.array("h", [0]) * n_fade
+    for i in range(n_fade):
+        gain = 0.5 * (1.0 + math.cos(math.pi * (i + 1) / n_fade))
+        out[i] = max(-32768, min(32767, int(round(last_sample * gain))))
+    if sys.byteorder != "little":
+        out.byteswap()
+    return out.tobytes()
 
 
 def pcm16_rms(pcm: bytes) -> float:
@@ -144,6 +210,28 @@ class AudioIO(abc.ABC):
 
     def __init__(self, config: AudioConfig | None = None) -> None:
         self.config = config or AudioConfig()
+
+    @property
+    def is_live_stream(self) -> bool:
+        """True for live hardware mic backends (`pipewire`/`alsa`), False for finite/mock sources."""
+        return False
+
+    async def warm_up_playback(self) -> None:
+        """Optional no-op hook to pre-warm persistent playback streams (e.g. Bluetooth HFP SCO)."""
+        return None
+
+    async def stop_playback(self) -> None:
+        """Stop playback and release any persistent playback subprocess (called on session standby)."""
+        return None
+
+    async def rebind_devices(
+        self,
+        *,
+        capture_device: str | None = None,
+        playback_device: str | None = None,
+    ) -> None:
+        """Dynamically rebind capture/playback target devices (e.g. after Bluetooth HFP reconnect)."""
+        return None
 
     @abc.abstractmethod
     def capture_frames(self) -> AsyncIterator[bytes]:
@@ -325,23 +413,90 @@ async def _terminate_process(proc: asyncio.subprocess.Process | None) -> None:
 class _SubprocessAudioIO(AudioIO):
     """Shared async subprocess audio engine for PipeWire (`pw-record`/`pw-play`) and ALSA (`arecord`/`aplay`)."""
 
+    _supports_persistent_playback: bool = False
+
     def __init__(self, config: AudioConfig) -> None:
         super().__init__(config)
         self._capture_proc: asyncio.subprocess.Process | None = None
         self._play_proc: asyncio.subprocess.Process | None = None
-        self._play_queue: asyncio.Queue[bytes | None] = asyncio.Queue(
+        self._play_queue: asyncio.Queue[tuple[str, int, bytes] | None] = asyncio.Queue(
             maxsize=max(16, config.max_playback_queue_chunks)
         )
         self._play_task: asyncio.Task[None] | None = None
         self._play_lock = asyncio.Lock()
+        self._flush_event = asyncio.Event()
+        self._flush_gen = 0
+        self._in_speech_burst = False
+        self._last_output_sample = 0
+        self._active_capture_device: str | None = config.capture_device
+        self._active_playback_device: str | None = config.playback_device
         self._closed = False
         self._generation = 0
+
+    @property
+    def is_live_stream(self) -> bool:
+        return True
+
+    @property
+    def _use_persistent_playback(self) -> bool:
+        return bool(self.config.persistent_playback and self._supports_persistent_playback)
+
+    @property
+    def active_capture_device(self) -> str | None:
+        return self._active_capture_device
+
+    @property
+    def active_playback_device(self) -> str | None:
+        return self._active_playback_device
 
     @abc.abstractmethod
     def _capture_argv(self) -> list[str]: ...
 
     @abc.abstractmethod
     def _playback_argv(self) -> list[str]: ...
+
+    def _drain_queue_nowait(self) -> int:
+        dropped = 0
+        while True:
+            try:
+                item = self._play_queue.get_nowait()
+                if isinstance(item, tuple) and item[0] == "pcm":
+                    dropped += len(item[2])
+                self._play_queue.task_done()
+            except asyncio.QueueEmpty:
+                break
+        return dropped
+
+    async def rebind_devices(
+        self,
+        *,
+        capture_device: str | None = None,
+        playback_device: str | None = None,
+        force_restart: bool = False,
+    ) -> None:
+        """Update target PipeWire/ALSA devices and restart active streams cleanly on change or reconnect."""
+        cap_changed = force_restart or (capture_device is not None and capture_device != self._active_capture_device)
+        play_changed = force_restart or (playback_device is not None and playback_device != self._active_playback_device)
+        if capture_device is not None:
+            self._active_capture_device = capture_device
+        if playback_device is not None:
+            self._active_playback_device = playback_device
+        if cap_changed:
+            cap = self._capture_proc
+            self._capture_proc = None
+            await _terminate_process(cap)
+        if play_changed:
+            await self.flush_playback(terminate=True)
+
+    async def warm_up_playback(self) -> None:
+        """Pre-spawn persistent playback process and prime 80 ms silence so Bluetooth SCO is hot."""
+        if self._closed or not self._use_persistent_playback:
+            return
+        bytes_80ms = max(320, int(self.config.output_sample_rate * self.config.channels * 2 * 0.08))
+        async with self._play_lock:
+            await self._ensure_player()
+            if self._play_queue.empty():
+                await self._play_queue.put(("pcm", self._flush_gen, b"\x00" * bytes_80ms))
 
     async def capture_frames(self) -> AsyncIterator[bytes]:
         if self._closed:
@@ -372,6 +527,7 @@ class _SubprocessAudioIO(AudioIO):
 
     async def _ensure_player(self) -> None:
         if self._play_task is None or self._play_task.done():
+            self._flush_event.clear()
             self._play_task = asyncio.create_task(self._playback_loop(self._generation), name="tspi-audio-play")
 
     async def _spawn_play_proc(self) -> asyncio.subprocess.Process:
@@ -388,42 +544,165 @@ class _SubprocessAudioIO(AudioIO):
         self._play_proc = proc
         return proc
 
+    async def _write_pcm(self, proc: asyncio.subprocess.Process, data: bytes) -> None:
+        if not data or proc.stdin is None:
+            return
+        proc.stdin.write(data)
+        await proc.stdin.drain()
+
     async def _playback_loop(self, gen: int) -> None:
         proc: asyncio.subprocess.Process | None = None
-        try:
-            while not self._closed and gen == self._generation:
-                chunk = await self._play_queue.get()
-                try:
-                    if chunk is None:
-                        # End-of-drain sentinel: close stdin and let process finish its internal audio buffer
-                        if proc is not None and proc.stdin is not None:
-                            try:
-                                proc.stdin.close()
-                                await proc.stdin.wait_closed()
-                            except Exception:
-                                pass
-                            try:
-                                await asyncio.wait_for(proc.wait(), timeout=5.0)
-                            except asyncio.TimeoutError:
-                                await _terminate_process(proc)
-                            proc = None
-                            self._play_proc = None
-                        continue
+        rate = max(8000, int(self.config.output_sample_rate))
+        channels = max(1, int(self.config.channels))
+        bytes_per_sample = 2 * channels
+        bytes_per_sec = float(rate * bytes_per_sample)
+        slice_ms = max(20, min(60, int(self.config.frame_ms)))
+        slice_bytes = max(bytes_per_sample * 160, int(round(bytes_per_sec * (slice_ms / 1000.0))))
+        slice_bytes -= slice_bytes % bytes_per_sample
+        silence_slice = b"\x00" * slice_bytes
+        lead_sec = max(0.04, min(0.12, float(self.config.latency_ms) / 1000.0))
+        keepalive_sec = max(0.05, float(self.config.keepalive_interval_sec))
+        next_write_mono = time.monotonic()
+        applied_flush_gen = self._flush_gen
 
-                    if proc is None or proc.returncode is not None:
-                        proc = await self._spawn_play_proc()
-                    assert proc.stdin is not None
-                    proc.stdin.write(chunk)
-                    await proc.stdin.drain()
+        async def _emit_soft_cut() -> None:
+            nonlocal proc, next_write_mono
+            if proc is not None and proc.returncode is None and proc.stdin is not None:
+                try:
+                    ramp = make_fade_ramp_from_sample(self._last_output_sample, fade_ms=5.0, sample_rate=rate)
+                    await self._write_pcm(proc, ramp + silence_slice)
                 except (BrokenPipeError, ConnectionResetError):
                     await _terminate_process(proc)
                     proc = None
                     self._play_proc = None
+            self._last_output_sample = 0
+            self._in_speech_burst = False
+            next_write_mono = time.monotonic()
+
+        try:
+            while not self._closed and gen == self._generation:
+                if applied_flush_gen < self._flush_gen:
+                    applied_flush_gen = self._flush_gen
+                    self._flush_event.clear()
+                    await _emit_soft_cut()
+
+                try:
+                    if self._use_persistent_playback and proc is not None and proc.returncode is None:
+                        item = await asyncio.wait_for(self._play_queue.get(), timeout=keepalive_sec)
+                    else:
+                        item = await self._play_queue.get()
+                except asyncio.TimeoutError:
+                    # Keep persistent PipeWire playback stream warm so BT HFP SCO never suspends/pops
+                    if proc is not None and proc.returncode is None and proc.stdin is not None:
+                        try:
+                            tail = b""
+                            if self._in_speech_burst and self._last_output_sample != 0:
+                                tail = make_fade_ramp_from_sample(self._last_output_sample, fade_ms=5.0, sample_rate=rate)
+                            self._last_output_sample = 0
+                            self._in_speech_burst = False
+                            await self._write_pcm(proc, tail + silence_slice)
+                            next_write_mono = time.monotonic()
+                        except (BrokenPipeError, ConnectionResetError):
+                            await _terminate_process(proc)
+                            proc = None
+                            self._play_proc = None
+                    continue
+
+                try:
+                    if item is None:
+                        # End-of-drain sentinel (used for graceful farewell playback drain)
+                        if proc is not None and proc.returncode is None and proc.stdin is not None:
+                            if self._use_persistent_playback:
+                                if self._in_speech_burst and self._last_output_sample != 0:
+                                    ramp = make_fade_ramp_from_sample(
+                                        self._last_output_sample, fade_ms=5.0, sample_rate=rate
+                                    )
+                                    await self._write_pcm(proc, ramp)
+                                self._last_output_sample = 0
+                                self._in_speech_burst = False
+                                rem = max(0.0, next_write_mono - time.monotonic()) + lead_sec + 0.08
+                                try:
+                                    await asyncio.wait_for(self._flush_event.wait(), timeout=rem)
+                                except asyncio.TimeoutError:
+                                    pass
+                            else:
+                                try:
+                                    proc.stdin.close()
+                                    await proc.stdin.wait_closed()
+                                except Exception:
+                                    pass
+                                try:
+                                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                                except asyncio.TimeoutError:
+                                    await _terminate_process(proc)
+                                proc = None
+                                self._play_proc = None
+                        continue
+
+                    kind, item_gen, chunk = item
+                    if kind == "flush":
+                        if applied_flush_gen < self._flush_gen:
+                            applied_flush_gen = self._flush_gen
+                            self._flush_event.clear()
+                            await _emit_soft_cut()
+                        continue
+
+                    if item_gen < self._flush_gen:
+                        # Discard stale pre-barge-in audio chunk without touching fresh post-flush turns
+                        continue
+
+                    if applied_flush_gen < self._flush_gen:
+                        applied_flush_gen = self._flush_gen
+                        self._flush_event.clear()
+                        await _emit_soft_cut()
+
+                    if proc is None or proc.returncode is not None:
+                        proc = await self._spawn_play_proc()
+                        self._in_speech_burst = False
+                        self._last_output_sample = 0
+                        next_write_mono = time.monotonic()
+
+                    if self._use_persistent_playback:
+                        # Real-time paced 40 ms slices keep PipeWire pipe buffer tight (~40-80 ms),
+                        # enabling pop-free <60 ms barge-in flush without killing `pw-play`!
+                        offset = 0
+                        chunk_len = len(chunk)
+                        is_pure_silence = not any(chunk)
+                        while offset < chunk_len and not self._closed and gen == self._generation:
+                            if item_gen < self._flush_gen:
+                                break
+                            part = chunk[offset : offset + slice_bytes]
+                            offset += len(part)
+                            if not is_pure_silence and not self._in_speech_burst:
+                                part = apply_fade_in_pcm16(part, fade_ms=3.0, sample_rate=rate)
+                                self._in_speech_burst = True
+                                now_m = time.monotonic()
+                                if next_write_mono < now_m:
+                                    next_write_mono = now_m
+                            await self._write_pcm(proc, part)
+                            self._last_output_sample = _last_pcm16_sample(part)
+                            next_write_mono += len(part) / bytes_per_sec
+                            wait_sec = (next_write_mono - time.monotonic()) - lead_sec
+                            if wait_sec > 0.002:
+                                try:
+                                    await asyncio.wait_for(self._flush_event.wait(), timeout=wait_sec)
+                                except asyncio.TimeoutError:
+                                    pass
+                    else:
+                        await self._write_pcm(proc, chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    await _terminate_process(proc)
+                    proc = None
+                    self._play_proc = None
+                    self._in_speech_burst = False
+                    self._last_output_sample = 0
                 finally:
                     self._play_queue.task_done()
         except asyncio.CancelledError:
             raise
         finally:
+            self._in_speech_burst = False
+            self._last_output_sample = 0
             if proc is not None:
                 await _terminate_process(proc)
             if self._play_proc is proc:
@@ -440,21 +719,34 @@ class _SubprocessAudioIO(AudioIO):
                     self._play_queue.task_done()
                 except asyncio.QueueEmpty:
                     pass
-            await self._play_queue.put(pcm_24k)
+            await self._play_queue.put(("pcm", self._flush_gen, pcm_24k))
 
-    async def flush_playback(self) -> int:
-        """Immediately stop ongoing playback and discard all queued PCM chunks."""
-        dropped = 0
+    async def flush_playback(self, *, terminate: bool = False) -> int:
+        """Immediately stop ongoing playback and discard all queued PCM chunks.
+
+        When `persistent_playback` is active and `terminate=False`, performs an in-place
+        generation-tagged pop-free cosine fade-out + queue drop without killing `pw-play`.
+        """
         async with self._play_lock:
-            self._generation += 1
-            while True:
+            dropped = self._drain_queue_nowait()
+            self._flush_gen += 1
+            if (
+                not terminate
+                and self._use_persistent_playback
+                and self._play_task is not None
+                and not self._play_task.done()
+                and self._play_proc is not None
+                and self._play_proc.returncode is None
+            ):
+                self._flush_event.set()
                 try:
-                    item = self._play_queue.get_nowait()
-                    if isinstance(item, bytes):
-                        dropped += len(item)
-                    self._play_queue.task_done()
-                except asyncio.QueueEmpty:
-                    break
+                    self._play_queue.put_nowait(("flush", self._flush_gen, b""))
+                except asyncio.QueueFull:
+                    pass
+                return dropped
+
+            self._generation += 1
+            self._flush_event.set()
             proc = self._play_proc
             self._play_proc = None
             task = self._play_task
@@ -469,19 +761,26 @@ class _SubprocessAudioIO(AudioIO):
         await _terminate_process(proc)
         return dropped
 
+    async def stop_playback(self) -> None:
+        """Terminate any persistent playback subprocess (zero idle processes in SLEEP_KWS)."""
+        await self.flush_playback(terminate=True)
+
     async def drain_playback(self, timeout_sec: float = 10.0) -> bool:
         if self._play_task is None or self._play_task.done():
             return True
+        deadline = time.monotonic() + max(0.05, timeout_sec)
         try:
-            await self._play_queue.put(None)
-            await asyncio.wait_for(self._play_queue.join(), timeout=timeout_sec)
+            rem1 = max(0.01, deadline - time.monotonic())
+            await asyncio.wait_for(self._play_queue.put(None), timeout=rem1)
+            rem2 = max(0.01, deadline - time.monotonic())
+            await asyncio.wait_for(self._play_queue.join(), timeout=rem2)
             return True
         except asyncio.TimeoutError:
             return False
 
     async def close(self) -> None:
         self._closed = True
-        await self.flush_playback()
+        await self.flush_playback(terminate=True)
         cap = self._capture_proc
         self._capture_proc = None
         await _terminate_process(cap)
@@ -490,44 +789,58 @@ class _SubprocessAudioIO(AudioIO):
 class PipeWireAudioIO(_SubprocessAudioIO):
     """PipeWire native audio backend supporting Bluetooth HFP mSBC (16kHz) and onboard ES8388."""
 
+    _supports_persistent_playback: bool = True
+
     def __init__(self, config: AudioConfig | None = None) -> None:
         super().__init__(config or AudioConfig(backend="pipewire"))
 
     def _capture_argv(self) -> list[str]:
         argv = [
             "pw-record",
+            "--media-role",
+            "Communication",
             "--rate",
             str(self.config.input_sample_rate),
             "--channels",
             str(self.config.channels),
             "--format",
             "s16",
-            "--raw",
         ]
-        if self.config.capture_device:
-            argv.extend(["--target", self.config.capture_device])
+        if self.config.latency_ms > 0:
+            argv.extend(["--latency", f"{self.config.latency_ms}ms"])
+        if detect_pw_cat_supports_raw("pw-record"):
+            argv.append("--raw")
+        if self._active_capture_device:
+            argv.extend(["--target", self._active_capture_device])
         argv.append("-")
         return argv
 
     def _playback_argv(self) -> list[str]:
         argv = [
             "pw-play",
+            "--media-role",
+            "Communication",
             "--rate",
             str(self.config.output_sample_rate),
             "--channels",
             str(self.config.channels),
             "--format",
             "s16",
-            "--raw",
         ]
-        if self.config.playback_device:
-            argv.extend(["--target", self.config.playback_device])
+        if self.config.latency_ms > 0:
+            argv.extend(["--latency", f"{self.config.latency_ms}ms"])
+        if detect_pw_cat_supports_raw("pw-play"):
+            argv.append("--raw")
+        if self._active_playback_device:
+            argv.extend(["--target", self._active_playback_device])
         argv.append("-")
         return argv
 
 
 class AlsaAudioIO(_SubprocessAudioIO):
     """Direct ALSA fallback backend (`arecord` / `aplay`) for ES8388 (`card 0`) or plug devices."""
+
+    _supports_persistent_playback: bool = False
 
     def __init__(self, config: AudioConfig | None = None) -> None:
         super().__init__(config or AudioConfig(backend="alsa"))
@@ -545,8 +858,8 @@ class AlsaAudioIO(_SubprocessAudioIO):
             "-r",
             str(self.config.input_sample_rate),
         ]
-        if self.config.capture_device:
-            argv.extend(["-D", self.config.capture_device])
+        if self._active_capture_device:
+            argv.extend(["-D", self._active_capture_device])
         return argv
 
     def _playback_argv(self) -> list[str]:
@@ -562,8 +875,8 @@ class AlsaAudioIO(_SubprocessAudioIO):
             "-r",
             str(self.config.output_sample_rate),
         ]
-        if self.config.playback_device:
-            argv.extend(["-D", self.config.playback_device])
+        if self._active_playback_device:
+            argv.extend(["-D", self._active_playback_device])
         return argv
 
 
