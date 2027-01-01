@@ -1851,4 +1851,64 @@ def test_orchestrator_pr2_r1_regressions_aclosing_lock_free_bt_prep_and_device_r
         assert streamer_qos._model_speaking is False
         await orch_qos.shutdown()
 
+        # PR3-R2-M1: With a yielding UIEventBus client connected, _vision_end_action() MUST run AFTER
+        # _set_state() & notify_action_completed() so _adaptive_loop never fires premature active_stream!
+        class _YieldingUIClient:
+            async def send_obj(self, obj: dict[str, Any]) -> bool:
+                await asyncio.sleep(0.0)
+                return True
+
+            async def close(self) -> None:
+                return None
+
+        tr_coal = FakeVoiceTransport()
+        vsrc_coal = _FakeVideoSource()
+        vcfg_coal = VisionConfig(
+            enabled=True,
+            idle_fps=0.0,
+            active_fps=2.0,  # 0.5s interval -> 0.75*interval = 0.375s
+            active_burst_sec=3.0,
+            post_swipe_delay_sec=0.10,
+            post_action_cooldown_sec=0.80,
+            dedup_identical_frames=False,
+        )
+        push_reasons: list[str] = []
+        streamer_coal = PhoneScreenStreamer(VideoSourceMux(vsrc_coal), vcfg_coal)
+        orig_push_coal = streamer_coal.push_now
+
+        async def _spy_push_coal(*args: Any, **kwargs: Any) -> bool:
+            push_reasons.append(str(kwargs.get("reason", "")))
+            return await orig_push_coal(*args, **kwargs)
+
+        streamer_coal.push_now = _spy_push_coal  # type: ignore[method-assign]
+        orch_coal = DualBrainOrchestrator(
+            AppConfig(
+                live=LiveConfig(token="fake", idle_timeout_sec=60.0),
+                slow_brain=SlowBrainConfig(api_key="fake"),
+                audio=AudioConfig(backend="null", bt_auto_hfp=False),
+                vision=vcfg_coal,
+                ui_bus=UIBusConfig(enabled=False),
+            ),
+            transport_factory=lambda: tr_coal,
+            audio_io=NullAudioIO(),
+            vision_streamer=streamer_coal,
+            phone_bridge=PhoneBridge(controller=FakePhoneCtrl(), fastpath=FakeFastPath()),
+        )
+        orch_coal.ui_bus._clients.add(_YieldingUIClient())  # type: ignore[arg-type]
+        await orch_coal.start()
+        await orch_coal.open_session(start_capture=False, start_vision=True)
+        push_reasons.clear()
+        streamer_coal.notify_user_speech()
+        # Advance into the [0.75*interval, 1.0*interval] early-wake window (0.40s of 0.50s)
+        await asyncio.sleep(0.40)
+        tr_coal.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_coal_swipe", name="phone_swipe", args={"direction": "down"}),),
+            )
+        )
+        await asyncio.sleep(0.25)
+        assert push_reasons == ["post_action:phone_swipe"], f"premature active_stream leaked: {push_reasons}"
+        await orch_coal.shutdown()
+
     asyncio.run(_run())
