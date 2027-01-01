@@ -7,14 +7,16 @@ running strictly as non-root user `lckfb`, with zero third-party pip dependencie
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Sequence
 
-from .audio_io import _build_posix_audio_env
+from .audio_io import _build_posix_audio_env, _terminate_process
 
 DEFAULT_HFP_PROFILE_PREFERENCE: tuple[str, ...] = (
     "headset-head-unit-msbc",
@@ -25,6 +27,9 @@ DEFAULT_HFP_PROFILE_PREFERENCE: tuple[str, ...] = (
 _MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?:[:_-][0-9A-Fa-f]{2}){5}$")
 _CARD_MAC_RE = re.compile(r"^bluez_card\.([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})$")
 _NODE_MAC_RE = re.compile(r"^bluez_(?:output|input)\.([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})(?:\.|$)")
+# Strictly match top-level PipeWire object ID lines (`\tid: <N>`), NOT nested SPA param lines (` \t  id:3 (...)`)
+_PW_MON_ID_RE = re.compile(r"^\tid:\s*(\d+)\s*$")
+_PW_MON_BLUEZ_MARKERS = ("bluez_card.", "bluez_output.", "bluez_input.", "api.bluez5.")
 
 
 def normalize_mac(raw: str | None) -> str | None:
@@ -264,7 +269,11 @@ class BluetoothAudioManager:
         preferred_profiles: Sequence[str] = DEFAULT_HFP_PROFILE_PREFERENCE,
         auto_reconnect: bool = True,
         reconnect_interval_sec: float = 3.0,
+        fallback_poll_interval_sec: float = 30.0,
+        event_debounce_sec: float = 0.30,
+        use_event_monitor: bool | None = None,
         cmd_runner: CmdRunner | None = None,
+        pw_mon_factory: Callable[[], Awaitable[Any | None]] | None = None,
     ) -> None:
         if target_mac is not None and str(target_mac).strip():
             norm_mac = normalize_mac(target_mac)
@@ -277,11 +286,23 @@ class BluetoothAudioManager:
         self.preferred_profiles = tuple(preferred_profiles)
         self.auto_reconnect = bool(auto_reconnect)
         self.reconnect_interval_sec = max(0.2, float(reconnect_interval_sec))
+        self.fallback_poll_interval_sec = max(self.reconnect_interval_sec, float(fallback_poll_interval_sec))
+        self.event_debounce_sec = max(0.02, float(event_debounce_sec))
+        # Default to event-driven `pw-mon -N` in production (`cmd_runner is None`), and keep deterministic
+        # polling when unit tests inject a custom `cmd_runner` unless explicitly opted in.
+        if use_event_monitor is None:
+            self._use_event_monitor = (cmd_runner is None) or (pw_mon_factory is not None)
+        else:
+            self._use_event_monitor = bool(use_event_monitor)
         self._run = cmd_runner or _default_run_cmd
+        self._pw_mon_factory = pw_mon_factory
         self._last_device: BluetoothAudioDevice | None = None
         self._last_mac: str | None = self.target_mac
         self._monitor_task: asyncio.Task[None] | None = None
+        self._stop_requested: bool = False
         self._ensure_lock = asyncio.Lock()
+        self.monitor_mode: str = "idle"
+        self.monitor_checks_count: int = 0
 
     @property
     def last_device(self) -> BluetoothAudioDevice | None:
@@ -466,6 +487,7 @@ class BluetoothAudioManager:
             return
         if self._monitor_task is not None and not self._monitor_task.done():
             return
+        self._stop_requested = False
         self._monitor_task = asyncio.create_task(
             self._monitor_loop(
                 on_reconnected=on_reconnected,
@@ -476,11 +498,138 @@ class BluetoothAudioManager:
         )
 
     async def stop_monitor(self) -> None:
+        self._stop_requested = True
         task = self._monitor_task
         self._monitor_task = None
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    async def _spawn_pw_mon(self) -> Any | None:
+        if self._pw_mon_factory is not None:
+            return await self._pw_mon_factory()
+        if not shutil.which("pw-mon"):
+            return None
+        argv = ["pw-mon", "-N"]
+        if shutil.which("stdbuf"):
+            argv = ["stdbuf", "-o0", *argv]
+        return await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=_build_posix_audio_env(),
+        )
+
+    @staticmethod
+    def _add_device_ids(tracked_ids: set[int], dev: BluetoothAudioDevice | None) -> None:
+        if dev is None:
+            return
+        for obj_id in (dev.card_id, dev.sink_id, dev.source_id):
+            if obj_id is not None and obj_id > 0:
+                tracked_ids.add(obj_id)
+
+    def _seed_tracked_ids(self, tracked_ids: set[int]) -> None:
+        self._add_device_ids(tracked_ids, self._last_device)
+
+    async def _monitor_check_once(
+        self,
+        *,
+        state: dict[str, Any],
+        tracked_ids: set[int],
+        on_reconnected: Callable[[BluetoothAudioDevice], Awaitable[None]],
+        on_disconnected: Callable[[str], Awaitable[None]] | None,
+        on_error: Callable[[Exception], Awaitable[None]] | None = None,
+    ) -> bool:
+        """Run one PipeWire BlueZ health/recovery check. Returns True if headset is healthy & HFP-ready."""
+        self.monitor_checks_count += 1
+        try:
+            watch_mac = self.target_mac or self._last_mac
+            if not watch_mac and not self.name_hint:
+                return True
+
+            devices = await self.discover_devices()
+            # Replace tracked IDs with live BlueZ object IDs so PipeWire global ID recycling
+            # to unrelated streams (e.g. pw-record/pw-play) never causes spurious pw-dump checks.
+            tracked_ids.clear()
+            for d in devices:
+                self._add_device_ids(tracked_ids, d)
+            cur = self._pick_device(devices, target_mac=watch_mac, name_hint=self.name_hint)
+            if cur is not None:
+                target_prof = select_hfp_profile(
+                    cur.available_profiles,
+                    preferred_profiles=self.preferred_profiles,
+                )
+                target_prof_name = target_prof[1] if target_prof is not None else None
+                failed_upgrade = state["failed_upgrade_target"]
+                if failed_upgrade is not None and (
+                    failed_upgrade[0] != cur.card_id
+                    or (target_prof_name is not None and cur.active_profile == target_prof_name)
+                ):
+                    state["failed_upgrade_target"] = None
+
+                already_preferred = (
+                    target_prof_name is None
+                    or cur.active_profile == target_prof_name
+                    or state["failed_upgrade_target"] == (cur.card_id, target_prof_name)
+                )
+                if cur.is_hfp_duplex_ready and already_preferred:
+                    prev = self._last_device
+                    self._last_device = cur
+                    if cur.mac:
+                        self._last_mac = cur.mac
+                    self._add_device_ids(tracked_ids, cur)
+                    node_identity_changed = prev is None or (
+                        prev.card_id != cur.card_id
+                        or prev.sink_id != cur.sink_id
+                        or prev.source_id != cur.source_id
+                        or prev.sink_name != cur.sink_name
+                        or prev.source_name != cur.source_name
+                    )
+                    if state["disconnected_notified"] or node_identity_changed:
+                        state["disconnected_notified"] = False
+                        await on_reconnected(cur)
+                    return True
+            else:
+                state["failed_upgrade_target"] = None
+
+            # Device disconnected, profile flipped away from HFP duplex, or degraded (e.g. CVSD -> mSBC)
+            if (cur is None or not cur.is_hfp_duplex_ready) and not state["disconnected_notified"]:
+                state["disconnected_notified"] = True
+                if on_disconnected is not None:
+                    await on_disconnected(watch_mac or (cur.mac if cur else "unknown"))
+
+            recovered = await self.ensure_hfp_duplex(
+                target_mac=self.target_mac,
+                name_hint=self.name_hint,
+                set_default=True,
+                reconnect_if_missing=True,
+            )
+            if recovered is not None and recovered.is_hfp_duplex_ready:
+                # Prune pre-recovery stale IDs and track the newly established BlueZ object IDs
+                tracked_ids.clear()
+                self._add_device_ids(tracked_ids, recovered)
+                rec_target = select_hfp_profile(
+                    recovered.available_profiles,
+                    preferred_profiles=self.preferred_profiles,
+                )
+                if rec_target is not None and recovered.active_profile != rec_target[1]:
+                    state["failed_upgrade_target"] = (recovered.card_id, rec_target[1])
+                else:
+                    state["failed_upgrade_target"] = None
+                state["disconnected_notified"] = False
+                await on_reconnected(recovered)
+                return True
+            return False
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if on_error is not None:
+                try:
+                    await on_error(exc)
+                except Exception:
+                    pass
+            return False
 
     async def _monitor_loop(
         self,
@@ -489,87 +638,247 @@ class BluetoothAudioManager:
         on_disconnected: Callable[[str], Awaitable[None]] | None,
         on_error: Callable[[Exception], Awaitable[None]] | None = None,
     ) -> None:
-        disconnected_notified = False
-        failed_upgrade_target: tuple[int, str] | None = None
+        state: dict[str, Any] = {
+            "disconnected_notified": False,
+            "failed_upgrade_target": None,
+        }
+        tracked_ids: set[int] = set()
+        self._seed_tracked_ids(tracked_ids)
+
         try:
-            while True:
+            if self._use_event_monitor:
+                await self._event_monitor_loop(
+                    state=state,
+                    tracked_ids=tracked_ids,
+                    on_reconnected=on_reconnected,
+                    on_disconnected=on_disconnected,
+                    on_error=on_error,
+                )
+                return
+
+            self.monitor_mode = "poll"
+            while not self._stop_requested:
                 await asyncio.sleep(self.reconnect_interval_sec)
-                try:
-                    watch_mac = self.target_mac or self._last_mac
-                    if not watch_mac and not self.name_hint:
-                        continue
-
-                    devices = await self.discover_devices()
-                    cur = self._pick_device(devices, target_mac=watch_mac, name_hint=self.name_hint)
-                    if cur is not None:
-                        target_prof = select_hfp_profile(
-                            cur.available_profiles,
-                            preferred_profiles=self.preferred_profiles,
-                        )
-                        target_prof_name = target_prof[1] if target_prof is not None else None
-                        if failed_upgrade_target is not None and (
-                            failed_upgrade_target[0] != cur.card_id
-                            or (target_prof_name is not None and cur.active_profile == target_prof_name)
-                        ):
-                            failed_upgrade_target = None
-
-                        already_preferred = (
-                            target_prof_name is None
-                            or cur.active_profile == target_prof_name
-                            or failed_upgrade_target == (cur.card_id, target_prof_name)
-                        )
-                        if cur.is_hfp_duplex_ready and already_preferred:
-                            prev = self._last_device
-                            self._last_device = cur
-                            if cur.mac:
-                                self._last_mac = cur.mac
-                            node_identity_changed = prev is None or (
-                                prev.card_id != cur.card_id
-                                or prev.sink_id != cur.sink_id
-                                or prev.source_id != cur.source_id
-                                or prev.sink_name != cur.sink_name
-                                or prev.source_name != cur.source_name
-                            )
-                            if disconnected_notified or node_identity_changed:
-                                disconnected_notified = False
-                                await on_reconnected(cur)
-                            continue
-                    else:
-                        failed_upgrade_target = None
-
-                    # Device disconnected, profile flipped away from HFP duplex, or degraded (e.g. CVSD -> mSBC)
-                    if (cur is None or not cur.is_hfp_duplex_ready) and not disconnected_notified:
-                        disconnected_notified = True
-                        if on_disconnected is not None:
-                            await on_disconnected(watch_mac or (cur.mac if cur else "unknown"))
-
-                    recovered = await self.ensure_hfp_duplex(
-                        target_mac=self.target_mac,
-                        name_hint=self.name_hint,
-                        set_default=True,
-                        reconnect_if_missing=True,
-                    )
-                    if recovered is not None and recovered.is_hfp_duplex_ready:
-                        rec_target = select_hfp_profile(
-                            recovered.available_profiles,
-                            preferred_profiles=self.preferred_profiles,
-                        )
-                        if rec_target is not None and recovered.active_profile != rec_target[1]:
-                            failed_upgrade_target = (recovered.card_id, rec_target[1])
-                        else:
-                            failed_upgrade_target = None
-                        disconnected_notified = False
-                        await on_reconnected(recovered)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    if on_error is not None:
-                        try:
-                            await on_error(exc)
-                        except Exception:
-                            pass
+                if self._stop_requested:
+                    break
+                await self._monitor_check_once(
+                    state=state,
+                    tracked_ids=tracked_ids,
+                    on_reconnected=on_reconnected,
+                    on_disconnected=on_disconnected,
+                    on_error=on_error,
+                )
         except asyncio.CancelledError:
             raise
+        finally:
+            self.monitor_mode = "idle"
+
+    async def _event_monitor_loop(
+        self,
+        *,
+        state: dict[str, Any],
+        tracked_ids: set[int],
+        on_reconnected: Callable[[BluetoothAudioDevice], Awaitable[None]],
+        on_disconnected: Callable[[str], Awaitable[None]] | None,
+        on_error: Callable[[Exception], Awaitable[None]] | None = None,
+    ) -> None:
+        """Event-driven PipeWire monitor (`pw-mon -N`) with bounded debounce & low-freq health fallback."""
+        healthy = self._last_device is not None and self._last_device.is_hfp_duplex_ready
+        max_debounce_ceiling = max(1.0, self.event_debounce_sec * 4.0)
+        max_line_buf_bytes = 262144
+        consecutive_fast_exits = 0
+        while not self._stop_requested:
+            proc: Any | None = None
+            try:
+                proc = await self._spawn_pw_mon()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                proc = None
+                if on_error is not None:
+                    try:
+                        await on_error(exc)
+                    except Exception:
+                        pass
+
+            if self._stop_requested:
+                if proc is not None:
+                    await _terminate_process(proc)
+                break
+
+            if proc is None or getattr(proc, "stdout", None) is None:
+                # Fallback to periodic polling if `pw-mon` is unavailable on host
+                self.monitor_mode = "poll"
+                await asyncio.sleep(self.reconnect_interval_sec)
+                if self._stop_requested:
+                    break
+                healthy = await self._monitor_check_once(
+                    state=state,
+                    tracked_ids=tracked_ids,
+                    on_reconnected=on_reconnected,
+                    on_disconnected=on_disconnected,
+                    on_error=on_error,
+                )
+                continue
+
+            self.monitor_mode = "event"
+            stdout = proc.stdout
+            use_chunk_read = isinstance(stdout, asyncio.StreamReader)
+            pending_lines: deque[bytes] = deque()
+            line_buf = bytearray()
+            eof_seen = False
+            read_task: asyncio.Task[bytes] | None = None
+
+            started_mono = time.monotonic()
+            # Suppress the initial full-graph dump printed by `pw-mon -N` on startup (harvest IDs only)
+            settle_until = started_mono + min(0.25, self.event_debounce_sec)
+            block_kind = ""
+            block_id: int | None = None
+            pending_check_at: float | None = None
+            pending_since_mono: float | None = None
+            next_fallback_at = started_mono + (
+                self.fallback_poll_interval_sec if healthy else self.reconnect_interval_sec
+            )
+
+            def _arm_pending(now_ev: float) -> None:
+                nonlocal pending_check_at, pending_since_mono
+                if pending_since_mono is None:
+                    pending_since_mono = now_ev
+                pending_check_at = min(
+                    now_ev + self.event_debounce_sec,
+                    pending_since_mono + max_debounce_ceiling,
+                )
+
+            try:
+                while not self._stop_requested:
+                    if not pending_lines:
+                        now = time.monotonic()
+                        if (pending_check_at is not None and now >= pending_check_at) or now >= next_fallback_at:
+                            pending_check_at = None
+                            pending_since_mono = None
+                            healthy = await self._monitor_check_once(
+                                state=state,
+                                tracked_ids=tracked_ids,
+                                on_reconnected=on_reconnected,
+                                on_disconnected=on_disconnected,
+                                on_error=on_error,
+                            )
+                            next_fallback_at = time.monotonic() + (
+                                self.fallback_poll_interval_sec if healthy else self.reconnect_interval_sec
+                            )
+                            continue
+                        if eof_seen:
+                            break
+                        deadline = pending_check_at if pending_check_at is not None else next_fallback_at
+                        wait_sec = max(0.005, deadline - now)
+                        if read_task is None:
+                            coro = stdout.read(8192) if use_chunk_read else stdout.readline()
+                            read_task = asyncio.create_task(coro)
+                        # Use asyncio.wait() rather than asyncio.wait_for() so CPython 3.11.2 NEVER
+                        # swallows CancelledError when a buffered pw-mon line is immediately ready!
+                        done, _ = await asyncio.wait({read_task}, timeout=wait_sec)
+                        if read_task not in done:
+                            continue
+                        finished = read_task
+                        read_task = None
+                        try:
+                            raw_data = finished.result()
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            if on_error is not None:
+                                try:
+                                    await on_error(exc)
+                                except Exception:
+                                    pass
+                            break
+
+                        if not raw_data:
+                            eof_seen = True
+                            if use_chunk_read and line_buf:
+                                pending_lines.append(bytes(line_buf))
+                                line_buf.clear()
+                            else:
+                                break
+                        elif use_chunk_read:
+                            line_buf.extend(raw_data)
+                            start = 0
+                            while True:
+                                nl = line_buf.find(b"\n", start)
+                                if nl < 0:
+                                    break
+                                pending_lines.append(bytes(line_buf[start : nl + 1]))
+                                start = nl + 1
+                            if start > 0:
+                                del line_buf[:start]
+                            if len(line_buf) > max_line_buf_bytes:
+                                line_buf.clear()
+                            if not pending_lines:
+                                continue
+                        else:
+                            pending_lines.append(
+                                raw_data if isinstance(raw_data, (bytes, bytearray)) else str(raw_data).encode("utf-8")
+                            )
+
+                    raw_line = pending_lines.popleft()
+                    line = raw_line.decode("utf-8", errors="replace")
+                    top_token = line.rstrip("\r\n")
+                    if top_token in ("added:", "changed:", "removed:"):
+                        block_kind = top_token[:-1]
+                        block_id = None
+                        continue
+
+                    if block_id is None:
+                        id_match = _PW_MON_ID_RE.match(line)
+                        if id_match:
+                            block_id = int(id_match.group(1))
+                            if block_kind == "removed" and block_id in tracked_ids:
+                                # `pw-mon -N` only emits `added:` during initial graph dump, so a
+                                # `removed:` on a tracked BlueZ ID is ALWAYS a real disconnect.
+                                tracked_ids.discard(block_id)
+                                _arm_pending(time.monotonic())
+                            elif block_kind == "changed" and block_id in tracked_ids:
+                                now_ev = time.monotonic()
+                                if now_ev >= settle_until:
+                                    _arm_pending(now_ev)
+                            continue
+
+                    if any(marker in line for marker in _PW_MON_BLUEZ_MARKERS):
+                        if block_kind != "removed" and block_id is not None and block_id > 0:
+                            tracked_ids.add(block_id)
+                        now_ev = time.monotonic()
+                        if now_ev >= settle_until:
+                            _arm_pending(now_ev)
+            finally:
+                if read_task is not None:
+                    if not read_task.done():
+                        read_task.cancel()
+                    await asyncio.gather(read_task, return_exceptions=True)
+                await _terminate_process(proc)
+
+            if self._stop_requested:
+                break
+
+            # `pw-mon` stream ended; apply exponential backoff on fast exits so a stopped/unreachable
+            # PipeWire daemon never causes a tight subprocess respawn storm.
+            uptime_sec = time.monotonic() - started_mono
+            if uptime_sec < 1.0:
+                consecutive_fast_exits += 1
+                backoff_sec = min(self.reconnect_interval_sec, 0.5 * (2 ** min(consecutive_fast_exits - 1, 4)))
+            else:
+                consecutive_fast_exits = 0
+                backoff_sec = min(0.5, self.reconnect_interval_sec)
+
+            healthy = await self._monitor_check_once(
+                state=state,
+                tracked_ids=tracked_ids,
+                on_reconnected=on_reconnected,
+                on_disconnected=on_disconnected,
+                on_error=on_error,
+            )
+            if self._stop_requested:
+                break
+            await asyncio.sleep(backoff_sec)
 
 
 def probe_bluetooth_audio_sync() -> dict[str, Any]:

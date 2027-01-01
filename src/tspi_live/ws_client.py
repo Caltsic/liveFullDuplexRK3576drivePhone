@@ -12,12 +12,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import heapq
 import json
 import os
 import socket
 import ssl
 import struct
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
 from .exceptions import ProtocolError, TransportError
@@ -33,6 +34,12 @@ OPCODE_PONG = 0xA
 
 DEFAULT_MAX_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB hard safety cap
 MAX_HANDSHAKE_BYTES = 16384
+
+# Write scheduling priorities (lower value = higher priority)
+PRIORITY_CONTROL = 0  # PING / PONG / CLOSE
+PRIORITY_HIGH = 1  # Real-time audio PCM, tool responses, setup, text turns
+PRIORITY_LOW = 2  # Live video JPEG frames (never jump ahead of audio)
+_OFFLOAD_MASK_THRESHOLD_BYTES = 16384
 
 
 def compute_ws_accept(sec_websocket_key: str) -> str:
@@ -124,13 +131,72 @@ async def read_ws_frame(
     return fin, opcode, payload
 
 
-def _set_tcp_nodelay(writer: asyncio.StreamWriter) -> None:
+def _configure_socket(writer: asyncio.StreamWriter) -> None:
+    """Apply low-latency TCP and best-effort QoS DSCP EF / SO_PRIORITY socket options."""
     sock = writer.get_extra_info("socket")
-    if sock is not None:
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    if hasattr(socket, "TCP_QUICKACK"):
         try:
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 1)
         except OSError:
             pass
+    # Best-effort DSCP EF (0xB8 = 46 << 2) for voice/realtime WMM prioritization
+    try:
+        family = sock.family
+        if family == socket.AF_INET and hasattr(socket, "IP_TOS"):
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)
+        elif family == socket.AF_INET6 and hasattr(socket, "IPV6_TCLASS"):
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_TCLASS, 0xB8)
+    except OSError:
+        pass
+    if hasattr(socket, "SO_PRIORITY"):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_PRIORITY, 6)
+        except OSError:
+            pass
+
+
+_set_tcp_nodelay = _configure_socket
+
+
+class _PriorityLock:
+    """Cancellation-safe asyncio lock that wakes higher-priority (lower int) waiters first."""
+
+    def __init__(self) -> None:
+        self._locked = False
+        self._seq = 0
+        self._waiters: list[tuple[int, int, asyncio.Future[None]]] = []
+
+    async def acquire(self, priority: int = PRIORITY_HIGH) -> None:
+        if not self._locked and not self._waiters:
+            self._locked = True
+            return
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
+        self._seq += 1
+        heapq.heappush(self._waiters, (priority, self._seq, fut))
+        try:
+            await fut
+        except BaseException:
+            if fut.done() and not fut.cancelled():
+                # Ownership was handed to us right before cancellation arrived
+                self.release()
+            else:
+                fut.cancel()
+            raise
+
+    def release(self) -> None:
+        while self._waiters:
+            _, _, fut = heapq.heappop(self._waiters)
+            if not fut.done():
+                fut.set_result(None)
+                return
+        self._locked = False
 
 
 class AsyncWebSocketClient:
@@ -155,8 +221,9 @@ class AsyncWebSocketClient:
 
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
-        self._write_lock = asyncio.Lock()
+        self._write_lock = _PriorityLock()
         self._ping_task: asyncio.Task[None] | None = None
+        self._closing = False
         self._closed = False
         self.close_code: int | None = None
         self.close_reason: str = ""
@@ -164,7 +231,7 @@ class AsyncWebSocketClient:
 
     @property
     def is_open(self) -> bool:
-        return not self._closed and self._writer is not None and not self._writer.is_closing()
+        return not self._closed and not self._closing and self._writer is not None and not self._writer.is_closing()
 
     async def connect(self) -> "AsyncWebSocketClient":
         parsed = urlsplit(self.url)
@@ -204,6 +271,7 @@ class AsyncWebSocketClient:
         _set_tcp_nodelay(writer)
         self._reader = reader
         self._writer = writer
+        self._closing = False
         self._closed = False
 
         ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -289,32 +357,95 @@ class AsyncWebSocketClient:
             # Connection closed or errored; recv loop will surface the closure.
             return
 
-    async def _send_frame(self, opcode: int, payload: bytes = b"") -> None:
-        async with self._write_lock:
-            if not self.is_open or self._writer is None:
-                raise TransportError("WebSocket is not open")
-            frame = encode_ws_frame(opcode, payload, fin=True, masked=True)
+    async def _write_prepared_frame(
+        self,
+        frame: bytes,
+        *,
+        priority: int = PRIORITY_HIGH,
+        is_close: bool = False,
+    ) -> None:
+        await self._write_lock.acquire(priority)
+        try:
+            if is_close:
+                if self._closed or self._writer is None or self._writer.is_closing():
+                    raise TransportError("WebSocket is not open")
+            else:
+                if not self.is_open or self._writer is None:
+                    raise TransportError("WebSocket is not open")
             try:
                 self._writer.write(frame)
                 await self._writer.drain()
             except Exception as exc:
                 raise TransportError(f"WebSocket write failed ({type(exc).__name__}): {exc}") from exc
+            if is_close:
+                # RFC 6455 §5.5.1: mark closed BEFORE releasing _write_lock so no queued
+                # PRIORITY_HIGH/PRIORITY_LOW data frame can ever be sent after OPCODE_CLOSE!
+                self._closed = True
+        finally:
+            self._write_lock.release()
 
-    async def send_text(self, text: str) -> None:
-        await self._send_frame(OPCODE_TEXT, text.encode("utf-8"))
+    async def _send_frame(
+        self,
+        opcode: int,
+        payload: bytes = b"",
+        *,
+        priority: int = PRIORITY_HIGH,
+        offload_mask: bool = False,
+    ) -> None:
+        is_close = opcode == OPCODE_CLOSE
+        if is_close:
+            if self._closed or self._writer is None or self._writer.is_closing():
+                raise TransportError("WebSocket is not open")
+        else:
+            if not self.is_open or self._writer is None:
+                raise TransportError("WebSocket is not open")
+        if offload_mask or len(payload) >= _OFFLOAD_MASK_THRESHOLD_BYTES:
+            frame = await asyncio.to_thread(encode_ws_frame, opcode, payload, fin=True, masked=True)
+        else:
+            frame = encode_ws_frame(opcode, payload, fin=True, masked=True)
+        await self._write_prepared_frame(frame, priority=priority, is_close=is_close)
 
-    async def send_json(self, obj: Any) -> None:
-        await self.send_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+    async def send_text_bytes(
+        self,
+        payload: bytes,
+        *,
+        priority: int = PRIORITY_HIGH,
+        offload_mask: bool = False,
+    ) -> None:
+        """Send an already UTF-8/ASCII-encoded text payload without extra decode/encode copies."""
+        await self._send_frame(OPCODE_TEXT, payload, priority=priority, offload_mask=offload_mask)
 
-    async def send_bytes(self, data: bytes) -> None:
-        await self._send_frame(OPCODE_BINARY, data)
+    async def send_text_from_builder(
+        self,
+        builder: Callable[[], bytes],
+        *,
+        priority: int = PRIORITY_LOW,
+        offload: bool = True,
+    ) -> None:
+        """Build payload and mask the RFC 6455 frame off-loop before acquiring the priority write lock."""
+        if not self.is_open or self._writer is None:
+            raise TransportError("WebSocket is not open")
+        if offload:
+            frame = await asyncio.to_thread(lambda: encode_ws_frame(OPCODE_TEXT, builder(), fin=True, masked=True))
+        else:
+            frame = encode_ws_frame(OPCODE_TEXT, builder(), fin=True, masked=True)
+        await self._write_prepared_frame(frame, priority=priority)
+
+    async def send_text(self, text: str, *, priority: int = PRIORITY_HIGH) -> None:
+        await self._send_frame(OPCODE_TEXT, text.encode("utf-8"), priority=priority)
+
+    async def send_json(self, obj: Any, *, priority: int = PRIORITY_HIGH) -> None:
+        await self.send_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")), priority=priority)
+
+    async def send_bytes(self, data: bytes, *, priority: int = PRIORITY_HIGH) -> None:
+        await self._send_frame(OPCODE_BINARY, data, priority=priority)
 
     async def ping(self, payload: bytes = b"") -> None:
-        await self._send_frame(OPCODE_PING, payload[:125])
+        await self._send_frame(OPCODE_PING, payload[:125], priority=PRIORITY_CONTROL)
 
     async def _send_pong(self, payload: bytes) -> None:
         try:
-            await self._send_frame(OPCODE_PONG, payload[:125])
+            await self._send_frame(OPCODE_PONG, payload[:125], priority=PRIORITY_CONTROL)
         except Exception:
             pass
 
@@ -354,9 +485,10 @@ class AsyncWebSocketClient:
                 else:
                     self.close_code = 1005
                     self.close_reason = ""
-                if not self._closed:
+                if not self._closed and not self._closing:
+                    self._closing = True
                     try:
-                        await self._send_frame(OPCODE_CLOSE, payload[:2])
+                        await self._send_frame(OPCODE_CLOSE, payload[:2], priority=PRIORITY_CONTROL)
                     except Exception:
                         pass
                 await self.abort()
@@ -394,16 +526,26 @@ class AsyncWebSocketClient:
         """Perform graceful RFC 6455 close handshake and release resources."""
         if self._closed:
             return
+        if self._closing:
+            await self.abort()
+            return
+        can_send_close = self.is_open
+        # Reject all new/queued non-CLOSE frames immediately before scheduling OPCODE_CLOSE
+        self._closing = True
         payload = struct.pack("!H", code) + reason.encode("utf-8")[:123]
         try:
-            if self.is_open:
-                await asyncio.wait_for(self._send_frame(OPCODE_CLOSE, payload), timeout=2.0)
+            if can_send_close:
+                await asyncio.wait_for(
+                    self._send_frame(OPCODE_CLOSE, payload, priority=PRIORITY_CONTROL),
+                    timeout=2.0,
+                )
         except Exception:
             pass
         await self.abort()
 
     async def abort(self) -> None:
         """Immediately cancel background ping task and close underlying socket."""
+        self._closing = True
         self._closed = True
         if self._ping_task is not None:
             task = self._ping_task

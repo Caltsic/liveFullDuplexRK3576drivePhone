@@ -116,22 +116,27 @@ def test_fade_helpers_pipewire_argv_and_persistent_pop_free_barge_in(monkeypatch
     assert abs(int.from_bytes(ramp[:2], "little", signed=True)) < 12000
     assert make_fade_ramp_from_sample(0) == b""
 
-    # 2) PipeWire argv omits --raw on Debian 12 PipeWire 0.3.65, includes --raw on PipeWire 1.x
+    # 2) PipeWire argv omits --raw & prepends stdbuf on Debian 12 PipeWire 0.3.65, uses --raw on PipeWire 1.x
     monkeypatch.setattr(aio_mod, "detect_pw_cat_supports_raw", lambda binary="pw-play": False)
+    monkeypatch.setattr(aio_mod.shutil, "which", lambda b: f"/usr/bin/{b}")
     pw_old = PipeWireAudioIO(AudioConfig(backend="pipewire", latency_ms=40, capture_device="bluez_input.x", playback_device="bluez_output.x"))
     cap_argv_old = pw_old._capture_argv()
     play_argv_old = pw_old._playback_argv()
+    assert cap_argv_old[:3] == ["stdbuf", "-i0", "-o0"]
+    assert play_argv_old[:3] == ["stdbuf", "-i0", "-o0"]
     assert "--raw" not in cap_argv_old and "--raw" not in play_argv_old
     assert "--media-role" in cap_argv_old and "Communication" in cap_argv_old
     assert "--latency" in play_argv_old and "40ms" in play_argv_old
     assert "--quality" in cap_argv_old and "--quality" in play_argv_old
-    assert cap_argv_old[cap_argv_old.index("--quality") + 1] == "10"
-    assert play_argv_old[play_argv_old.index("--quality") + 1] == "10"
+    assert cap_argv_old[cap_argv_old.index("--quality") + 1] == "4"
+    assert play_argv_old[play_argv_old.index("--quality") + 1] == "4"
     assert "--target" in cap_argv_old and "bluez_input.x" in cap_argv_old
 
     monkeypatch.setattr(aio_mod, "detect_pw_cat_supports_raw", lambda binary="pw-play": True)
-    assert "--raw" in pw_old._capture_argv()
-    assert "--raw" in pw_old._playback_argv()
+    cap_argv_new = pw_old._capture_argv()
+    play_argv_new = pw_old._playback_argv()
+    assert cap_argv_new[0] == "pw-record" and "--raw" in cap_argv_new
+    assert play_argv_new[0] == "pw-play" and "--raw" in play_argv_new
 
     # 3) Persistent PipeWireAudioIO keeps single playback process alive across in-place barge-in flush
     #    and plays Turn 2 audio immediately without dropping post-flush chunks!
@@ -630,5 +635,175 @@ def test_audio_r1_regressions_lock_overlap_rebind_reset_pacing_alignment_and_raw
         await asyncio.sleep(0.04)
         assert not any(any(w) for w in jb_writes)
         await io_jb.close()
+
+    asyncio.run(_run())
+
+
+def test_tier1_dsp_stdbuf_frame_aggregator_and_mid_sentence_jitter_decoupling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PR #4 Tier 1 tests: audioop/LUT DSP parity, missing binary guard under stdbuf, even-aligned capture aggregator, and mid-sentence underrun decoupling."""
+    import time
+    import tspi_live.audio_io as aio_mod
+    from tspi_live.exceptions import AudioIOError
+
+    # 1) Odd-byte pcm16_rms safety + parity between audioop fast path and pure Python fallback
+    tone = generate_sine_pcm16(freq_hz=440.0, duration_sec=0.04, sample_rate=16000, amplitude=0.45)
+    rms_fast = pcm16_rms(tone + b"\x7f")
+    orig_audioop = aio_mod._audioop
+    monkeypatch.setattr(aio_mod, "_audioop", None)
+    rms_py = pcm16_rms(tone + b"\x7f")
+    monkeypatch.setattr(aio_mod, "_audioop", orig_audioop)
+    assert abs(rms_fast - rms_py) < 1e-4
+
+    # Head-slice fade-in MUST preserve tail bytes bit-for-bit
+    faded = apply_fade_in_pcm16(tone, fade_ms=3.0, sample_rate=16000)
+    n_fade_bytes = int(round(16000 * 0.003)) * 2
+    assert faded[n_fade_bytes:] == tone[n_fade_bytes:]
+
+    # _get_soxr_lib() MUST gracefully handle AttributeError (CDLL missing soxr_oneshot) and fall back cleanly
+    with monkeypatch.context() as mp:
+        mp.setattr(aio_mod, "_SOXR_LIB", aio_mod._UNSET)
+        mp.setattr(aio_mod.os, "name", "posix")
+        mp.setattr(aio_mod.ctypes, "CDLL", lambda name: object())
+        assert aio_mod._get_soxr_lib() is None
+        out_fb = resample_pcm16_mono(tone, 16000, 24000)
+        assert len(out_fb) > len(tone) and len(out_fb) % 2 == 0
+
+    async def _run() -> None:
+        # 2) Even when stdbuf is installed, missing pw-record MUST still raise AudioIOError!
+        monkeypatch.setattr(aio_mod, "detect_pw_cat_supports_raw", lambda binary="pw-play": False)
+        monkeypatch.setattr(aio_mod.shutil, "which", lambda b: "/usr/bin/stdbuf" if b == "stdbuf" else None)
+        io_missing = PipeWireAudioIO(AudioConfig(backend="pipewire"))
+        with pytest.raises(AudioIOError, match="pw-record"):
+            async for _ in io_missing.capture_frames():
+                pass
+        await io_missing.close()
+
+        # 3) capture_frames() aggregates uneven/odd PipeWire stdout chunks into exact even-aligned frames
+        monkeypatch.setattr(aio_mod.shutil, "which", lambda b: f"/usr/bin/{b}")
+        pieces = [b"\x11\x22" * 342, b"\x33" + (b"\x44\x55" * 341), b"\x66\x77" * 128, b"\x88\x99" * 250 + b"\xaa"]
+        raw_total = b"".join(pieces)
+
+        class _FragStdout:
+            def __init__(self) -> None:
+                self._buf = bytearray(raw_total)
+                self._reads = [684, 683, 256, 501]
+
+            async def read(self, n: int) -> bytes:
+                if not self._buf:
+                    return b""
+                step = self._reads.pop(0) if self._reads else n
+                take = min(n, step, len(self._buf))
+                out = bytes(self._buf[:take])
+                del self._buf[:take]
+                return out
+
+        class _FragProc:
+            def __init__(self) -> None:
+                self.stdout = _FragStdout()
+                self.returncode: int | None = None
+
+            def terminate(self) -> None:
+                self.returncode = 0
+
+            def kill(self) -> None:
+                self.returncode = -9
+
+            async def wait(self) -> int:
+                self.returncode = 0
+                return 0
+
+        async def _fake_exec(*args: Any, **kwargs: Any) -> Any:
+            return _FragProc()
+
+        monkeypatch.setattr(aio_mod.asyncio, "create_subprocess_exec", _fake_exec)
+        io_agg = PipeWireAudioIO(AudioConfig(backend="pipewire", frame_ms=40))  # 1280B/frame @ 16kHz
+        frames = [f async for f in io_agg.capture_frames()]
+        await io_agg.close()
+        assert len(frames) == 2
+        assert len(frames[0]) == 1280
+        assert len(frames[1]) == (len(raw_total) - 1280) - ((len(raw_total) - 1280) % 2)
+        assert all(len(f) % 2 == 0 for f in frames)
+        assert b"".join(frames) == raw_total[: len(raw_total) - (len(raw_total) % 2)]
+
+        # 4) Mid-sentence WAN underrun (< speech_end_hold_ms) MUST NOT re-enter onset jitter pre-buffer!
+        write_events: list[tuple[float, bytes]] = []
+
+        class _TimedStdin:
+            def write(self, data: bytes) -> None:
+                write_events.append((time.monotonic(), bytes(data)))
+
+            async def drain(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+            async def wait_closed(self) -> None:
+                return None
+
+        class _TimedProc:
+            def __init__(self) -> None:
+                self.stdin = _TimedStdin()
+                self.returncode: int | None = None
+
+            def terminate(self) -> None:
+                self.returncode = 0
+
+            def kill(self) -> None:
+                self.returncode = -9
+
+            async def wait(self) -> int:
+                self.returncode = 0
+                return 0
+
+        io_mid = PipeWireAudioIO(
+            AudioConfig(
+                backend="pipewire",
+                latency_ms=50,
+                frame_ms=40,
+                jitter_buffer_ms=140,
+                speech_end_hold_ms=260,
+                persistent_playback=True,
+            )
+        )
+
+        async def _spawn_mid() -> Any:
+            p = _TimedProc()
+            io_mid._play_proc = p  # type: ignore[assignment]
+            return p
+
+        monkeypatch.setattr(io_mid, "_spawn_play_proc", _spawn_mid)
+        await io_mid.warm_up_playback()
+        await asyncio.sleep(0.05)
+
+        c40 = generate_sine_pcm16(freq_hz=440.0, duration_sec=0.04, sample_rate=24000, amplitude=0.25)
+        # Start Turn 1 with 4 chunks (160ms >= 140ms onset buffer -> starts playing right away)
+        for _ in range(4):
+            await io_mid.play_chunk(c40)
+        await asyncio.sleep(0.18)  # let turn 1 chunks finish writing + trigger 1-2 brief underrun pads (< 260ms)
+
+        # Inject delayed mid-sentence Chunk 5 after a 95ms gap -> MUST play IMMEDIATELY without 140ms re-buffer!
+        write_events.clear()
+        t_send = time.monotonic()
+        await io_mid.play_chunk(c40)
+        await asyncio.sleep(0.05)
+        non_zero_after = [ts - t_send for ts, w in write_events if any(w)]
+        assert non_zero_after, "Delayed mid-sentence chunk was stuck in re-buffering instead of playing immediately!"
+        assert non_zero_after[0] < 0.045, f"Expected immediate recovery (<45ms), got {non_zero_after[0]*1000:.1f}ms"
+
+        # Calling mark_turn_complete() closes Turn 1 cleanly so Turn 2's short 1-chunk reply wakes onset immediately!
+        await io_mid.mark_turn_complete()
+        await asyncio.sleep(0.06)
+        assert io_mid._in_turn_speech is False
+
+        # Turn 2: single 40ms chunk followed immediately by mark_turn_complete() MUST wake pre-buffer early (<50ms vs 140ms!)
+        write_events.clear()
+        t_short = time.monotonic()
+        await io_mid.play_chunk(c40)
+        await io_mid.mark_turn_complete()
+        await asyncio.sleep(0.06)
+        short_hits = [ts - t_short for ts, w in write_events if any(w)]
+        assert short_hits and short_hits[0] < 0.055
+        await io_mid.close()
 
     asyncio.run(_run())

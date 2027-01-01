@@ -134,23 +134,30 @@ def test_cli_run_vision_flag_preserves_env_default() -> None:
     assert ns2.bt_auto_hfp is False
     assert ns2.latency_ms == 60
     assert ns2.persistent_playback is False
-    ns3 = p.parse_args(["run", "--audio-quality", "12", "--jitter-buffer-ms", "150"])
+    ns3 = p.parse_args(["run", "--audio-quality", "12", "--jitter-buffer-ms", "150", "--frame-ms", "20"])
     assert ns3.audio_quality == 12
     assert ns3.jitter_buffer_ms == 150
+    assert ns3.frame_ms == 20
 
 
 def test_audio_config_loads_from_live_env_file(tmp_path: Path) -> None:
     live_env = tmp_path / "live.env"
     live_env.write_text(
         "TSPI_LIVE_TOKEN=tok-audio-env\n"
+        "TSPI_LIVE_VAD_TUNING=0\n"
+        "TSPI_LIVE_VAD_PREFIX_PADDING_MS=80\n"
+        "TSPI_LIVE_VAD_SILENCE_DURATION_MS=420\n"
         "TSPI_AUDIO_BACKEND=alsa\n"
+        "TSPI_AUDIO_FRAME_MS=20\n"
         "TSPI_AUDIO_LATENCY_MS=60\n"
         "TSPI_AUDIO_RESAMPLE_QUALITY=12\n"
         "TSPI_AUDIO_JITTER_BUFFER_MS=160\n"
+        "TSPI_AUDIO_SPEECH_END_HOLD_MS=320\n"
         "TSPI_AUDIO_PERSISTENT_PLAYBACK=0\n"
         "TSPI_BT_AUTO_HFP=false\n"
         "TSPI_BT_MAC=20:AF:1B:4D:42:DC\n"
         "TSPI_BT_NAME=Arctis Nova 3P\n"
+        "TSPI_BT_FALLBACK_POLL_SEC=45\n"
         "TSPI_VISION_MAX_WIDTH=380\n"
         "TSPI_VISION_JPEG_QUALITY=50\n"
         "TSPI_VISION_MAX_BYTES=28000\n"
@@ -162,19 +169,37 @@ def test_audio_config_loads_from_live_env_file(tmp_path: Path) -> None:
     slow_env.write_text("GEMINI_API_KEY=key-audio-env\n", encoding="utf-8")
 
     cfg = AppConfig.from_env(live_env_file=live_env, slow_env_file=slow_env, environ={})
+    assert cfg.live.enable_server_vad_tuning is False
+    assert cfg.live.vad_prefix_padding_ms == 80
+    assert cfg.live.vad_silence_duration_ms == 420
     assert cfg.audio.backend == "alsa"
+    assert cfg.audio.frame_ms == 20
     assert cfg.audio.latency_ms == 60
     assert cfg.audio.resample_quality == 12
     assert cfg.audio.jitter_buffer_ms == 160
+    assert cfg.audio.speech_end_hold_ms == 320
     assert cfg.audio.persistent_playback is False
     assert cfg.audio.bt_auto_hfp is False
     assert cfg.audio.bt_device_mac == "20:AF:1B:4D:42:DC"
     assert cfg.audio.bt_name_hint == "Arctis Nova 3P"
+    assert cfg.audio.bt_fallback_poll_sec == 45.0
     assert cfg.vision.max_width == 380
     assert cfg.vision.jpeg_quality == 50
     assert cfg.vision.max_jpeg_bytes == 28000
     assert cfg.vision.post_action_cooldown_sec == 1.5
     assert cfg.vision.pause_active_while_speaking is False
+
+    # Verify Tier-1 optimized defaults when env vars are unset
+    min_env = tmp_path / "min.env"
+    min_env.write_text("TSPI_LIVE_TOKEN=tok-defaults\n", encoding="utf-8")
+    dcfg = AppConfig.from_env(live_env_file=min_env, slow_env_file=slow_env, environ={})
+    assert dcfg.audio.latency_ms == 50
+    assert dcfg.audio.resample_quality == 4
+    assert dcfg.audio.jitter_buffer_ms == 70
+    assert dcfg.audio.speech_end_hold_ms == 260
+    assert dcfg.audio.bt_fallback_poll_sec == 30.0
+    assert dcfg.live.enable_server_vad_tuning is True
+    assert dcfg.live.vad_silence_duration_ms == 320
 
     # #9: Malformed TSPI_BT_MAC MUST raise ValueError instead of silently dropping MAC filter
     bad_env = tmp_path / "bad_bt.env"

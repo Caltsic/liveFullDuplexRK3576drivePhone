@@ -343,6 +343,7 @@ class DualBrainOrchestrator:
                 name_hint=config.audio.bt_name_hint,
                 auto_reconnect=config.audio.bt_auto_reconnect,
                 reconnect_interval_sec=config.audio.bt_reconnect_interval_sec,
+                fallback_poll_interval_sec=config.audio.bt_fallback_poll_sec,
             )
         else:
             self.bt_audio = None
@@ -976,6 +977,7 @@ class DualBrainOrchestrator:
             self._turn_saw_audio = False
             self._user_speaking_until = 0.0
             self._input_transcript_chunks.clear()
+            await self.audio.mark_turn_complete()
             await self._emit_ui("turn_complete", {"ending_session": self._ending_session})
             if self._ending_session:
                 self._farewell_turn_done.set()
