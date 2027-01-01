@@ -365,14 +365,12 @@ _SUBMIT_LABEL_EXACT: frozenset[str] = frozenset(
         "发送",
         "发布",
         "发表",
-        "回复",
         "搜索",
         "提交",
         "send",
         "post",
         "search",
         "submit",
-        "reply",
     }
 )
 _SUBMIT_ID_HINTS: tuple[str, ...] = (
@@ -386,9 +384,23 @@ _SUBMIT_ID_HINTS: tuple[str, ...] = (
     "search_btn",
 )
 _DANGEROUS_SUBMIT_RE = re.compile(
-    r"(支付|付款|转账|确认付款|立即支付|立刻付款|删除|注销|卸载|清空|确认删除|pay|transfer|delete|remove|uninstall)",
+    r"(支付|付款|转账|确认付款|立即支付|立刻付款|下单|订单|提交订单|购买|立即购买|结算|红包|发红包|"
+    r"提现|充值|验证码|获取验证码|授权|买入|卖出|删除|注销|卸载|清空|确认删除|"
+    r"pay|transfer|order|checkout|buy|purchase|withdraw|red_packet|otp|code|auth|verify|confirm|delete|remove|uninstall)",
     re.IGNORECASE,
 )
+
+
+def _parse_coord_float(raw: Any, label: str = "coordinate") -> float:
+    if isinstance(raw, bool):
+        raise ValueError(f"Boolean {label} ({raw!r}) is not valid; expected numbers in 0..1000.")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid {label} ({raw!r}); expected numbers in 0..1000.") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite {label} ({raw!r}); expected numbers in 0..1000.")
+    return val
 
 
 def _normalize_grid_point(
@@ -403,13 +415,8 @@ def _normalize_grid_point(
     while preserving legacy `[0.0, 1.0]` fractional float coordinates and rejecting out-of-range
     pixel guesses (e.g. `(925, 2627)` on a `1264x2780` display) instead of blindly tapping.
     """
-    try:
-        x = float(x_raw)
-        y = float(y_raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid coordinate values ({x_raw!r}, {y_raw!r}); expected numbers in 0..1000.") from exc
-    if not (math.isfinite(x) and math.isfinite(y)):
-        raise ValueError(f"Non-finite coordinates ({x_raw!r}, {y_raw!r}); expected numbers in 0..1000.")
+    x = _parse_coord_float(x_raw, "x")
+    y = _parse_coord_float(y_raw, "y")
 
     if normalized_flag is False:
         if x < 0.0 or y < 0.0:
@@ -431,6 +438,42 @@ def _normalize_grid_point(
     if x <= 1.0 and y <= 1.0 and ((0.0 < x < 1.0) or (0.0 < y < 1.0)):
         return x, y, True
     return x / 1000.0, y / 1000.0, True
+
+
+def _normalize_grid_segment(
+    x1_raw: Any,
+    y1_raw: Any,
+    x2_raw: Any,
+    y2_raw: Any,
+    *,
+    normalized_flag: bool | None = None,
+) -> tuple[float, float, float, float, bool]:
+    """Validate and jointly normalize swipe/drag segment endpoints so both points share one scale."""
+    x1 = _parse_coord_float(x1_raw, "x1")
+    y1 = _parse_coord_float(y1_raw, "y1")
+    x2 = _parse_coord_float(x2_raw, "x2")
+    y2 = _parse_coord_float(y2_raw, "y2")
+    vals = (x1, y1, x2, y2)
+
+    if normalized_flag is False:
+        if any(v < 0.0 for v in vals):
+            raise ValueError(f"Negative pixel swipe coordinates {vals} are not allowed.")
+        return x1, y1, x2, y2, False
+
+    if any(v < 0.0 or v > 1000.0 for v in vals):
+        raise ValueError(
+            f"Swipe coordinates ({x1_raw}, {y1_raw})->({x2_raw}, {y2_raw}) exceed the 0..1000 normalized grid! "
+            "Use `direction` or endpoints in 0..1000."
+        )
+
+    if normalized_flag is True:
+        if all(v <= 1.0 for v in vals):
+            return x1, y1, x2, y2, True
+        return x1 / 1000.0, y1 / 1000.0, x2 / 1000.0, y2 / 1000.0, True
+
+    if all(v <= 1.0 for v in vals) and any(0.0 < v < 1.0 for v in vals):
+        return x1, y1, x2, y2, True
+    return x1 / 1000.0, y1 / 1000.0, x2 / 1000.0, y2 / 1000.0, True
 
 
 def _short_res_id(res_id: str) -> str:
@@ -481,11 +524,21 @@ def _format_compact_element(el: Any, orig_w: int, orig_h: int) -> dict[str, Any]
         flags_in = el.get("flags") or []
         if isinstance(flags_in, (list, tuple)) and "password" in flags_in:
             return None
-        out: dict[str, Any] = {}
-        if el.get("ref") is not None:
-            out["ref"] = int(el["ref"])
+        flag_set = {str(f).lower() for f in flags_in} if isinstance(flags_in, (list, tuple)) else set()
+        cls_low = str(el.get("cls") or "").lower()
         txt = str(el.get("text") or "").strip()
         desc = str(el.get("desc") or "").strip()
+        if "edit" in flag_set or "edittext" in cls_low:
+            role = "edit"
+        elif "checked" in flag_set or "unchecked" in flag_set or "switch" in cls_low or "checkbox" in cls_low:
+            role = "switch"
+        elif "click" in flag_set or "long" in flag_set:
+            role = "button" if (txt or desc) else "icon"
+        else:
+            role = "text"
+        out: dict[str, Any] = {"role": role}
+        if el.get("ref") is not None:
+            out["ref"] = int(el["ref"])
         if txt:
             out["text"] = txt[:48]
         if desc and desc != txt:
@@ -536,11 +589,34 @@ def _format_compact_element(el: Any, orig_w: int, orig_h: int) -> dict[str, Any]
     return out
 
 
-def _extract_visible_texts(elements: Any, *, limit: int = 40) -> list[str]:
+def _is_status_bar_element(el: Any, orig_h: int) -> bool:
+    """Identify top Android system status-bar chrome (carrier/clock/battery/NFC/signal)."""
+    if orig_h <= 0:
+        return False
+    bounds = getattr(el, "bounds", None)
+    if not bounds or len(bounds) != 4:
+        return False
+    try:
+        b = int(bounds[3])
+    except (TypeError, ValueError):
+        return False
+    editable = bool(getattr(el, "editable", False)) or ("edittext" in str(getattr(el, "cls", "") or "").lower())
+    focused = bool(getattr(el, "focused", False))
+    if editable or focused:
+        return False
+    if b <= int(orig_h * 0.045):
+        return True
+    res_id_raw = str(getattr(el, "res_id", "") or "").lower()
+    return res_id_raw.startswith("com.android.systemui:") and b <= int(orig_h * 0.06)
+
+
+def _extract_visible_texts(elements: Any, *, orig_h: int = 0, limit: int = 40) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
     for el in elements or ():
         if bool(getattr(el, "password", False)):
+            continue
+        if _is_status_bar_element(el, orig_h):
             continue
         lbl = str(getattr(el, "text", "") or "").strip() or str(getattr(el, "desc", "") or "").strip()
         if not lbl:
@@ -616,12 +692,7 @@ def build_post_screen_summary(
                 continue
         # Skip Android top status-bar chrome (carrier, NFC, silent, Wi-Fi, clock) so Top-22 slots
         # go to real app controls instead of system status icons.
-        res_id_raw = str(getattr(el, "res_id", "") or "").lower()
-        is_status_bar = (
-            (orig_h > 0 and b <= int(orig_h * 0.045) and not (editable or focused))
-            or (res_id_raw.startswith("com.android.systemui:") and orig_h > 0 and b <= int(orig_h * 0.06))
-        )
-        if is_status_bar:
+        if _is_status_bar_element(el, orig_h):
             continue
         if not (has_label or editable or focused or clickable or long_click or checkable):
             continue
@@ -674,7 +745,7 @@ def build_post_screen_summary(
         b_hash = str(before_meta.get("ui_hash") or "")
         a_hash = str(raw_frame.get("ui_hash") or "")
         b_texts = list(before_meta.get("visible_texts") or ())
-        a_texts = _extract_visible_texts(elements_raw)
+        a_texts = _extract_visible_texts(elements_raw, orig_h=orig_h)
         b_set = set(b_texts)
         a_set = set(a_texts)
         added = [t for t in a_texts if t not in b_set][:6]
@@ -699,13 +770,29 @@ def build_post_screen_summary(
     return summary
 
 
-def _find_submit_buttons(elements: Any, orig_w: int, orig_h: int) -> list[tuple[Any, dict[str, Any]]]:
-    """Identify safe, enabled, clickable send/publish/search buttons (strictly excluding payment/delete)."""
-    cands: list[tuple[tuple[int, int, int], Any, dict[str, Any]]] = []
+def _find_submit_buttons(
+    elements: Any,
+    orig_w: int,
+    orig_h: int,
+    *,
+    draft_el: Any | None = None,
+) -> list[tuple[Any, dict[str, Any]]]:
+    """Identify safe, enabled, clickable send/publish/search buttons (strictly excluding sensitive/unrelated controls)."""
+    draft_cy: int | None = None
+    if draft_el is not None:
+        db = getattr(draft_el, "bounds", None)
+        if db and len(db) == 4:
+            draft_cy = (int(db[1]) + int(db[3])) // 2
+
+    cands: list[tuple[tuple[int, int, int, int], Any, dict[str, Any]]] = []
     for el in elements or ():
+        if el is draft_el:
+            continue
         if bool(getattr(el, "password", False)) or not bool(getattr(el, "enabled", True)):
             continue
         if bool(getattr(el, "editable", False)):
+            continue
+        if _is_status_bar_element(el, orig_h):
             continue
         txt = str(getattr(el, "text", "") or "").strip()
         desc = str(getattr(el, "desc", "") or "").strip()
@@ -715,38 +802,51 @@ def _find_submit_buttons(elements: Any, orig_w: int, orig_h: int) -> list[tuple[
             continue
         clickable = bool(getattr(el, "clickable", False))
         cls_low = str(getattr(el, "cls", "") or "").lower()
-        is_btn_like = clickable or ("button" in cls_low) or ("textview" in cls_low) or ("imageview" in cls_low)
-        if not is_btn_like:
+        # Require actual clickability (or explicit Button widget) — never match static TextView/ImageView headers
+        if not (clickable or ("button" in cls_low)):
             continue
 
         t_low = txt.lower()
         d_low = desc.lower()
         s_low = sid.lower()
         exact_hit = (t_low in _SUBMIT_LABEL_EXACT) or (d_low in _SUBMIT_LABEL_EXACT)
-        id_hit = any(h in s_low for h in _SUBMIT_ID_HINTS) and clickable
+        # Restrict res_id heuristic strictly to unlabeled icon-only clickable controls (or those also matching exact label)
+        # so labeled buttons like `btn_submit_order` ("提交订单") NEVER match loosely on res_id!
+        unlabeled = not txt and not desc
+        id_hit = clickable and (unlabeled or exact_hit) and any(h in s_low for h in _SUBMIT_ID_HINTS)
         if not (exact_hit or id_hit):
             continue
+
+        bounds = getattr(el, "bounds", None)
+        cx = ((int(bounds[0]) + int(bounds[2])) // 2) if bounds and len(bounds) == 4 else 0
+        cy = ((int(bounds[1]) + int(bounds[3])) // 2) if bounds and len(bounds) == 4 else 0
+        near_draft = 1
+        if draft_cy is not None and bounds and len(bounds) == 4:
+            max_dy = max(180, int(orig_h * 0.14)) if orig_h > 0 else 220
+            if abs(cy - draft_cy) <= max_dy:
+                near_draft = 0
+            elif id_hit and not exact_hit:
+                # For icon-only res_id guesses, require spatial alignment with the draft input bar
+                continue
 
         rec = _format_compact_element(el, orig_w, orig_h)
         if rec is None:
             continue
-        bounds = getattr(el, "bounds", None)
-        cx = ((int(bounds[0]) + int(bounds[2])) // 2) if bounds and len(bounds) == 4 else 0
-        cy = ((int(bounds[1]) + int(bounds[3])) // 2) if bounds and len(bounds) == 4 else 0
         in_lower_or_right = 0 if ((orig_h > 0 and cy >= orig_h * 0.35) or (orig_w > 0 and cx >= orig_w * 0.65)) else 1
-        rank = (0 if exact_hit else 1, in_lower_or_right, -cx)
+        rank = (near_draft, 0 if exact_hit else 1, in_lower_or_right, -cx)
         cands.append((rank, el, rec))
 
     cands.sort(key=lambda item: item[0])
     return [(item[1], item[2]) for item in cands]
 
 
-def _input_still_holds_draft(elements: Any, typed_text: str) -> bool:
-    """Return True if a visible non-password editable input field still contains `typed_text`."""
+def _find_draft_input_element(elements: Any, typed_text: str) -> Any | None:
+    """Return the visible non-password editable input widget still containing `typed_text`, if any."""
     needle = (typed_text or "").strip()
     if not needle:
-        return False
+        return None
     short_needle = needle[:16]
+    fallback_match: Any | None = None
     for el in elements or ():
         if bool(getattr(el, "password", False)):
             continue
@@ -763,8 +863,16 @@ def _input_still_holds_draft(elements: Any, typed_text: str) -> bool:
         if not val:
             continue
         if needle == val or needle in val or (len(short_needle) >= 3 and short_needle in val):
-            return True
-    return False
+            if bool(getattr(el, "focused", False)):
+                return el
+            if fallback_match is None:
+                fallback_match = el
+    return fallback_match
+
+
+def _input_still_holds_draft(elements: Any, typed_text: str) -> bool:
+    """Return True if a visible non-password editable input field still contains `typed_text`."""
+    return _find_draft_input_element(elements, typed_text) is not None
 
 
 def _cancellable_sleep_sync(duration_sec: float, cancel_token: Any | None) -> None:
@@ -1352,6 +1460,7 @@ class PhoneBridge:
                 "activity": act,
                 "flag_secure": False,
                 "has_password": False,
+                "locked": bool(getattr(st, "locked", False)),
                 "capture_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
 
@@ -1483,7 +1592,7 @@ class PhoneBridge:
                 "ime_visible": ime_visible,
                 "orig_width": orig_w,
                 "orig_height": orig_h,
-                "visible_texts": _extract_visible_texts(elements),
+                "visible_texts": _extract_visible_texts(elements, orig_h=orig_h),
                 "elements": elements,
                 "privacy_redacted": False,
             }
@@ -1621,13 +1730,15 @@ class PhoneBridge:
         post_settle_sec: float | None = None,
         vision_max_width: int = 420,
         vision_max_bytes: int = 53248,
+        include_raw_frame: bool = False,
     ) -> dict[str, Any]:
         """Execute a direct Live hand-eye primitive strictly through `ActionGuard`.
 
-        Returns a structured JSON-safe dict enriched with synchronous `post_screen` (plus internal
-        `_raw_vision_frame` popped by `DualBrainOrchestrator` to push the exact matching SoM JPEG
-        with zero duplicate ADB dumps). On `GuardBlockedError` records a `PendingConfirmation`
-        (`source="direct"`) and returns `need_confirm=True` (NEVER bypasses `ActionGuard`).
+        Returns a structured JSON-safe dict enriched with synchronous `post_screen` (when
+        `include_raw_frame=True`, also attaches internal `_raw_vision_frame` for `DualBrainOrchestrator`
+        to push the exact matching SoM JPEG with zero duplicate ADB dumps). On `GuardBlockedError`
+        records a `PendingConfirmation` (`source="direct"`) and returns `need_confirm=True`
+        (NEVER bypasses `ActionGuard`).
         """
         ctrl, _ = self._ensure_ready()
         a = dict(args or {})
@@ -1680,7 +1791,7 @@ class PhoneBridge:
                     out["screen_changed"] = summary["screen_changed"]
                 if summary.get("ui_epoch") is not None:
                     out["ui_epoch"] = summary["ui_epoch"]
-            if raw is not None:
+            if include_raw_frame and raw is not None:
                 out["_raw_vision_frame"] = raw
             return raw, summary
 
@@ -1702,9 +1813,10 @@ class PhoneBridge:
                     "ok": True,
                     "action": "read_screen",
                     "post_screen": summary,
-                    "_raw_vision_frame": raw,
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 }
+                if include_raw_frame:
+                    out["_raw_vision_frame"] = raw
                 if summary and summary.get("ui_epoch") is not None:
                     out["ui_epoch"] = summary["ui_epoch"]
                 return out
@@ -1794,8 +1906,9 @@ class PhoneBridge:
                 norm_flag = a.get("normalized") if isinstance(a.get("normalized"), bool) else None
                 if bool(a.get("drag", False)):
                     try:
-                        x1, y1, n1 = _normalize_grid_point(a["x1"], a["y1"], normalized_flag=norm_flag)
-                        x2, y2, n2 = _normalize_grid_point(a["x2"], a["y2"], normalized_flag=norm_flag)
+                        x1, y1, x2, y2, use_norm = _normalize_grid_segment(
+                            a["x1"], a["y1"], a["x2"], a["y2"], normalized_flag=norm_flag
+                        )
                     except (KeyError, ValueError) as coord_exc:
                         err_out = {
                             "ok": False,
@@ -1811,20 +1924,31 @@ class PhoneBridge:
                         y1,
                         x2,
                         y2,
-                        normalized=bool(n1 and n2),
+                        normalized=use_norm,
                         duration_ms=int(a.get("duration_ms") or 600),
                         confirm_token=eff_token,
                         cancel_token=cancel_token,
                     )
                 else:
                     rx1, ry1, rx2, ry2 = a.get("x1"), a.get("y1"), a.get("x2"), a.get("y2")
+                    coords_given = [v is not None for v in (rx1, ry1, rx2, ry2)]
                     sx1, sy1, sx2, sy2 = rx1, ry1, rx2, ry2
                     use_norm = bool(norm_flag) if norm_flag is not None else False
-                    if None not in (rx1, ry1, rx2, ry2):
+                    if any(coords_given):
+                        if not all(coords_given):
+                            err_out = {
+                                "ok": False,
+                                "error": "coordinates_out_of_range",
+                                "needs_frame_refresh": True,
+                                "message": "Provide all four swipe endpoints (x1, y1, x2, y2) in 0..1000, or use `direction`.",
+                            }
+                            _attach_post(err_out, default_settle=0.0)
+                            err_out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                            return err_out
                         try:
-                            sx1, sy1, n1 = _normalize_grid_point(rx1, ry1, normalized_flag=norm_flag)
-                            sx2, sy2, n2 = _normalize_grid_point(rx2, ry2, normalized_flag=norm_flag)
-                            use_norm = bool(n1 and n2)
+                            sx1, sy1, sx2, sy2, use_norm = _normalize_grid_segment(
+                                rx1, ry1, rx2, ry2, normalized_flag=norm_flag
+                            )
                         except ValueError as coord_exc:
                             err_out = {
                                 "ok": False,
@@ -1879,104 +2003,138 @@ class PhoneBridge:
                     default_settle=(0.22 if want_submit else 0.14),
                 )
 
+                def _draft_looks_submitted(
+                    draft_widget: Any | None,
+                    *,
+                    ime_vis: bool,
+                    scr_changed: bool | None,
+                ) -> bool:
+                    # Android SearchViews (e.g. ColorOS Settings search) retain the query text in
+                    # `search_src_text` AFTER Enter submits: IME closes, focus drops, and results load.
+                    if draft_widget is None:
+                        return scr_changed is not False
+                    return bool((not ime_vis) and (not bool(getattr(draft_widget, "focused", False))) and (scr_changed is True))
+
                 # Verify whether `submit=True` actually submitted (Enter does NOT submit comments/messages
-                # in Douyin/WeChat/Taobao!). Auto-tap a safe visible Send button strictly via ActionGuard,
-                # or honestly report `submitted=False` so Live NEVER lies or duplicate-types.
-                if (
-                    want_submit
-                    and typed_text.strip()
-                    and raw_post is not None
-                    and not raw_post.get("flag_secure")
-                    and not raw_post.get("has_password")
-                ):
-                    post_els = raw_post.get("elements") or ()
-                    orig_w = int(raw_post.get("orig_width") or raw_post.get("width") or 0)
-                    orig_h = int(raw_post.get("orig_height") or raw_post.get("height") or 0)
-                    post_epoch = _coerce_optional_int(raw_post.get("ui_epoch"))
-                    draft_remains = _input_still_holds_draft(post_els, typed_text)
-                    send_cands = _find_submit_buttons(post_els, orig_w, orig_h)
-                    if draft_remains:
-                        if send_cands:
-                            top_el, top_info = send_cands[0]
-                            tap_kw_send: dict[str, Any] = {"ref": int(top_el.ref)}
-                            if post_epoch is not None:
-                                tap_kw_send["expected_epoch"] = post_epoch
-                            try:
-                                send_tap_res = ctrl.tap(
-                                    confirm_token=eff_token,
-                                    cancel_token=cancel_token,
-                                    **tap_kw_send,
-                                )
-                            except Exception as send_exc:
-                                if is_guard_blocked_exception(send_exc):
-                                    # Replay ONLY the send-button tap on approval — NEVER re-type text!
-                                    pending = self.register_guard_block(
-                                        send_exc,
-                                        source="direct",
-                                        replay_kind="phone_tap",
-                                        replay_args=dict(tap_kw_send),
-                                    )
-                                    return {
-                                        "ok": False,
-                                        "typed": True,
-                                        "submitted": False,
-                                        "need_confirm": True,
-                                        "error": "confirmation_required",
-                                        "message": str(send_exc),
-                                        "confirmation": pending.to_public_dict(),
-                                    }
-                                if is_task_cancelled_exception(send_exc):
-                                    raise
-                                out["submitted"] = False
-                                out["needs_send_tap"] = True
-                                out["send_buttons"] = [info for _, info in send_cands[:4]]
-                                out["warning"] = (
-                                    "文字已输入但自动点击发送按钮失败，尚未发送！切勿重复调用 phone_type_text，"
-                                    "请根据 post_screen 点击发送按钮。"
-                                )
-                            else:
-                                tap_xy = _extract_tap_xy(send_tap_res)
-                                if tap_xy is not None:
-                                    out["tap_xy"] = list(tap_xy)
-                                out["send_button_tapped"] = top_info
-                                raw_post2, post_summary2 = _capture_post(
-                                    0.25 if post_settle_sec is None else max(0.0, float(post_settle_sec)),
-                                    ref_before=before_meta,
-                                )
-                                if raw_post2 is not None and post_summary2 is not None:
-                                    out["post_screen"] = post_summary2
-                                    out["_raw_vision_frame"] = raw_post2
-                                    if "screen_changed" in post_summary2:
-                                        out["screen_changed"] = post_summary2["screen_changed"]
-                                    if post_summary2.get("ui_epoch") is not None:
-                                        out["ui_epoch"] = post_summary2["ui_epoch"]
-                                    still_there = (
-                                        False
-                                        if (raw_post2.get("flag_secure") or raw_post2.get("has_password"))
-                                        else _input_still_holds_draft(raw_post2.get("elements") or (), typed_text)
-                                    )
-                                    out["submitted"] = not still_there
-                                    out["submit_method"] = "send_button"
-                                    if still_there:
-                                        out["needs_send_tap"] = True
-                                        out["warning"] = (
-                                            "已输入文字并点击发送按钮，但草稿仍留在输入框内，请先核对 post_screen，"
-                                            "切勿重复调用 phone_type_text。"
-                                        )
-                                else:
-                                    out["submitted"] = True
-                                    out["submit_method"] = "send_button"
-                        else:
-                            out["submitted"] = False
-                            out["needs_send_tap"] = True
-                            out["send_buttons"] = []
-                            out["warning"] = (
-                                "文字已输入但按回车未发送，且未识别到明确发送按钮！切勿重复调用 phone_type_text，"
-                                "请根据 post_screen 点击发送按钮或告知用户。"
-                            )
+                # in Douyin/WeChat/Taobao, whereas Android search bars keep query text after closing IME!).
+                # Auto-tap a safe spatially-aligned Send button strictly via ActionGuard (with fresh
+                # `confirm_token=None`), or honestly report `submitted=False` / `submit_verified=False`.
+                if want_submit and typed_text.strip():
+                    if raw_post is None or raw_post.get("flag_secure") or raw_post.get("has_password"):
+                        out["submitted"] = None
+                        out["submit_verified"] = False
                     else:
-                        out["submitted"] = True
-                        out["submit_method"] = "enter"
+                        post_els = raw_post.get("elements") or ()
+                        orig_w = int(raw_post.get("orig_width") or raw_post.get("width") or 0)
+                        orig_h = int(raw_post.get("orig_height") or raw_post.get("height") or 0)
+                        post_epoch = _coerce_optional_int(raw_post.get("ui_epoch"))
+                        ime_vis = bool(raw_post.get("ime_visible", False))
+                        scr_changed = post_summary.get("screen_changed") if isinstance(post_summary, dict) else None
+                        draft_el = _find_draft_input_element(post_els, typed_text)
+                        if draft_el is not None and not _draft_looks_submitted(
+                            draft_el, ime_vis=ime_vis, scr_changed=scr_changed
+                        ):
+                            send_cands = _find_submit_buttons(post_els, orig_w, orig_h, draft_el=draft_el)
+                            if send_cands:
+                                top_el, top_info = send_cands[0]
+                                tap_kw_send: dict[str, Any] = {"ref": int(top_el.ref)}
+                                if post_epoch is not None:
+                                    tap_kw_send["expected_epoch"] = post_epoch
+                                try:
+                                    # Security invariant (H3): NEVER forward the already-consumed `eff_token`
+                                    # from `input_text` into this secondary `tap()` call.
+                                    send_tap_res = ctrl.tap(
+                                        confirm_token=None,
+                                        cancel_token=cancel_token,
+                                        **tap_kw_send,
+                                    )
+                                except Exception as send_exc:
+                                    if is_guard_blocked_exception(send_exc):
+                                        # Replay ONLY the send-button tap on approval — NEVER re-type text!
+                                        pending = self.register_guard_block(
+                                            send_exc,
+                                            source="direct",
+                                            replay_kind="phone_tap",
+                                            replay_args=dict(tap_kw_send),
+                                        )
+                                        return {
+                                            "ok": False,
+                                            "typed": True,
+                                            "submitted": False,
+                                            "submit_verified": True,
+                                            "need_confirm": True,
+                                            "error": "confirmation_required",
+                                            "message": str(send_exc),
+                                            "confirmation": pending.to_public_dict(),
+                                        }
+                                    if is_task_cancelled_exception(send_exc):
+                                        raise
+                                    out["submitted"] = False
+                                    out["submit_verified"] = True
+                                    out["needs_send_tap"] = True
+                                    out["send_buttons"] = [info for _, info in send_cands[:4]]
+                                    out["warning"] = (
+                                        "文字已输入但自动点击发送按钮失败，尚未发送！切勿重复调用 phone_type_text，"
+                                        "请根据 post_screen 点击发送按钮。"
+                                    )
+                                else:
+                                    tap_xy = _extract_tap_xy(send_tap_res)
+                                    if tap_xy is not None:
+                                        out["tap_xy"] = list(tap_xy)
+                                    out["send_button_tapped"] = top_info
+                                    raw_post2, post_summary2 = _capture_post(
+                                        0.25 if post_settle_sec is None else max(0.0, float(post_settle_sec)),
+                                        ref_before=before_meta,
+                                    )
+                                    if raw_post2 is not None and post_summary2 is not None:
+                                        out["post_screen"] = post_summary2
+                                        if include_raw_frame:
+                                            out["_raw_vision_frame"] = raw_post2
+                                        if "screen_changed" in post_summary2:
+                                            out["screen_changed"] = post_summary2["screen_changed"]
+                                        if post_summary2.get("ui_epoch") is not None:
+                                            out["ui_epoch"] = post_summary2["ui_epoch"]
+                                        if raw_post2.get("flag_secure") or raw_post2.get("has_password"):
+                                            out["submitted"] = None
+                                            out["submit_verified"] = False
+                                            out["submit_method"] = "send_button"
+                                        else:
+                                            draft_el2 = _find_draft_input_element(raw_post2.get("elements") or (), typed_text)
+                                            ok_sub2 = _draft_looks_submitted(
+                                                draft_el2,
+                                                ime_vis=bool(raw_post2.get("ime_visible", False)),
+                                                scr_changed=post_summary2.get("screen_changed"),
+                                            )
+                                            out["submitted"] = ok_sub2
+                                            out["submit_verified"] = True
+                                            out["submit_method"] = "send_button"
+                                            if not ok_sub2:
+                                                out["needs_send_tap"] = True
+                                                out["warning"] = (
+                                                    "已输入文字并点击发送按钮，但草稿仍留在输入框内，请先核对 post_screen，"
+                                                    "切勿重复调用 phone_type_text。"
+                                                )
+                                    else:
+                                        out["submitted"] = None
+                                        out["submit_verified"] = False
+                                        out["submit_method"] = "send_button"
+                            else:
+                                out["submitted"] = False
+                                out["submit_verified"] = True
+                                out["needs_send_tap"] = True
+                                out["send_buttons"] = []
+                                out["warning"] = (
+                                    "文字已输入但按回车未发送，且未识别到明确发送按钮！切勿重复调用 phone_type_text，"
+                                    "请根据 post_screen 点击发送按钮或告知用户。"
+                                )
+                        elif draft_el is None and scr_changed is False:
+                            out["submitted"] = False
+                            out["submit_verified"] = False
+                            out["warning"] = "按回车后未检测到界面变化，无法确认已提交，请核对 post_screen。"
+                        else:
+                            out["submitted"] = True
+                            out["submit_verified"] = True
+                            out["submit_method"] = "enter"
                 elif not want_submit:
                     out["submitted"] = False
 
@@ -2170,6 +2328,7 @@ class PhoneBridge:
         post_settle_sec: float | None = None,
         vision_max_width: int = 420,
         vision_max_bytes: int = 53248,
+        include_raw_frame: bool = False,
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
             self.execute_direct_tool_sync,
@@ -2181,6 +2340,7 @@ class PhoneBridge:
             post_settle_sec=post_settle_sec,
             vision_max_width=vision_max_width,
             vision_max_bytes=vision_max_bytes,
+            include_raw_frame=include_raw_frame,
         )
 
     def get_status_sync(

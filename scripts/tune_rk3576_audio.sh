@@ -263,15 +263,44 @@ print_status() {
 import json, subprocess
 objs = json.loads(subprocess.check_output(["pw-dump"], text=True, timeout=4))
 found = {}
+defaults = {}
 for o in objs:
-    if o.get("type") == "PipeWire:Interface:Node":
+    otype = o.get("type")
+    if otype == "PipeWire:Interface:Node":
         info = o.get("info") or {}
         props = info.get("props") or {}
         name = str(props.get("node.name") or "")
         if name in ("tspi_aec_source", "tspi_aec_sink"):
-            found[name] = info.get("state", "unknown")
+            found[name] = str(info.get("state") or "unknown")
+    elif otype == "PipeWire:Interface:Metadata":
+        mname = str((o.get("props") or {}).get("metadata.name") or "")
+        if mname and mname != "default":
+            continue
+        for item in (o.get("metadata") or []):
+            if not isinstance(item, dict):
+                continue
+            k = str(item.get("key") or "")
+            if k in ("default.audio.sink", "default.audio.source", "default.configured.audio.sink", "default.configured.audio.source"):
+                v = item.get("value")
+                if isinstance(v, dict):
+                    defaults[k] = str(v.get("name") or "")
+                elif isinstance(v, str):
+                    try:
+                        parsed = json.loads(v)
+                        defaults[k] = str(parsed.get("name") or "") if isinstance(parsed, dict) else v.strip()
+                    except Exception:
+                        defaults[k] = v.strip()
 if len(found) == 2:
-    print(f"[OK] WebRTC AEC nodes active: tspi_aec_source={found['tspi_aec_source']}, tspi_aec_sink={found['tspi_aec_sink']}")
+    src_st, sink_st = found["tspi_aec_source"], found["tspi_aec_sink"]
+    loop = any(defaults.get(k) == "tspi_aec_sink" for k in ("default.audio.sink", "default.configured.audio.sink")) or any(
+        defaults.get(k) == "tspi_aec_source" for k in ("default.audio.source", "default.configured.audio.source")
+    )
+    if src_st.lower() == "error" or sink_st.lower() == "error":
+        print(f"[WARN] WebRTC AEC node in error state: tspi_aec_source={src_st}, tspi_aec_sink={sink_st}")
+    elif loop:
+        print(f"[WARN] WebRTC AEC loop risk: tspi_aec_* is configured as PipeWire default ({defaults})")
+    else:
+        print(f"[OK] WebRTC AEC nodes active: tspi_aec_source={src_st}, tspi_aec_sink={sink_st}")
 else:
     print("[INFO] WebRTC AEC nodes not loaded (run --apply to enable)")
 PY

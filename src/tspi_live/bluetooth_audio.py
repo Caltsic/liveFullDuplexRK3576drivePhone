@@ -235,6 +235,8 @@ def parse_pw_dump_aec_nodes(
     sink_node: dict[str, Any] | None = None
     default_sink: str = ""
     default_source: str = ""
+    configured_sink: str = ""
+    configured_source: str = ""
 
     for obj in pw_dump_objs:
         otype = obj.get("type")
@@ -253,6 +255,11 @@ def parse_pw_dump_aec_nodes(
             elif nname == sink_name and mclass == "Audio/Sink":
                 sink_node = {"id": int(obj.get("id") or 0), "name": nname, "state": state}
         elif otype == "PipeWire:Interface:Metadata":
+            meta_props = obj.get("props")
+            if isinstance(meta_props, dict):
+                mname = str(meta_props.get("metadata.name") or "")
+                if mname and mname != "default":
+                    continue
             meta_list = obj.get("metadata")
             if not isinstance(meta_list, list):
                 continue
@@ -260,7 +267,12 @@ def parse_pw_dump_aec_nodes(
                 if not isinstance(item, dict):
                     continue
                 k = str(item.get("key") or "")
-                if k not in ("default.audio.sink", "default.audio.source"):
+                if k not in (
+                    "default.audio.sink",
+                    "default.audio.source",
+                    "default.configured.audio.sink",
+                    "default.configured.audio.source",
+                ):
                     continue
                 val = item.get("value")
                 name_val = ""
@@ -277,8 +289,19 @@ def parse_pw_dump_aec_nodes(
                     default_sink = name_val
                 elif k == "default.audio.source" and name_val:
                     default_source = name_val
+                elif k == "default.configured.audio.sink" and name_val:
+                    configured_sink = name_val
+                elif k == "default.configured.audio.source" and name_val:
+                    configured_source = name_val
 
-    loop_warning = (default_sink == sink_name) or (default_source == source_name)
+    eff_default_sink = default_sink or configured_sink
+    eff_default_source = default_source or configured_source
+    loop_warning = (
+        (default_sink == sink_name)
+        or (configured_sink == sink_name)
+        or (default_source == source_name)
+        or (configured_source == source_name)
+    )
     src_ok = src_node is not None and str(src_node["state"]).lower() != "error"
     sink_ok = sink_node is not None and str(sink_node["state"]).lower() != "error"
     available = bool(src_ok and sink_ok and not loop_warning)
@@ -290,8 +313,8 @@ def parse_pw_dump_aec_nodes(
         "sink_name": sink_node["name"] if sink_node else None,
         "sink_id": sink_node["id"] if sink_node else None,
         "sink_state": sink_node["state"] if sink_node else None,
-        "default_sink": default_sink or None,
-        "default_source": default_source or None,
+        "default_sink": eff_default_sink or None,
+        "default_source": eff_default_source or None,
         "loop_warning": loop_warning,
     }
 

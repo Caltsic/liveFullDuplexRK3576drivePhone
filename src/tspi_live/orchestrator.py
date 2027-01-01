@@ -456,7 +456,7 @@ class DualBrainOrchestrator:
         self._user_speaking_until: float = 0.0
 
         # Software self-echo defense-in-depth & consecutive direct hand-eye failure escalation
-        self._recent_assistant_utterances: deque[tuple[float, str]] = deque(maxlen=24)
+        self._recent_assistant_utterances: deque[tuple[float, str]] = deque(maxlen=64)
         self._last_assistant_speech_mono: float = 0.0
         self._last_echo_mono: float = 0.0
         self._last_genuine_user_mono: float = 0.0
@@ -716,7 +716,8 @@ class DualBrainOrchestrator:
         """Return `(aec_source, aec_sink)` when PipeWire WebRTC AEC is enabled, healthy, and loop-free."""
         if not self.config.audio.enable_aec or self.config.audio.backend != "pipewire":
             return None, None
-        if self.config.audio.capture_device is not None and self.config.audio.playback_device is not None:
+        # Never split AEC across a manually pinned capture OR playback device (would drop AEC reference)
+        if self.config.audio.capture_device is not None or self.config.audio.playback_device is not None:
             return None, None
         try:
             if self.bt_audio is not None:
@@ -747,6 +748,7 @@ class DualBrainOrchestrator:
                 await self._emit_ui("bt_audio_error", {"error": str(exc)})
                 return None
 
+        was_aec = self._aec_active
         aec_src, aec_sink = await self._detect_pipewire_aec_pair()
         aec_active = bool(aec_src and aec_sink)
         self._aec_active = aec_active
@@ -771,7 +773,7 @@ class DualBrainOrchestrator:
                 payload["aec_source"] = aec_src
                 payload["aec_sink"] = aec_sink
             await self._emit_ui("bt_audio_ready", payload)
-        elif self.bt_audio is not None or aec_active:
+        elif self.bt_audio is not None or aec_active or was_aec:
             # Revert any previously bound BT node names back to configured defaults (or active PipeWire AEC)
             await self.audio.rebind_devices(
                 capture_device=(
@@ -1043,11 +1045,9 @@ class DualBrainOrchestrator:
                 "transcript",
                 {"role": "user", "text": ev.text, "final": finished, "suspected_echo": suspected_echo},
             )
-            # Reactive L0 safety barge-in over rolling transcript chunks while phone work is active
-            # (never suppress explicit emergency stop words unless exact echo while model is speaking)
-            allow_stop_check = (not suspected_echo) or (
-                self.phone.is_interrupt_utterance(ev.text) and not self._model_speaking
-            )
+            # Reactive L0 safety barge-in over rolling transcript chunks while phone work is active.
+            # Fail safe on explicit emergency stop words (NEVER block `<2 ms` user barge-in stop!).
+            allow_stop_check = (not suspected_echo) or self.phone.is_interrupt_utterance(ev.text)
             if allow_stop_check:
                 is_stop = self._record_and_check_interrupt_transcript(ev.text, finished=finished)
                 if is_stop and (self._is_slow_brain_running() or self._direct_action_in_flight):
@@ -1430,8 +1430,8 @@ class DualBrainOrchestrator:
         spoke_already = bool(self._model_speaking or self._turn_saw_audio)
 
         # Defense-in-depth echo-duplicate swipe suppression: if the exact same swipe direction arrives
-        # within 1.8s AND only suspected assistant self-echo (no genuine user speech) occurred since
-        # the previous swipe, suppress the ghost duplicate without blocking intentional consecutive swipes.
+        # within 2.5s of swipe #1 start AND only suspected assistant self-echo (no genuine user speech)
+        # occurred after swipe #1 started, suppress the ghost duplicate without blocking user swipes.
         now_act = time.monotonic()
         if name == "phone_swipe":
             dir_sig = str(args.get("direction") or "").strip().lower()
@@ -1440,7 +1440,7 @@ class DualBrainOrchestrator:
                 if (
                     prev_name == "phone_swipe"
                     and prev_sig == dir_sig
-                    and (now_act - prev_ts) <= 1.8
+                    and (now_act - prev_ts) <= 2.5
                     and self._last_echo_mono > prev_ts
                     and self._last_genuine_user_mono <= prev_ts
                 ):
@@ -1484,9 +1484,11 @@ class DualBrainOrchestrator:
                     post_settle_sec=settle_sec,
                     vision_max_width=self.config.vision.max_width,
                     vision_max_bytes=self.config.vision.max_jpeg_bytes,
+                    include_raw_frame=True,
                 )
             except Exception as exc:
-                await self._set_state(prev_state, reason="direct_error")
+                if name != "phone_read_screen":
+                    await self._set_state(prev_state, reason="direct_error")
                 return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, "WHEN_IDLE"
             finally:
                 self._active_direct_tokens.pop(tok_key, None)
@@ -1506,10 +1508,12 @@ class DualBrainOrchestrator:
                 )
                 return res, "INTERRUPT"
 
-            await self._set_state(
-                AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
-                reason=f"direct_done:{name}",
-            )
+            # Preserve `SPEAKING` (or current state) on read-only `phone_read_screen` which never entered EXECUTING_PHONE
+            if name != "phone_read_screen":
+                await self._set_state(
+                    AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
+                    reason=f"direct_done:{name}",
+                )
 
             raw_xy = res.get("tap_xy")
             tap_xy = (
@@ -1555,12 +1559,13 @@ class DualBrainOrchestrator:
             if res.get("ok"):
                 if name != "phone_read_screen":
                     sig_val = str(args.get("direction") or args.get("text") or args.get("ref") or "").strip().lower()
-                    self._last_direct_action_sig = (time.monotonic(), name, sig_val)
+                    # Stamp action start time (`now_act`) so echoes arriving DURING swipe #1 are caught!
+                    self._last_direct_action_sig = (now_act, name, sig_val)
                     if not pushed_sync:
                         # Fallback for controllers/mocks without `observe()`: keep async Push-on-Change
                         self.vision.notify_action_completed(name, tap_xy=tap_xy)
 
-                    if res.get("submitted") is False:
+                    if (bool(args.get("submit", False)) and res.get("submitted") is False) or res.get("needs_send_tap"):
                         self._consecutive_direct_failures += 1
                     elif res.get("screen_changed") is False and name in ("phone_tap", "phone_swipe"):
                         self._consecutive_direct_failures += 1
@@ -1971,96 +1976,101 @@ class DualBrainOrchestrator:
         await self._emit_ui("confirm_resolved", {"decision": "approve", "action_summary": pending.action_summary})
 
         if pending.source == "direct":
-            self._direct_actions_in_flight += 1
-            tok = self.phone.create_cancel_token(f"confirm:{pending.replay_kind}")
-            tok_key = call_id or tok.task_id
-            self._active_direct_tokens[tok_key] = tok
-            await self._set_state(AssistantState.EXECUTING_PHONE, reason=f"confirm_replay_direct:{pending.replay_kind}")
+            self._vision_begin_action()
             try:
-                res = await self.phone.execute_direct_tool(
-                    pending.replay_kind,
-                    pending.replay_args,
-                    confirm_token=pending.confirm_token,
-                    cancel_token=tok,
-                    capture_post_screen=True,
-                    vision_max_width=self.config.vision.max_width,
-                    vision_max_bytes=self.config.vision.max_jpeg_bytes,
-                )
-            except Exception as exc:
+                self._direct_actions_in_flight += 1
+                tok = self.phone.create_cancel_token(f"confirm:{pending.replay_kind}")
+                tok_key = call_id or tok.task_id
+                self._active_direct_tokens[tok_key] = tok
+                await self._set_state(AssistantState.EXECUTING_PHONE, reason=f"confirm_replay_direct:{pending.replay_kind}")
+                try:
+                    res = await self.phone.execute_direct_tool(
+                        pending.replay_kind,
+                        pending.replay_args,
+                        confirm_token=pending.confirm_token,
+                        cancel_token=tok,
+                        capture_post_screen=True,
+                        vision_max_width=self.config.vision.max_width,
+                        vision_max_bytes=self.config.vision.max_jpeg_bytes,
+                        include_raw_frame=True,
+                    )
+                except Exception as exc:
+                    if not self._ending_session:
+                        self.vision.resume()
+                        if self.is_session_active:
+                            await self._set_state(
+                                AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
+                                reason="confirm_replay_direct_error",
+                            )
+                    return {
+                        "ok": False,
+                        "decision": "approved_error",
+                        "source": "direct",
+                        "error": getattr(exc, "code", type(exc).__name__),
+                        "message": str(exc),
+                    }
+                finally:
+                    self._active_direct_tokens.pop(tok_key, None)
+                    self._direct_actions_in_flight = max(0, self._direct_actions_in_flight - 1)
+
+                raw_frame = res.pop("_raw_vision_frame", None)
+
+                if res.get("need_confirm") and isinstance(res.get("confirmation"), dict):
+                    self.vision.pause()
+                    await self._set_state(AssistantState.NEED_CONFIRM, reason="confirm_replay_reblocked")
+                    await self._emit_ui("confirm_required", res["confirmation"])
+                    return {
+                        "ok": False,
+                        "need_confirm": True,
+                        "decision": "approved_reblocked",
+                        "source": "direct",
+                        "confirmation": res["confirmation"],
+                        "result": res,
+                    }
+
                 if not self._ending_session:
                     self.vision.resume()
-                    if self.is_session_active:
-                        await self._set_state(
-                            AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
-                            reason="confirm_replay_direct_error",
-                        )
-                return {
-                    "ok": False,
-                    "decision": "approved_error",
-                    "source": "direct",
-                    "error": getattr(exc, "code", type(exc).__name__),
-                    "message": str(exc),
-                }
-            finally:
-                self._active_direct_tokens.pop(tok_key, None)
-                self._direct_actions_in_flight = max(0, self._direct_actions_in_flight - 1)
-
-            raw_frame = res.pop("_raw_vision_frame", None)
-
-            if res.get("need_confirm") and isinstance(res.get("confirmation"), dict):
-                self.vision.pause()
-                await self._set_state(AssistantState.NEED_CONFIRM, reason="confirm_replay_reblocked")
-                await self._emit_ui("confirm_required", res["confirmation"])
-                return {
-                    "ok": False,
-                    "need_confirm": True,
-                    "decision": "approved_reblocked",
-                    "source": "direct",
-                    "confirmation": res["confirmation"],
-                    "result": res,
-                }
-
-            if not self._ending_session:
-                self.vision.resume()
-            if self.is_session_active and not self._ending_session:
-                await self._set_state(
-                    AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
-                    reason="confirm_direct_done",
+                if self.is_session_active and not self._ending_session:
+                    await self._set_state(
+                        AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
+                        reason="confirm_direct_done",
+                    )
+                raw_xy = res.get("tap_xy")
+                tap_xy = (
+                    (int(raw_xy[0]), int(raw_xy[1]))
+                    if isinstance(raw_xy, (list, tuple)) and len(raw_xy) == 2
+                    else None
                 )
-            raw_xy = res.get("tap_xy")
-            tap_xy = (
-                (int(raw_xy[0]), int(raw_xy[1]))
-                if isinstance(raw_xy, (list, tuple)) and len(raw_xy) == 2
-                else None
-            )
-            pushed_sync = False
-            if raw_frame is not None and self.vision.is_running and not self.vision.is_paused and not self._ending_session:
-                push_raw_fn = getattr(self.vision, "push_raw_frame", None)
-                if callable(push_raw_fn):
-                    pushed_sync = bool(
-                        await push_raw_fn(
-                            raw_frame,
-                            annotate_som=True,
-                            click_echo_xy=tap_xy,
-                            reason=f"confirm_post_action:{pending.replay_kind}",
-                            force=True,
+                pushed_sync = False
+                if raw_frame is not None and self.vision.is_running and not self.vision.is_paused and not self._ending_session:
+                    push_raw_fn = getattr(self.vision, "push_raw_frame", None)
+                    if callable(push_raw_fn):
+                        pushed_sync = bool(
+                            await push_raw_fn(
+                                raw_frame,
+                                annotate_som=True,
+                                click_echo_xy=tap_xy,
+                                reason=f"confirm_post_action:{pending.replay_kind}",
+                                force=True,
+                            )
                         )
-                    )
+                        if pushed_sync:
+                            self.metrics["sync_vision_pushes"] += 1
+                if res.get("needs_frame_refresh") and self.vision.is_running and not self._ending_session:
                     if pushed_sync:
-                        self.metrics["sync_vision_pushes"] += 1
-            if res.get("needs_frame_refresh") and self.vision.is_running and not self._ending_session:
-                if pushed_sync:
-                    res["refreshed_frame_pushed"] = True
-                else:
-                    pushed = await self.vision.push_now(
-                        force=True,
-                        annotate_som=True,
-                        reason=f"confirm_stale_refresh:{pending.replay_kind}",
-                    )
-                    res["refreshed_frame_pushed"] = pushed
-            if res.get("ok") and not pushed_sync:
-                self.vision.notify_action_completed(pending.replay_kind, tap_xy=tap_xy)
-            return {"ok": bool(res.get("ok", False)), "decision": "approved", "source": "direct", "result": res}
+                        res["refreshed_frame_pushed"] = True
+                    else:
+                        pushed = await self.vision.push_now(
+                            force=True,
+                            annotate_som=True,
+                            reason=f"confirm_stale_refresh:{pending.replay_kind}",
+                        )
+                        res["refreshed_frame_pushed"] = pushed
+                if res.get("ok") and not pushed_sync:
+                    self.vision.notify_action_completed(pending.replay_kind, tap_xy=tap_xy)
+                return {"ok": bool(res.get("ok", False)), "decision": "approved", "source": "direct", "result": res}
+            finally:
+                self._vision_end_action()
 
         if pending.source == "fastpath":
             self._direct_actions_in_flight += 1

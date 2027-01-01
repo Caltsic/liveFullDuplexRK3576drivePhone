@@ -20,9 +20,16 @@ from tspi_live.bluetooth_audio import (
     parse_pw_dump_aec_nodes,
 )
 from tspi_live.config import AppConfig, AudioConfig, LiveConfig, SlowBrainConfig, UIBusConfig, VisionConfig
-from tspi_live.events import ToolCallItem, UIEvent, VoiceEvent
+from tspi_live.events import AssistantState, ToolCallItem, UIEvent, VoiceEvent
 from tspi_live.orchestrator import DualBrainOrchestrator, build_fast_brain_tool_declarations
-from tspi_live.phone_bridge import PhoneBridge, _normalize_grid_point, build_post_screen_summary
+from tspi_live.phone_bridge import (
+    PhoneBridge,
+    _find_submit_buttons,
+    _format_compact_element,
+    _normalize_grid_point,
+    _normalize_grid_segment,
+    build_post_screen_summary,
+)
 from tspi_live.vision_stream import PhoneScreenSource, PhoneScreenStreamer, VideoSourceMux
 
 
@@ -710,5 +717,281 @@ def test_echo_duplicate_swipe_suppression_and_consecutive_failure_escalation() -
         assert fail1["ok"] is False and "escalation_hint" not in fail1
         fail2, _ = await orch._dispatch_direct_hand_eye_tool("phone_tap", {"x": 925, "y": 2627}, call_id="f2")
         assert fail2["ok"] is False and "delegate_deep_task" in fail2["escalation_hint"]
+
+    asyncio.run(_run())
+
+
+def test_pr5_stage1_regressions_h1_h2_h3_m4_l1_l3() -> None:
+    """Regressions for Stage-1 Reviewer 1 findings H1, H2, H3, M4, L1, L3."""
+    # H1a: Android SearchView (e.g. ColorOS Settings search) retains query text AFTER Enter submits
+    # (ime_visible=False, focused=False, screen_changed=True) -> MUST report submitted=True with 0 extra taps!
+    ctrl_s = _RichPhoneCtrl()
+    ctrl_s.cur_state = _MockState(package="com.android.settings", ime_visible=True)
+    ctrl_s.cur_elements = (
+        _MockUiElement(ref=20, text="", res_id="com.android.settings:id/search_src_text", cls="android.widget.EditText", bounds=(100, 180, 950, 260), editable=True, focused=True),
+        _MockUiElement(ref=21, text="搜索", bounds=(980, 180, 1180, 260), clickable=True),
+    )
+    ctrl_s.cur_hash = "search_before"
+    bridge_s = PhoneBridge(controller=ctrl_s, fastpath=_NoopFastPath())
+    bridge_s.capture_vision_frame_sync()  # seed before_meta
+
+    def _on_search_input(text: str, kw: dict[str, Any]) -> dict[str, Any]:
+        ctrl_s.cur_state = _MockState(package="com.android.settings", ime_visible=False)
+        ctrl_s.cur_elements = (
+            _MockUiElement(ref=16, text="蓝牙", res_id="com.android.settings:id/search_src_text", cls="android.widget.EditText", bounds=(100, 180, 950, 260), editable=True, focused=False),
+            _MockUiElement(ref=21, text="搜索", bounds=(980, 180, 1180, 260), clickable=True),
+            _MockUiElement(ref=30, text="AI 搜索更多结果", bounds=(100, 400, 900, 500), clickable=True),
+        )
+        ctrl_s.cur_hash = "search_results"
+        return {"ok": True, "submitted": True}
+
+    ctrl_s.on_input = _on_search_input
+    res_s = bridge_s.execute_direct_tool_sync("phone_type_text", {"text": "蓝牙", "submit": True}, post_settle_sec=0.0)
+    # L1: default return MUST be strictly JSON-serializable with no `_raw_vision_frame`
+    assert "_raw_vision_frame" not in res_s
+    json.dumps(res_s, ensure_ascii=False)
+    assert res_s["submitted"] is True
+    assert res_s["submit_verified"] is True
+    assert res_s["submit_method"] == "enter"
+    assert len(ctrl_s.tap_calls) == 0
+
+    # H1b: Unchanged screen (draft missing & screen_changed=False) MUST NOT claim submitted=True
+    ctrl_u = _RichPhoneCtrl()
+    ctrl_u.cur_elements = (_MockUiElement(ref=1, text="首页", bounds=(100, 300, 400, 400)),)
+    ctrl_u.cur_hash = "static_h"
+    bridge_u = PhoneBridge(controller=ctrl_u, fastpath=_NoopFastPath())
+    bridge_u.capture_vision_frame_sync()
+    res_u = bridge_u.execute_direct_tool_sync("phone_type_text", {"text": "test", "submit": True}, post_settle_sec=0.0)
+    assert res_u["submitted"] is False and res_u["submit_verified"] is False
+
+    # H1c: Redacted post_screen MUST report submitted=None, submit_verified=False
+    ctrl_r = _RichPhoneCtrl()
+    ctrl_r.cur_state = _MockState(flag_secure=True)
+    bridge_r = PhoneBridge(controller=ctrl_r, fastpath=_NoopFastPath())
+    res_r = bridge_r.execute_direct_tool_sync("phone_type_text", {"text": "test", "submit": True}, post_settle_sec=0.0)
+    assert res_r["submitted"] is None and res_r["submit_verified"] is False
+
+    # H2: Strict _find_submit_buttons safety: reject loose res_id with conflicting text, reject non-clickable
+    # TextView, reject comment-row "回复", and pick adjacent unlabeled `iv_send` icon
+    draft_box = _MockUiElement(ref=10, text="太优雅了", cls="android.widget.EditText", bounds=(40, 2500, 1020, 2640), editable=True, focused=True)
+    els_h2 = (
+        draft_box,
+        _MockUiElement(ref=11, text="提交订单", res_id="com.shop:id/btn_submit_order", bounds=(900, 2500, 1200, 2640), clickable=True),
+        _MockUiElement(ref=12, text="获取验证码", res_id="com.auth:id/btn_send_code", bounds=(900, 2500, 1200, 2640), clickable=True),
+        _MockUiElement(ref=13, text="搜索", cls="android.widget.TextView", bounds=(900, 2500, 1200, 2640), clickable=False),
+        _MockUiElement(ref=14, text="回复", bounds=(900, 1800, 1100, 1900), clickable=True),
+        _MockUiElement(ref=15, text="", desc="", res_id="com.ss:id/iv_send", bounds=(1060, 2510, 1220, 2630), clickable=True),
+        _MockUiElement(ref=16, text="", desc="", res_id="com.ss:id/btn_send", bounds=(1060, 300, 1220, 400), clickable=True),  # far from draft -> skipped
+    )
+    cands_h2 = _find_submit_buttons(els_h2, 1264, 2780, draft_el=draft_box)
+    assert [el.ref for el, _ in cands_h2] == [15]
+
+    # H3: Secondary auto-tap MUST receive confirm_token=None (NEVER the consumed input_text token!)
+    ctrl_h3 = _RichPhoneCtrl()
+    send_ok = _MockUiElement(ref=15, text="发送", bounds=(1060, 2510, 1220, 2630), clickable=True)
+    ctrl_h3.on_input = lambda t, kw: (
+        setattr(ctrl_h3, "cur_state", _MockState(ime_visible=True))
+        or setattr(ctrl_h3, "cur_elements", (draft_box, send_ok))
+        or {"ok": True, "submitted": True}
+    )
+    ctrl_h3.on_tap = lambda kw: (
+        setattr(ctrl_h3, "cur_state", _MockState(ime_visible=False))
+        or setattr(ctrl_h3, "cur_elements", ())
+        or {"ok": True, "point": [1140, 2570], "ref": kw.get("ref")}
+    )
+    bridge_h3 = PhoneBridge(controller=ctrl_h3, fastpath=_NoopFastPath())
+    bridge_h3.execute_direct_tool_sync(
+        "phone_type_text", {"text": "太优雅了", "submit": True}, confirm_token="tok_consumed_1", post_settle_sec=0.0
+    )
+    assert ctrl_h3.input_calls[-1]["confirm_token"] == "tok_consumed_1"
+    assert ctrl_h3.tap_calls[-1]["confirm_token"] is None
+
+    # M4: Status-bar clock tick does NOT flip screen_changed; bool & partial coords rejected; joint segment scale
+    raw_t1 = {
+        "package": "com.app",
+        "activity": ".Main",
+        "ui_epoch": 1,
+        "ui_hash": "same_h",
+        "ime_visible": False,
+        "orig_width": 1000,
+        "orig_height": 2000,
+        "elements": (
+            _MockUiElement(ref=1, text="12:01", res_id="com.android.systemui:id/clock", bounds=(20, 10, 150, 70)),
+            _MockUiElement(ref=2, text="正文内容", bounds=(100, 400, 800, 500)),
+        ),
+    }
+    raw_t2 = {
+        **raw_t1,
+        "ui_epoch": 2,
+        "elements": (
+            _MockUiElement(ref=1, text="12:02", res_id="com.android.systemui:id/clock", bounds=(20, 10, 150, 70)),
+            _MockUiElement(ref=2, text="正文内容", bounds=(100, 400, 800, 500)),
+        ),
+    }
+    before_t1 = {
+        "package": "com.app",
+        "activity": ".Main",
+        "ime_visible": False,
+        "ui_hash": "same_h",
+        "visible_texts": ["正文内容"],
+        "privacy_redacted": False,
+    }
+    sum_t2 = build_post_screen_summary(raw_t2, before_meta=before_t1)
+    assert sum_t2 is not None and sum_t2["screen_changed"] is False
+
+    # Bool rejected, joint legacy [0,1] corner segment preserves consistent scale
+    for bx, by in ((True, 500), (500, False)):
+        try:
+            _normalize_grid_point(bx, by)
+            assert False, "expected bool coordinate rejection"
+        except ValueError:
+            pass
+    assert _normalize_grid_segment(0.0, 1.0, 0.5, 0.2) == (0.0, 1.0, 0.5, 0.2, True)
+    assert _normalize_grid_segment(0, 1000, 500, 200) == (0.0, 1.0, 0.5, 0.2, True)
+
+    partial_sw = bridge_u.execute_direct_tool_sync("phone_swipe", {"x1": 500, "y1": 2600}, post_settle_sec=0.0)
+    assert partial_sw["ok"] is False and partial_sw["error"] == "coordinates_out_of_range"
+
+    # L3: _format_compact_element dict branch includes role
+    el_dict_fmt = _format_compact_element({"ref": 5, "text": "发送", "flags": ["click"], "bounds": [0, 0, 100, 100]}, 1000, 1000)
+    assert el_dict_fmt is not None and el_dict_fmt["role"] == "button"
+
+
+def test_pr5_stage1_regressions_h4_m1_m2_m3_m5() -> None:
+    """Regressions for Stage-1 Reviewer 1 findings H4, M1, M2, M3, M5."""
+    # M2c: default.configured.audio.sink loop warning detection
+    cfg_loop_dump = [
+        {"id": 33, "type": "PipeWire:Interface:Node", "info": {"state": "suspended", "props": {"node.name": DEFAULT_AEC_SOURCE_NAME, "media.class": "Audio/Source"}}},
+        {"id": 34, "type": "PipeWire:Interface:Node", "info": {"state": "suspended", "props": {"node.name": DEFAULT_AEC_SINK_NAME, "media.class": "Audio/Sink"}}},
+        {"id": 50, "type": "PipeWire:Interface:Metadata", "props": {"metadata.name": "default"}, "metadata": [
+            {"key": "default.configured.audio.sink", "value": {"name": DEFAULT_AEC_SINK_NAME}},
+        ]},
+    ]
+    info_loop = parse_pw_dump_aec_nodes(cfg_loop_dump)
+    assert info_loop["available"] is False and info_loop["loop_warning"] is True
+
+    async def _run() -> None:
+        # M2a: Partial device pin disables AEC (never split capture/playback!)
+        healthy_dump = json.dumps([
+            {"id": 33, "type": "PipeWire:Interface:Node", "info": {"state": "suspended", "props": {"node.name": DEFAULT_AEC_SOURCE_NAME, "media.class": "Audio/Source"}}},
+            {"id": 34, "type": "PipeWire:Interface:Node", "info": {"state": "suspended", "props": {"node.name": DEFAULT_AEC_SINK_NAME, "media.class": "Audio/Sink"}}},
+        ])
+
+        async def _dump_ok(argv: Any, timeout: float) -> tuple[int, str, str]:
+            return (0, healthy_dump, "")
+
+        bt_half = BluetoothAudioManager(cmd_runner=_dump_ok, use_event_monitor=False)
+        cfg_half = AppConfig(
+            live=LiveConfig(token="fake"),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="pipewire", enable_aec=True, capture_device="hw_mic", playback_device=None),
+            vision=VisionConfig(enabled=False),
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        orch_half = DualBrainOrchestrator(cfg_half, audio_io=NullAudioIO(cfg_half.audio), bt_audio=bt_half, phone_bridge=PhoneBridge(controller=_RichPhoneCtrl(), fastpath=_NoopFastPath()))
+        assert await orch_half._detect_pipewire_aec_pair() == (None, None)
+
+        # M2b: When bt_audio is None and AEC was active then disappears, audio unbinds back to (None, None)
+        class _RebindTrackAudio(NullAudioIO):
+            def __init__(self) -> None:
+                super().__init__(AudioConfig(backend="pipewire", enable_aec=True))
+                self.rebinds: list[tuple[Any, Any]] = []
+
+            async def rebind_devices(self, *, capture_device=None, playback_device=None, force_restart=False) -> None:
+                self.rebinds.append((capture_device, playback_device))
+
+        au_unbind = _RebindTrackAudio()
+        cfg_nobt = AppConfig(
+            live=LiveConfig(token="fake"),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="pipewire", enable_aec=True, bt_auto_hfp=False),
+            vision=VisionConfig(enabled=False),
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        orch_nobt = DualBrainOrchestrator(cfg_nobt, audio_io=au_unbind, bt_audio=None, phone_bridge=PhoneBridge(controller=_RichPhoneCtrl(), fastpath=_NoopFastPath()))
+        orch_nobt._aec_active = True
+        await orch_nobt._prepare_bluetooth_hfp_audio(start_monitor=False)
+        assert au_unbind.rebinds[-1] == (None, None)
+        assert orch_nobt._aec_active is False
+
+        # Main orchestrator for H4, M1, M3, M5
+        ctrl = _RichPhoneCtrl()
+        ctrl.cur_elements = (_MockUiElement(ref=1, text="视频", bounds=(100, 300, 500, 400)),)
+        bridge = PhoneBridge(controller=ctrl, fastpath=_NoopFastPath())
+        vcfg = VisionConfig(enabled=True, idle_fps=0.0, post_action_delay_sec=0.0, post_swipe_delay_sec=0.0, post_action_cooldown_sec=1.0)
+        streamer = PhoneScreenStreamer(VideoSourceMux(PhoneScreenSource(bridge, vcfg)), vcfg)
+        cfg = AppConfig(
+            live=LiveConfig(token="fake"),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="null"),
+            vision=vcfg,
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        orch = DualBrainOrchestrator(cfg, audio_io=NullAudioIO(), phone_bridge=bridge, vision_streamer=streamer)
+
+        class _DummyTr:
+            is_connected = True
+
+        # M5: phone_read_screen during SPEAKING preserves AssistantState.SPEAKING
+        orch._state = AssistantState.SPEAKING
+        orch._model_speaking = True
+        r_read, _ = await orch._dispatch_direct_hand_eye_tool("phone_read_screen", {}, call_id="rd1")
+        assert r_read["ok"] is True
+        assert orch.state == AssistantState.SPEAKING
+
+        # M1: Two normal phone_type_text(submit=False) calls do NOT increment failure counter or escalate
+        orch._consecutive_direct_failures = 0
+        t1, _ = await orch._dispatch_direct_hand_eye_tool("phone_type_text", {"text": "你好", "submit": False}, call_id="t1")
+        t2, _ = await orch._dispatch_direct_hand_eye_tool("phone_type_text", {"text": "世界", "submit": False}, call_id="t2")
+        assert t1["ok"] is True and t2["ok"] is True
+        assert orch._consecutive_direct_failures == 0
+        assert "escalation_hint" not in t2
+
+        # H4a: Emergency stop word while model speaking is NEVER suppressed even if assistant spoke it
+        interrupted = []
+        orig_interrupt = orch.interrupt_all
+
+        async def _spy_interrupt(*, reason: str = "") -> dict[str, Any]:
+            interrupted.append(reason)
+            return await orig_interrupt(reason=reason)
+
+        orch.interrupt_all = _spy_interrupt  # type: ignore[method-assign]
+        orch._model_speaking = True
+        orch._direct_actions_in_flight = 1
+        await orch._handle_voice_event(_DummyTr(), VoiceEvent(kind="output_transcript", text="停下", detail={"finished": True}))
+        await orch._handle_voice_event(_DummyTr(), VoiceEvent(kind="input_transcript", text="停下", detail={"finished": True}))
+        assert "asr_barge_in_stop" in interrupted
+        orch._direct_actions_in_flight = 0
+
+        # H4b: Echo arriving DURING swipe #1 execution still suppresses ghost swipe #2 (action start stamp!)
+        orch._last_genuine_user_mono = 0.0
+        orch._last_echo_mono = 0.0
+        orch._last_direct_action_sig = None
+
+        def _slow_swipe(kw: dict[str, Any]) -> dict[str, Any]:
+            # Simulate assistant speaking + acoustic echo arriving mid-swipe BEFORE swipe returns
+            now_mid = time.monotonic()
+            orch._last_echo_mono = now_mid
+            return {"ok": True, "action": "swipe", "direction": kw.get("direction")}
+
+        ctrl.on_swipe = _slow_swipe
+        sw1, _ = await orch._dispatch_direct_hand_eye_tool("phone_swipe", {"direction": "down"}, call_id="sw_mid1")
+        assert sw1["ok"] is True
+        sw2, sched2 = await orch._dispatch_direct_hand_eye_tool("phone_swipe", {"direction": "down"}, call_id="sw_mid2")
+        assert sw2["ok"] is False and sw2["error"] == "duplicate_echo_suppressed" and sched2 == "SILENT"
+
+        # M3: push_raw_frame on suppressed frame sets cooldown without extending _active_until
+        streamer._running = True
+        streamer._paused = False
+        streamer._transport = _DummyTr()  # type: ignore[assignment]
+        streamer._active_until = 0.0
+        streamer._post_action_cooldown_until = 0.0
+        sup = await streamer.push_raw_frame(
+            {"package": "com.bank", "activity": ".Pin", "flag_secure": True, "jpeg_bytes": b""},
+            reason="post_action:phone_tap",
+        )
+        assert sup is False
+        assert streamer._active_until == 0.0
+        assert streamer._post_action_cooldown_until > time.monotonic()
 
     asyncio.run(_run())

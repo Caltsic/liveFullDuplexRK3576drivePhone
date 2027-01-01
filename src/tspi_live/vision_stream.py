@@ -709,7 +709,6 @@ class PhoneScreenStreamer:
         """
         if not self.config.enabled or not raw:
             return False
-        self.notify_activity()
         # Cancel any older delayed post-action push so it can never overwrite this fresher frame
         old_task = self._post_action_task
         self._post_action_task = None
@@ -745,6 +744,13 @@ class PhoneScreenStreamer:
             if frame is None:
                 return False
             if frame.suppressed:
+                now_sup = time.monotonic()
+                self._last_poll_mono = now_sup
+                cooldown = max(0.0, float(self.config.post_action_cooldown_sec))
+                self._post_action_cooldown_until = max(
+                    self._post_action_cooldown_until,
+                    now_sup + cooldown,
+                )
                 self.metrics["frames_suppressed"] += 1
                 await self._emit(
                     "vision_suppressed",
@@ -784,6 +790,8 @@ class PhoneScreenStreamer:
                 self._post_action_cooldown_until,
                 now_sent + cooldown,
             )
+            # Only extend active burst AFTER a non-suppressed frame actually sent
+            self.notify_activity()
 
             self.metrics["frames_sent"] += 1
             self.metrics["last_capture_ms"] = frame.capture_ms
