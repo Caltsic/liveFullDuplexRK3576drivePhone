@@ -21,7 +21,7 @@ from .audio_io import (
     generate_sine_pcm16,
     write_pcm16_to_wav,
 )
-from .bluetooth_audio import probe_bluetooth_audio_sync
+from .bluetooth_audio import normalize_mac, probe_bluetooth_audio_sync
 from .config import AppConfig, AudioConfig, PACKAGE_VERSION, UIBusConfig
 from .events import UIEvent
 from .orchestrator import DualBrainOrchestrator
@@ -297,7 +297,10 @@ async def _run_daemon(args: argparse.Namespace) -> int:
     if args.playback_device is not None:
         audio_cfg = replace(audio_cfg, playback_device=args.playback_device)
     if args.bt_mac is not None:
-        audio_cfg = replace(audio_cfg, bt_device_mac=args.bt_mac)
+        norm_mac = normalize_mac(args.bt_mac)
+        if norm_mac is None:
+            raise ValueError(f"Invalid --bt-mac address: {args.bt_mac!r}")
+        audio_cfg = replace(audio_cfg, bt_device_mac=norm_mac)
     if args.bt_name is not None:
         audio_cfg = replace(audio_cfg, bt_name_hint=args.bt_name)
     if args.bt_auto_hfp is not None:

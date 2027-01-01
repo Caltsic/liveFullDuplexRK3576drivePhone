@@ -266,7 +266,13 @@ class BluetoothAudioManager:
         reconnect_interval_sec: float = 3.0,
         cmd_runner: CmdRunner | None = None,
     ) -> None:
-        self.target_mac = normalize_mac(target_mac) if target_mac else None
+        if target_mac is not None and str(target_mac).strip():
+            norm_mac = normalize_mac(target_mac)
+            if norm_mac is None:
+                raise ValueError(f"Invalid Bluetooth MAC address: {target_mac!r}")
+            self.target_mac: str | None = norm_mac
+        else:
+            self.target_mac = None
         self.name_hint = (name_hint or "").strip() or None
         self.preferred_profiles = tuple(preferred_profiles)
         self.auto_reconnect = bool(auto_reconnect)
@@ -344,17 +350,34 @@ class BluetoothAudioManager:
     ) -> BluetoothAudioDevice | None:
         """Ensure the Bluetooth headset is connected, locked to HFP mSBC, and exposes both Sink & Source."""
         async with self._ensure_lock:
-            eff_mac = normalize_mac(target_mac) if target_mac else (self.target_mac or self._last_mac)
-            devices = await self.discover_devices()
-            dev = self._pick_device(devices, target_mac=eff_mac, name_hint=name_hint)
+            pinned_mac: str | None = None
+            if target_mac is not None and str(target_mac).strip():
+                pinned_mac = normalize_mac(target_mac)
+                if pinned_mac is None:
+                    raise ValueError(f"Invalid Bluetooth MAC address: {target_mac!r}")
+            elif self.target_mac:
+                pinned_mac = self.target_mac
 
-            if dev is None and reconnect_if_missing and eff_mac:
-                connected = await self._connect_bluez_mac(eff_mac)
+            devices = await self.discover_devices()
+            dev: BluetoothAudioDevice | None = None
+            if pinned_mac:
+                dev = self._pick_device(devices, target_mac=pinned_mac, name_hint=name_hint)
+            else:
+                # Unpinned mode (8a): prefer last seen MAC if currently connected, else auto-pick any
+                # other connected headset before attempting `bluetoothctl connect` on the previous MAC.
+                if self._last_mac:
+                    dev = self._pick_device(devices, target_mac=self._last_mac, name_hint=name_hint)
+                if dev is None:
+                    dev = self._pick_device(devices, target_mac=None, name_hint=name_hint)
+
+            reconnect_mac = pinned_mac or self._last_mac
+            if dev is None and reconnect_if_missing and reconnect_mac:
+                connected = await self._connect_bluez_mac(reconnect_mac)
                 if connected:
                     deadline = asyncio.get_running_loop().time() + max(0.5, profile_wait_sec)
                     while asyncio.get_running_loop().time() < deadline:
                         devices = await self.discover_devices()
-                        dev = self._pick_device(devices, target_mac=eff_mac, name_hint=name_hint)
+                        dev = self._pick_device(devices, target_mac=reconnect_mac, name_hint=name_hint)
                         if dev is not None:
                             break
                         await asyncio.sleep(0.2)
@@ -372,22 +395,24 @@ class BluetoothAudioManager:
             prof_idx, prof_name = target_prof
             needs_switch = (dev.active_profile != prof_name) or not dev.is_hfp_duplex_ready
             if needs_switch:
-                await self._run(["wpctl", "set-profile", str(dev.card_id), str(prof_idx)], 5.0)
-                deadline = asyncio.get_running_loop().time() + max(0.4, profile_wait_sec)
-                while True:
-                    devices = await self.discover_devices()
-                    refreshed = self._pick_device(
-                        devices,
-                        target_mac=dev.mac or eff_mac,
-                        name_hint=name_hint,
-                    )
-                    if refreshed is not None:
-                        dev = refreshed
-                        if dev.is_hfp_duplex_ready and (dev.active_profile == prof_name or dev.has_hfp_active):
+                rc_sw, _, _ = await self._run(["wpctl", "set-profile", str(dev.card_id), str(prof_idx)], 5.0)
+                if rc_sw != 127:
+                    deadline = asyncio.get_running_loop().time() + max(0.4, profile_wait_sec)
+                    while True:
+                        devices = await self.discover_devices()
+                        refreshed = self._pick_device(
+                            devices,
+                            target_mac=dev.mac or pinned_mac,
+                            name_hint=name_hint,
+                        )
+                        if refreshed is not None:
+                            dev = refreshed
+                            # Break early ONLY once exact target profile (e.g. mSBC over CVSD) is active!
+                            if dev.is_hfp_duplex_ready and dev.active_profile == prof_name:
+                                break
+                        if asyncio.get_running_loop().time() >= deadline:
                             break
-                    if asyncio.get_running_loop().time() >= deadline:
-                        break
-                    await asyncio.sleep(0.15)
+                        await asyncio.sleep(0.15)
 
             if not dev.is_hfp_duplex_ready:
                 return None
@@ -408,6 +433,7 @@ class BluetoothAudioManager:
         *,
         on_reconnected: Callable[[BluetoothAudioDevice], Awaitable[None]],
         on_disconnected: Callable[[str], Awaitable[None]] | None = None,
+        on_error: Callable[[Exception], Awaitable[None]] | None = None,
     ) -> None:
         """Start background HFP link monitor to auto-recover from BT headset drops or A2DP regressions."""
         if not self.auto_reconnect:
@@ -415,7 +441,11 @@ class BluetoothAudioManager:
         if self._monitor_task is not None and not self._monitor_task.done():
             return
         self._monitor_task = asyncio.create_task(
-            self._monitor_loop(on_reconnected=on_reconnected, on_disconnected=on_disconnected),
+            self._monitor_loop(
+                on_reconnected=on_reconnected,
+                on_disconnected=on_disconnected,
+                on_error=on_error,
+            ),
             name="tspi-bt-audio-monitor",
         )
 
@@ -434,43 +464,59 @@ class BluetoothAudioManager:
         *,
         on_reconnected: Callable[[BluetoothAudioDevice], Awaitable[None]],
         on_disconnected: Callable[[str], Awaitable[None]] | None,
+        on_error: Callable[[Exception], Awaitable[None]] | None = None,
     ) -> None:
         disconnected_notified = False
         try:
             while True:
                 await asyncio.sleep(self.reconnect_interval_sec)
-                watch_mac = self.target_mac or self._last_mac
-                if not watch_mac and not self.name_hint:
-                    continue
+                try:
+                    watch_mac = self.target_mac or self._last_mac
+                    if not watch_mac and not self.name_hint:
+                        continue
 
-                devices = await self.discover_devices()
-                cur = self._pick_device(devices, target_mac=watch_mac, name_hint=self.name_hint)
-                if cur is not None and cur.is_hfp_duplex_ready:
-                    prev = self._last_device
-                    self._last_device = cur
-                    if disconnected_notified or (
-                        prev is not None
-                        and (prev.sink_name != cur.sink_name or prev.source_name != cur.source_name)
-                    ):
+                    devices = await self.discover_devices()
+                    cur = self._pick_device(devices, target_mac=watch_mac, name_hint=self.name_hint)
+                    if cur is not None and cur.is_hfp_duplex_ready:
+                        prev = self._last_device
+                        self._last_device = cur
+                        if cur.mac:
+                            self._last_mac = cur.mac
+                        node_identity_changed = prev is None or (
+                            prev.card_id != cur.card_id
+                            or prev.sink_id != cur.sink_id
+                            or prev.source_id != cur.source_id
+                            or prev.sink_name != cur.sink_name
+                            or prev.source_name != cur.source_name
+                        )
+                        if disconnected_notified or node_identity_changed:
+                            disconnected_notified = False
+                            await on_reconnected(cur)
+                        continue
+
+                    # Device disconnected or profile flipped away from HFP duplex
+                    if not disconnected_notified:
+                        disconnected_notified = True
+                        if on_disconnected is not None:
+                            await on_disconnected(watch_mac or (cur.mac if cur else "unknown"))
+
+                    recovered = await self.ensure_hfp_duplex(
+                        target_mac=self.target_mac,
+                        name_hint=self.name_hint,
+                        set_default=True,
+                        reconnect_if_missing=True,
+                    )
+                    if recovered is not None and recovered.is_hfp_duplex_ready:
                         disconnected_notified = False
-                        await on_reconnected(cur)
-                    continue
-
-                # Device disconnected or profile flipped away from HFP duplex
-                if not disconnected_notified:
-                    disconnected_notified = True
-                    if on_disconnected is not None:
-                        await on_disconnected(watch_mac or (cur.mac if cur else "unknown"))
-
-                recovered = await self.ensure_hfp_duplex(
-                    target_mac=watch_mac,
-                    name_hint=self.name_hint,
-                    set_default=True,
-                    reconnect_if_missing=True,
-                )
-                if recovered is not None and recovered.is_hfp_duplex_ready:
-                    disconnected_notified = False
-                    await on_reconnected(recovered)
+                        await on_reconnected(recovered)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if on_error is not None:
+                        try:
+                            await on_error(exc)
+                        except Exception:
+                            pass
         except asyncio.CancelledError:
             raise
 

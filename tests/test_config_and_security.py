@@ -158,3 +158,9 @@ def test_audio_config_loads_from_live_env_file(tmp_path: Path) -> None:
     assert cfg.audio.bt_auto_hfp is False
     assert cfg.audio.bt_device_mac == "20:AF:1B:4D:42:DC"
     assert cfg.audio.bt_name_hint == "Arctis Nova 3P"
+
+    # #9: Malformed TSPI_BT_MAC MUST raise ValueError instead of silently dropping MAC filter
+    bad_env = tmp_path / "bad_bt.env"
+    bad_env.write_text("TSPI_LIVE_TOKEN=tok\nTSPI_BT_MAC=20:AF:1B:4D:42:ZZ\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        AppConfig.from_env(live_env_file=bad_env, slow_env_file=slow_env, environ={})

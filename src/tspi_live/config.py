@@ -321,7 +321,7 @@ class AudioConfig:
     max_playback_queue_chunks: int = 256
     latency_ms: int = 40
     persistent_playback: bool = True
-    keepalive_interval_sec: float = 0.25
+    keepalive_interval_sec: float = 0.04
     bt_auto_hfp: bool = True
     bt_device_mac: str | None = None
     bt_name_hint: str | None = None
@@ -390,15 +390,21 @@ class AudioConfig:
         backend = (_get("TSPI_AUDIO_BACKEND", "pipewire") or "pipewire").lower()
         if backend not in ("pipewire", "alsa", "wav", "null"):
             backend = "pipewire"
+        raw_bt_mac = _get("TSPI_BT_MAC", "")
+        norm_bt_mac: str | None = None
+        if raw_bt_mac:
+            if not re.match(r"^[0-9A-Fa-f]{2}(?:[:_-][0-9A-Fa-f]{2}){5}$", raw_bt_mac):
+                raise ValueError(f"Invalid TSPI_BT_MAC address: {raw_bt_mac!r}")
+            norm_bt_mac = ":".join(p.upper() for p in re.split(r"[:_-]", raw_bt_mac))
         return cls(
             backend=backend,
             capture_device=_get("TSPI_AUDIO_CAPTURE_DEVICE", "") or None,
             playback_device=_get("TSPI_AUDIO_PLAYBACK_DEVICE", "") or None,
             latency_ms=_int("TSPI_AUDIO_LATENCY_MS", 40, 10, 200),
             persistent_playback=_parse_bool_env(_get("TSPI_AUDIO_PERSISTENT_PLAYBACK", ""), True),
-            keepalive_interval_sec=_float("TSPI_AUDIO_KEEPALIVE_SEC", 0.25, 0.05, 2.0),
+            keepalive_interval_sec=_float("TSPI_AUDIO_KEEPALIVE_SEC", 0.04, 0.02, 1.0),
             bt_auto_hfp=_parse_bool_env(_get("TSPI_BT_AUTO_HFP", ""), True),
-            bt_device_mac=_get("TSPI_BT_MAC", "") or None,
+            bt_device_mac=norm_bt_mac,
             bt_name_hint=_get("TSPI_BT_NAME", "") or None,
             bt_auto_reconnect=_parse_bool_env(_get("TSPI_BT_AUTO_RECONNECT", ""), True),
             bt_reconnect_interval_sec=_float("TSPI_BT_RECONNECT_INTERVAL_SEC", 3.0, 0.5, 30.0),

@@ -161,3 +161,131 @@ def test_bluetooth_audio_manager_switches_to_msbc_and_auto_reconnects() -> None:
         assert ["bluetoothctl", "connect", "20:AF:1B:4D:42:DC"] in calls
 
     asyncio.run(_run())
+
+
+def test_bluetooth_audio_r1_regressions_cvsd_upgrade_monitor_resilience_autopick_and_validation() -> None:
+    """Regressions for Reviewer 1 #3b (monitor exception survival), #5 (CVSD->mSBC upgrade), #8a/b/c (unpinned switch, ID change, late arrival), #9 (invalid MAC)."""
+    import json
+    import pytest
+
+    # #9: Invalid MAC raises ValueError immediately
+    with pytest.raises(ValueError):
+        BluetoothAudioManager(target_mac="20:AF:1B:4D:42:ZZ")
+
+    async def _run() -> None:
+        # #5: CVSD -> mSBC upgrade MUST NOT break early on poll #1 while old CVSD nodes remain
+        poll_n = 0
+
+        def _cvsd_then_msbc(active_name: str, codec: str, sink_id: int, src_id: int) -> str:
+            return json.dumps(
+                [
+                    {
+                        "id": 91,
+                        "type": "PipeWire:Interface:Device",
+                        "info": {
+                            "props": {
+                                "device.name": "bluez_card.20_AF_1B_4D_42_DC",
+                                "device.description": "Arctis Nova 3P Wireless",
+                                "api.bluez5.address": "20:AF:1B:4D:42:DC",
+                            },
+                            "params": {
+                                "Profile": [{"index": 260 if codec == "cvsd" else 261, "name": active_name}],
+                                "EnumProfile": [
+                                    {"index": 260, "name": "headset-head-unit-cvsd", "available": "yes"},
+                                    {"index": 261, "name": "headset-head-unit-msbc", "available": "yes"},
+                                ],
+                            },
+                        },
+                    },
+                    {"id": sink_id, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "bluez_output.20_AF_1B_4D_42_DC.1", "media.class": "Audio/Sink", "device.id": 91, "api.bluez5.codec": codec}}},
+                    {"id": src_id, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "bluez_input.20_AF_1B_4D_42_DC.0", "media.class": "Audio/Source", "device.id": 91, "api.bluez5.codec": codec}}},
+                ]
+            )
+
+        async def _cmd_upgrade(argv: Sequence[str], timeout_sec: float) -> tuple[int, str, str]:
+            nonlocal poll_n
+            if list(argv) == ["pw-dump"]:
+                poll_n += 1
+                if poll_n <= 2:
+                    return (0, _cvsd_then_msbc("headset-head-unit-cvsd", "cvsd", 92, 93), "")
+                return (0, _cvsd_then_msbc("headset-head-unit-msbc", "msbc", 98, 99), "")
+            return (0, "", "")
+
+        mgr_up = BluetoothAudioManager(cmd_runner=_cmd_upgrade)
+        dev_up = await mgr_up.ensure_hfp_duplex(set_default=False, profile_wait_sec=2.0)
+        assert dev_up is not None
+        assert dev_up.active_profile == "headset-head-unit-msbc"
+        assert dev_up.sink_id == 98 and dev_up.source_id == 99
+
+        # #8a: Unpinned manager connected to Headset A switches seamlessly to Headset B!
+        def _single_bt_dump(mac: str, desc: str, card_id: int, sink_id: int, src_id: int) -> str:
+            tok = mac.replace(":", "_")
+            return json.dumps(
+                [
+                    {
+                        "id": card_id,
+                        "type": "PipeWire:Interface:Device",
+                        "info": {
+                            "props": {"device.name": f"bluez_card.{tok}", "device.description": desc, "api.bluez5.address": mac},
+                            "params": {
+                                "Profile": [{"index": 261, "name": "headset-head-unit-msbc"}],
+                                "EnumProfile": [{"index": 261, "name": "headset-head-unit-msbc", "available": "yes"}],
+                            },
+                        },
+                    },
+                    {"id": sink_id, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": f"bluez_output.{tok}.1", "media.class": "Audio/Sink", "device.id": card_id, "api.bluez5.codec": "msbc"}}},
+                    {"id": src_id, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": f"bluez_input.{tok}.0", "media.class": "Audio/Source", "device.id": card_id, "api.bluez5.codec": "msbc"}}},
+                ]
+            )
+
+        cur_dump = {"payload": _single_bt_dump("11:11:11:11:11:11", "Headset A", 50, 51, 52)}
+
+        async def _cmd_switch(argv: Sequence[str], timeout_sec: float) -> tuple[int, str, str]:
+            if list(argv) == ["pw-dump"]:
+                return (0, cur_dump["payload"], "")
+            return (0, "", "")
+
+        mgr_sw = BluetoothAudioManager(cmd_runner=_cmd_switch)
+        d1 = await mgr_sw.ensure_hfp_duplex(set_default=False)
+        assert d1 is not None and d1.mac == "11:11:11:11:11:11"
+        # Switch to Headset B while Headset A is gone
+        cur_dump["payload"] = _single_bt_dump("22:22:22:22:22:22", "Headset B", 60, 61, 62)
+        d2 = await mgr_sw.ensure_hfp_duplex(set_default=False)
+        assert d2 is not None and d2.mac == "22:22:22:22:22:22"
+
+        # #3b + #8b + #8c: Monitor survives transient exception, fires on late arrival (prev is None),
+        # and fires on fast reconnect with identical node names but new PipeWire IDs!
+        tick = 0
+        errors: list[Exception] = []
+        reconnected: list[BluetoothAudioDevice] = []
+        got_two = asyncio.Event()
+
+        async def _cmd_mon(argv: Sequence[str], timeout_sec: float) -> tuple[int, str, str]:
+            nonlocal tick
+            if list(argv) == ["pw-dump"]:
+                tick += 1
+                if tick == 1:
+                    raise OSError("transient pw-dump failure")
+                if tick == 2:
+                    return (0, _single_bt_dump("20:AF:1B:4D:42:DC", "Nova 3P", 91, 96, 97), "")
+                return (0, _single_bt_dump("20:AF:1B:4D:42:DC", "Nova 3P", 105, 110, 111), "")
+            return (0, "", "")
+
+        mgr_mon = BluetoothAudioManager(target_mac="20:AF:1B:4D:42:DC", reconnect_interval_sec=0.2, cmd_runner=_cmd_mon)
+
+        async def _on_r(dev: BluetoothAudioDevice) -> None:
+            reconnected.append(dev)
+            if len(reconnected) >= 2:
+                got_two.set()
+
+        async def _on_e(exc: Exception) -> None:
+            errors.append(exc)
+
+        mgr_mon.start_monitor(on_reconnected=_on_r, on_error=_on_e)
+        await asyncio.wait_for(got_two.wait(), timeout=2.5)
+        await mgr_mon.stop_monitor()
+
+        assert len(errors) >= 1
+        assert [d.card_id for d in reconnected[:2]] == [91, 105]
+
+    asyncio.run(_run())

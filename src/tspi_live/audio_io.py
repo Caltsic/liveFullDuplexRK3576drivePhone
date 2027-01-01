@@ -20,12 +20,13 @@ import sys
 import time
 import wave
 from pathlib import Path
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 from .config import AudioConfig
 from .exceptions import AudioIOError
 
 _PW_RAW_SUPPORT_CACHE: dict[str, bool] = {}
+_UNSET: Any = object()
 
 
 def detect_pw_cat_supports_raw(binary: str = "pw-play") -> bool:
@@ -36,7 +37,6 @@ def detect_pw_cat_supports_raw(binary: str = "pw-play") -> bool:
     cached = _PW_RAW_SUPPORT_CACHE.get(resolved)
     if cached is not None:
         return cached
-    supported = False
     try:
         proc = subprocess.run(
             [resolved, "--help"],
@@ -47,10 +47,11 @@ def detect_pw_cat_supports_raw(binary: str = "pw-play") -> bool:
             env=_build_posix_audio_env(),
         )
         supported = "--raw" in (proc.stdout + proc.stderr)
+        _PW_RAW_SUPPORT_CACHE[resolved] = supported
+        return supported
     except Exception:
-        supported = False
-    _PW_RAW_SUPPORT_CACHE[resolved] = supported
-    return supported
+        # Never cache transient subprocess timeouts/errors permanently
+        return False
 
 
 def _last_pcm16_sample(pcm: bytes) -> int:
@@ -224,13 +225,18 @@ class AudioIO(abc.ABC):
         """Stop playback and release any persistent playback subprocess (called on session standby)."""
         return None
 
+    async def stop_capture(self) -> None:
+        """Terminate and reap any active hardware capture subprocess (called on session standby)."""
+        return None
+
     async def rebind_devices(
         self,
         *,
-        capture_device: str | None = None,
-        playback_device: str | None = None,
+        capture_device: str | None = _UNSET,
+        playback_device: str | None = _UNSET,
+        force_restart: bool = False,
     ) -> None:
-        """Dynamically rebind capture/playback target devices (e.g. after Bluetooth HFP reconnect)."""
+        """Dynamically rebind capture/playback target devices (explicit `None` resets to system default)."""
         return None
 
     @abc.abstractmethod
@@ -470,33 +476,41 @@ class _SubprocessAudioIO(AudioIO):
     async def rebind_devices(
         self,
         *,
-        capture_device: str | None = None,
-        playback_device: str | None = None,
+        capture_device: str | None = _UNSET,
+        playback_device: str | None = _UNSET,
         force_restart: bool = False,
     ) -> None:
-        """Update target PipeWire/ALSA devices and restart active streams cleanly on change or reconnect."""
-        cap_changed = force_restart or (capture_device is not None and capture_device != self._active_capture_device)
-        play_changed = force_restart or (playback_device is not None and playback_device != self._active_playback_device)
-        if capture_device is not None:
+        """Update target PipeWire/ALSA devices (explicit `None` resets to default) and restart streams cleanly."""
+        cap_changed = force_restart or (capture_device is not _UNSET and capture_device != self._active_capture_device)
+        play_changed = force_restart or (
+            playback_device is not _UNSET and playback_device != self._active_playback_device
+        )
+        if capture_device is not _UNSET:
             self._active_capture_device = capture_device
-        if playback_device is not None:
+        if playback_device is not _UNSET:
             self._active_playback_device = playback_device
         if cap_changed:
-            cap = self._capture_proc
-            self._capture_proc = None
-            await _terminate_process(cap)
+            await self.stop_capture()
         if play_changed:
             await self.flush_playback(terminate=True)
 
+    async def stop_capture(self) -> None:
+        """Terminate and reap any active capture subprocess synchronously."""
+        cap = self._capture_proc
+        self._capture_proc = None
+        await _terminate_process(cap)
+
     async def warm_up_playback(self) -> None:
-        """Pre-spawn persistent playback process and prime 80 ms silence so Bluetooth SCO is hot."""
+        """Pre-spawn persistent playback process and prime silence so Bluetooth HFP eSCO is hot & XRUN-free."""
         if self._closed or not self._use_persistent_playback:
             return
-        bytes_80ms = max(320, int(self.config.output_sample_rate * self.config.channels * 2 * 0.08))
+        bytes_per_sample = 2 * max(1, int(self.config.channels))
+        bytes_160ms = max(bytes_per_sample * 160, int(self.config.output_sample_rate * bytes_per_sample * 0.16))
+        bytes_160ms -= bytes_160ms % bytes_per_sample
         async with self._play_lock:
             await self._ensure_player()
             if self._play_queue.empty():
-                await self._play_queue.put(("pcm", self._flush_gen, b"\x00" * bytes_80ms))
+                await self._play_queue.put(("pcm", self._flush_gen, b"\x00" * bytes_160ms))
 
     async def capture_frames(self) -> AsyncIterator[bytes]:
         if self._closed:
@@ -561,23 +575,39 @@ class _SubprocessAudioIO(AudioIO):
         slice_bytes -= slice_bytes % bytes_per_sample
         silence_slice = b"\x00" * slice_bytes
         lead_sec = max(0.04, min(0.12, float(self.config.latency_ms) / 1000.0))
-        keepalive_sec = max(0.05, float(self.config.keepalive_interval_sec))
+        slice_sec = slice_bytes / bytes_per_sec
+        keepalive_sec = max(0.02, min(float(self.config.keepalive_interval_sec), slice_sec))
         next_write_mono = time.monotonic()
         applied_flush_gen = self._flush_gen
+
+        async def _reset_dead_proc(dead_proc: asyncio.subprocess.Process | None) -> None:
+            if dead_proc is not None:
+                await _terminate_process(dead_proc)
+                if self._play_proc is dead_proc:
+                    self._play_proc = None
 
         async def _emit_soft_cut() -> None:
             nonlocal proc, next_write_mono
             if proc is not None and proc.returncode is None and proc.stdin is not None:
                 try:
-                    ramp = make_fade_ramp_from_sample(self._last_output_sample, fade_ms=5.0, sample_rate=rate)
-                    await self._write_pcm(proc, ramp + silence_slice)
-                except (BrokenPipeError, ConnectionResetError):
-                    await _terminate_process(proc)
+                    now_c = time.monotonic()
+                    # Only emit fade-out ramp if stream is still continuous (not already underrun!)
+                    ramp = (
+                        make_fade_ramp_from_sample(self._last_output_sample, fade_ms=5.0, sample_rate=rate)
+                        if (self._in_speech_burst and self._last_output_sample != 0 and now_c <= next_write_mono + lead_sec)
+                        else b""
+                    )
+                    payload = ramp + silence_slice
+                    await self._write_pcm(proc, payload)
+                    next_write_mono = max(now_c, next_write_mono) + len(payload) / bytes_per_sec
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    await _reset_dead_proc(proc)
                     proc = None
-                    self._play_proc = None
+                    next_write_mono = time.monotonic()
+            else:
+                next_write_mono = time.monotonic()
             self._last_output_sample = 0
             self._in_speech_burst = False
-            next_write_mono = time.monotonic()
 
         try:
             while not self._closed and gen == self._generation:
@@ -588,24 +618,33 @@ class _SubprocessAudioIO(AudioIO):
 
                 try:
                     if self._use_persistent_playback and proc is not None and proc.returncode is None:
-                        item = await asyncio.wait_for(self._play_queue.get(), timeout=keepalive_sec)
+                        # Wake right before PipeWire's ring buffer runs dry (continuous 40 ms zero-XRUN fill!)
+                        now_q = time.monotonic()
+                        idle_wait = min(keepalive_sec, max(0.005, (next_write_mono - now_q) - lead_sec * 0.4))
+                        item = await asyncio.wait_for(self._play_queue.get(), timeout=idle_wait)
                     else:
                         item = await self._play_queue.get()
                 except asyncio.TimeoutError:
-                    # Keep persistent PipeWire playback stream warm so BT HFP SCO never suspends/pops
+                    # Continuous 40 ms silence keepalive prevents Bluetooth HFP SCO XRUNs & first-word clipping!
                     if proc is not None and proc.returncode is None and proc.stdin is not None:
                         try:
+                            now_k = time.monotonic()
                             tail = b""
                             if self._in_speech_burst and self._last_output_sample != 0:
-                                tail = make_fade_ramp_from_sample(self._last_output_sample, fade_ms=5.0, sample_rate=rate)
+                                if now_k <= next_write_mono + lead_sec:
+                                    tail = make_fade_ramp_from_sample(
+                                        self._last_output_sample, fade_ms=5.0, sample_rate=rate
+                                    )
                             self._last_output_sample = 0
                             self._in_speech_burst = False
-                            await self._write_pcm(proc, tail + silence_slice)
-                            next_write_mono = time.monotonic()
-                        except (BrokenPipeError, ConnectionResetError):
-                            await _terminate_process(proc)
+                            payload = tail + silence_slice
+                            await self._write_pcm(proc, payload)
+                            next_write_mono = max(next_write_mono, now_k) + len(payload) / bytes_per_sec
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            await _reset_dead_proc(proc)
                             proc = None
-                            self._play_proc = None
+                            self._last_output_sample = 0
+                            self._in_speech_burst = False
                     continue
 
                 try:
@@ -613,11 +652,17 @@ class _SubprocessAudioIO(AudioIO):
                         # End-of-drain sentinel (used for graceful farewell playback drain)
                         if proc is not None and proc.returncode is None and proc.stdin is not None:
                             if self._use_persistent_playback:
-                                if self._in_speech_burst and self._last_output_sample != 0:
+                                now_d = time.monotonic()
+                                if (
+                                    self._in_speech_burst
+                                    and self._last_output_sample != 0
+                                    and now_d <= next_write_mono + lead_sec
+                                ):
                                     ramp = make_fade_ramp_from_sample(
                                         self._last_output_sample, fade_ms=5.0, sample_rate=rate
                                     )
                                     await self._write_pcm(proc, ramp)
+                                    next_write_mono = max(next_write_mono, now_d) + len(ramp) / bytes_per_sec
                                 self._last_output_sample = 0
                                 self._in_speech_burst = False
                                 rem = max(0.0, next_write_mono - time.monotonic()) + lead_sec + 0.08
@@ -635,8 +680,9 @@ class _SubprocessAudioIO(AudioIO):
                                     await asyncio.wait_for(proc.wait(), timeout=5.0)
                                 except asyncio.TimeoutError:
                                     await _terminate_process(proc)
+                                if self._play_proc is proc:
+                                    self._play_proc = None
                                 proc = None
-                                self._play_proc = None
                         continue
 
                     kind, item_gen, chunk = item
@@ -655,6 +701,13 @@ class _SubprocessAudioIO(AudioIO):
                         applied_flush_gen = self._flush_gen
                         self._flush_event.clear()
                         await _emit_soft_cut()
+
+                    # Enforce strict s16 sample-frame alignment so odd-byte chunks never corrupt framing
+                    aligned_len = len(chunk) - (len(chunk) % bytes_per_sample)
+                    if aligned_len <= 0:
+                        continue
+                    if aligned_len != len(chunk):
+                        chunk = chunk[:aligned_len]
 
                     if proc is None or proc.returncode is not None:
                         proc = await self._spawn_play_proc()
@@ -676,9 +729,10 @@ class _SubprocessAudioIO(AudioIO):
                             if not is_pure_silence and not self._in_speech_burst:
                                 part = apply_fade_in_pcm16(part, fade_ms=3.0, sample_rate=rate)
                                 self._in_speech_burst = True
-                                now_m = time.monotonic()
-                                if next_write_mono < now_m:
-                                    next_write_mono = now_m
+                            now_m = time.monotonic()
+                            # Always clamp before advancing so pauses never trigger unpaced bursts (6a)
+                            if next_write_mono < now_m:
+                                next_write_mono = now_m
                             await self._write_pcm(proc, part)
                             self._last_output_sample = _last_pcm16_sample(part)
                             next_write_mono += len(part) / bytes_per_sec
@@ -690,10 +744,9 @@ class _SubprocessAudioIO(AudioIO):
                                     pass
                     else:
                         await self._write_pcm(proc, chunk)
-                except (BrokenPipeError, ConnectionResetError):
-                    await _terminate_process(proc)
+                except (BrokenPipeError, ConnectionResetError, OSError, AudioIOError):
+                    await _reset_dead_proc(proc)
                     proc = None
-                    self._play_proc = None
                     self._in_speech_burst = False
                     self._last_output_sample = 0
                 finally:
@@ -703,10 +756,9 @@ class _SubprocessAudioIO(AudioIO):
         finally:
             self._in_speech_burst = False
             self._last_output_sample = 0
-            if proc is not None:
-                await _terminate_process(proc)
-            if self._play_proc is proc:
-                self._play_proc = None
+            # Drain any remaining queued items on loop exit so `drain_playback()` never hangs (6c)
+            self._drain_queue_nowait()
+            await _reset_dead_proc(proc)
 
     async def play_chunk(self, pcm_24k: bytes) -> None:
         if not pcm_24k or self._closed:
@@ -726,6 +778,8 @@ class _SubprocessAudioIO(AudioIO):
 
         When `persistent_playback` is active and `terminate=False`, performs an in-place
         generation-tagged pop-free cosine fade-out + queue drop without killing `pw-play`.
+        When `terminate=True`, holds `_play_lock` through task cancellation & process reaping
+        so concurrent `play_chunk()` calls can never spawn overlapping `pw-play` processes.
         """
         async with self._play_lock:
             dropped = self._drain_queue_nowait()
@@ -752,14 +806,14 @@ class _SubprocessAudioIO(AudioIO):
             task = self._play_task
             self._play_task = None
 
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except BaseException:
-                pass
-        await _terminate_process(proc)
-        return dropped
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+            await _terminate_process(proc)
+            return dropped
 
     async def stop_playback(self) -> None:
         """Terminate any persistent playback subprocess (zero idle processes in SLEEP_KWS)."""
