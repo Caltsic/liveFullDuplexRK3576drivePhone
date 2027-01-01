@@ -369,7 +369,12 @@ class DualBrainOrchestrator:
         self.vision: PhoneScreenStreamer = (
             vision_streamer
             if vision_streamer is not None
-            else PhoneScreenStreamer(self.video_mux, config.vision, on_event=self._emit_ui)
+            else PhoneScreenStreamer(
+                self.video_mux,
+                config.vision,
+                on_event=self._emit_ui,
+                cancel_token_factory=self.phone.create_cancel_token,
+            )
         )
         self._event_listener = event_listener
         self._speech_rms_threshold = speech_rms_threshold
@@ -757,7 +762,8 @@ class DualBrainOrchestrator:
                                 continue
                             if pcm16_rms(frame) >= self._speech_rms_threshold:
                                 self._touch_activity()
-                                self.vision.notify_user_speech()
+                                if not self._model_speaking:
+                                    self.vision.notify_user_speech()
                             await transport.send_audio_pcm16(frame)
                             self.metrics["audio_bytes_sent"] += len(frame)
                 except asyncio.CancelledError:
@@ -880,6 +886,7 @@ class DualBrainOrchestrator:
             dropped = await self.audio.flush_playback()
             self._turn_saw_audio = False
             self._model_speaking = False
+            self._set_vision_speaking(False)
             self._awaiting_tool_followup = False
             self._saw_post_tool_content = False
             self._subturn_pending_seq = None
@@ -916,6 +923,7 @@ class DualBrainOrchestrator:
         if ev.kind == "audio":
             self._user_speaking_until = 0.0
             self._model_speaking = True
+            self._set_vision_speaking(True)
             if self._awaiting_tool_followup:
                 self._saw_post_tool_content = True
             if not self._turn_saw_audio:
@@ -964,6 +972,7 @@ class DualBrainOrchestrator:
             self._saw_post_tool_content = False
             self._subturn_pending_seq = None
             self._model_speaking = False
+            self._set_vision_speaking(False)
             self._turn_saw_audio = False
             self._user_speaking_until = 0.0
             self._input_transcript_chunks.clear()
@@ -1192,35 +1201,42 @@ class DualBrainOrchestrator:
             if not cmd:
                 return {"ok": False, "error": "empty_command"}, "WHEN_IDLE"
             prev_state = self._state
-            self._direct_actions_in_flight += 1
             tok = self.phone.create_cancel_token(f"fastpath:{cmd[:20]}")
             tok_key = call.call_id or tok.task_id
-            self._active_direct_tokens[tok_key] = tok
-            await self._set_state(AssistantState.EXECUTING_PHONE, reason=f"fastpath:{cmd}")
+            # Keep vision action gate held across post-action state/vision handoff so yielding
+            # `_set_state()` broadcasts never let `_adaptive_loop` fire a premature `active_stream`
+            # capture before `vision.pause()` or `notify_action_completed()` arms cooldown.
+            self._vision_begin_action()
             try:
-                res = await self.phone.execute_fastpath(cmd, cancel_token=tok)
-            except Exception as exc:
-                await self._set_state(prev_state, reason="fastpath_error")
-                return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, "WHEN_IDLE"
+                self._direct_actions_in_flight += 1
+                self._active_direct_tokens[tok_key] = tok
+                try:
+                    await self._set_state(AssistantState.EXECUTING_PHONE, reason=f"fastpath:{cmd}")
+                    res = await self.phone.execute_fastpath(cmd, cancel_token=tok)
+                except Exception as exc:
+                    await self._set_state(prev_state, reason="fastpath_error")
+                    return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, "WHEN_IDLE"
+                finally:
+                    self._active_direct_tokens.pop(tok_key, None)
+                    self._direct_actions_in_flight = max(0, self._direct_actions_in_flight - 1)
+
+                if res.get("need_confirm") and isinstance(res.get("confirmation"), dict):
+                    self.vision.pause()
+                    await self._set_state(AssistantState.NEED_CONFIRM, reason="fastpath_guard_blocked")
+                    await self._emit_ui("confirm_required", res["confirmation"])
+                    return res, "INTERRUPT"
+
+                await self._set_state(
+                    AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
+                    reason="fastpath_done",
+                )
+                if res.get("executed"):
+                    self.vision.notify_action_completed(f"fastpath:{cmd}")
+                if not res.get("matched"):
+                    res["hint"] = "No L0 quick-action matched; use direct phone_tap/phone_swipe/phone_open_app or delegate_deep_task."
+                return res, "WHEN_IDLE"
             finally:
-                self._active_direct_tokens.pop(tok_key, None)
-                self._direct_actions_in_flight = max(0, self._direct_actions_in_flight - 1)
-
-            if res.get("need_confirm") and isinstance(res.get("confirmation"), dict):
-                self.vision.pause()
-                await self._set_state(AssistantState.NEED_CONFIRM, reason="fastpath_guard_blocked")
-                await self._emit_ui("confirm_required", res["confirmation"])
-                return res, "INTERRUPT"
-
-            await self._set_state(
-                AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
-                reason="fastpath_done",
-            )
-            if res.get("executed"):
-                self.vision.notify_action_completed(f"fastpath:{cmd}")
-            if not res.get("matched"):
-                res["hint"] = "No L0 quick-action matched; use direct phone_tap/phone_swipe/phone_open_app or delegate_deep_task."
-            return res, "WHEN_IDLE"
+                self._vision_end_action()
 
         if name in ("delegate_deep_task", "phone_run_task"):
             goal = str(args.get("goal") or "").strip()
@@ -1241,6 +1257,21 @@ class DualBrainOrchestrator:
 
         return {"ok": False, "error": f"unknown_tool:{name}"}, "WHEN_IDLE"
 
+    def _set_vision_speaking(self, speaking: bool) -> None:
+        fn = getattr(self.vision, "set_model_speaking", None)
+        if callable(fn):
+            fn(speaking)
+
+    def _vision_begin_action(self) -> None:
+        fn = getattr(self.vision, "begin_action", None)
+        if callable(fn):
+            fn()
+
+    def _vision_end_action(self) -> None:
+        fn = getattr(self.vision, "end_action", None)
+        if callable(fn):
+            fn()
+
     async def _dispatch_direct_hand_eye_tool(
         self,
         name: str,
@@ -1250,57 +1281,74 @@ class DualBrainOrchestrator:
     ) -> tuple[dict[str, Any], str]:
         """Execute a direct `NON_BLOCKING` Live hand-eye action through `ActionGuard` + async Push-on-Change."""
         self.metrics["direct_tool_calls"] += 1
-        want_silent = bool(args.get("silent", False))
+        raw_silent = args.get("silent")
+        want_silent = bool(raw_silent) if raw_silent is not None else False
+        explicit_loud = raw_silent is False
+        spoke_already = bool(self._model_speaking or self._turn_saw_audio)
         prev_state = self._state
-        self._direct_actions_in_flight += 1
         tok = self.phone.create_cancel_token(f"direct:{name}")
         tok_key = call_id or tok.task_id
-        self._active_direct_tokens[tok_key] = tok
-        await self._set_state(AssistantState.EXECUTING_PHONE, reason=f"direct:{name}")
+        # Hold vision action gate until after `_set_state()`, `stale_refresh`, and `notify_action_completed()`
+        # so yielding UIEventBus broadcasts cannot wake `_adaptive_loop` prematurely before cooldown is armed.
+        self._vision_begin_action()
         try:
-            res = await self.phone.execute_direct_tool(name, args, cancel_token=tok)
-        except Exception as exc:
-            await self._set_state(prev_state, reason="direct_error")
-            return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, "WHEN_IDLE"
-        finally:
-            self._active_direct_tokens.pop(tok_key, None)
-            self._direct_actions_in_flight = max(0, self._direct_actions_in_flight - 1)
+            self._direct_actions_in_flight += 1
+            self._active_direct_tokens[tok_key] = tok
+            try:
+                await self._set_state(AssistantState.EXECUTING_PHONE, reason=f"direct:{name}")
+                res = await self.phone.execute_direct_tool(name, args, cancel_token=tok)
+            except Exception as exc:
+                await self._set_state(prev_state, reason="direct_error")
+                return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, "WHEN_IDLE"
+            finally:
+                self._active_direct_tokens.pop(tok_key, None)
+                self._direct_actions_in_flight = max(0, self._direct_actions_in_flight - 1)
 
-        if res.get("need_confirm") and isinstance(res.get("confirmation"), dict):
-            self.vision.pause()
-            await self._set_state(AssistantState.NEED_CONFIRM, reason=f"direct_guard_blocked:{name}")
-            await self._emit_ui("confirm_required", res["confirmation"])
-            conf = res["confirmation"]
-            res["instruction"] = (
-                f"该操作（{conf.get('action_summary')}）触发了安全防护，请立刻口头向用户说明风险并询问是否确认；"
-                f"仅在用户明确同意后调用 phone_confirm_action(decision='approve', confirm_token='{conf.get('confirm_token')}')。"
+            if res.get("need_confirm") and isinstance(res.get("confirmation"), dict):
+                self.vision.pause()
+                await self._set_state(AssistantState.NEED_CONFIRM, reason=f"direct_guard_blocked:{name}")
+                await self._emit_ui("confirm_required", res["confirmation"])
+                conf = res["confirmation"]
+                res["instruction"] = (
+                    f"该操作（{conf.get('action_summary')}）触发了安全防护，请立刻口头向用户说明风险并询问是否确认；"
+                    f"仅在用户明确同意后调用 phone_confirm_action(decision='approve', confirm_token='{conf.get('confirm_token')}')。"
+                )
+                return res, "INTERRUPT"
+
+            await self._set_state(
+                AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
+                reason=f"direct_done:{name}",
             )
-            return res, "INTERRUPT"
 
-        await self._set_state(
-            AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
-            reason=f"direct_done:{name}",
-        )
+            # Auto-heal StaleElementError / ElementNotFoundError by pushing a fresh SoM frame immediately
+            if res.get("needs_frame_refresh"):
+                if self.vision.is_running:
+                    pushed = await self.vision.push_now(force=True, annotate_som=True, reason=f"stale_refresh:{name}")
+                    res["refreshed_frame_pushed"] = pushed
+                return res, "WHEN_IDLE"
 
-        # Auto-heal StaleElementError / ElementNotFoundError by pushing a fresh SoM frame immediately
-        if res.get("needs_frame_refresh"):
-            if self.vision.is_running:
-                pushed = await self.vision.push_now(force=True, annotate_som=True, reason=f"stale_refresh:{name}")
-                res["refreshed_frame_pushed"] = pushed
+            if res.get("ok"):
+                raw_xy = res.get("tap_xy")
+                tap_xy = (
+                    (int(raw_xy[0]), int(raw_xy[1]))
+                    if isinstance(raw_xy, (list, tuple)) and len(raw_xy) == 2
+                    else None
+                )
+                # Non-blocking async Push-on-Change (+120ms tap / +420ms swipe) — never delays toolResponse!
+                self.vision.notify_action_completed(name, tap_xy=tap_xy)
+                # Avoid duplicate confirmation speech / self-over-swiping on pure scroll/key gestures when
+                # model already spoke during this turn, while preserving speak-then-inspect for tap/type_text
+                # and honoring explicit `silent=False`.
+                auto_silent = (
+                    not explicit_loud
+                    and (spoke_already or self._model_speaking or self._turn_saw_audio)
+                    and name in ("phone_swipe", "phone_key")
+                )
+                return res, ("SILENT" if (want_silent or auto_silent) else "WHEN_IDLE")
+
             return res, "WHEN_IDLE"
-
-        if res.get("ok"):
-            raw_xy = res.get("tap_xy")
-            tap_xy = (
-                (int(raw_xy[0]), int(raw_xy[1]))
-                if isinstance(raw_xy, (list, tuple)) and len(raw_xy) == 2
-                else None
-            )
-            # Non-blocking async Push-on-Change (+120ms tap / +420ms swipe) — never delays toolResponse!
-            self.vision.notify_action_completed(name, tap_xy=tap_xy)
-            return res, ("SILENT" if want_silent else "WHEN_IDLE")
-
-        return res, "WHEN_IDLE"
+        finally:
+            self._vision_end_action()
 
     async def _start_slow_brain_task(self, *, goal: str, complexity: str, call_id: str) -> dict[str, Any]:
         # Cancel any previous slow-brain background task before launching the new one
@@ -1572,6 +1620,7 @@ class DualBrainOrchestrator:
                     self._saw_post_tool_content = False
                     self._subturn_pending_seq = None
                     self._model_speaking = False
+                    self._set_vision_speaking(False)
                     self._turn_saw_audio = False
 
                     if self._state in (AssistantState.SPEAKING, AssistantState.THINKING):
@@ -1633,6 +1682,8 @@ class DualBrainOrchestrator:
         if not self._ending_session:
             self.vision.resume()
         self._model_speaking = False
+        self._turn_saw_audio = False
+        self._set_vision_speaking(False)
         await self._emit_ui("interrupted", {"reason": reason, "phone": phone_res, "dropped_audio_bytes": dropped})
         if self.is_session_active and not self._ending_session:
             await self._set_state(AssistantState.LISTENING, reason=f"interrupted:{reason}")
@@ -1864,6 +1915,8 @@ class DualBrainOrchestrator:
             self._saw_post_tool_content = False
             self._subturn_pending_seq = None
             self._model_speaking = False
+            self._turn_saw_audio = False
+            self._set_vision_speaking(False)
             self._direct_actions_in_flight = 0
             self._pending_bg_notices.clear()
             self._input_transcript_chunks.clear()

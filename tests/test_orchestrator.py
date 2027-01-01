@@ -1740,4 +1740,175 @@ def test_orchestrator_pr2_r1_regressions_aclosing_lock_free_bt_prep_and_device_r
         assert spawned_e2e["n"] == 1
         await orch_e2e.shutdown()
 
+        # QoS: Successful phone_swipe while model already spoke returns SILENT (no duplicate chatter!),
+        # and model audio start/turn_complete toggles vision.set_model_speaking cleanly!
+        tr_qos = FakeVoiceTransport()
+        vsrc_qos = _FakeVideoSource()
+        vcfg_qos = VisionConfig(enabled=True, idle_fps=0.0, active_fps=2.0, pause_active_while_speaking=True)
+        streamer_qos = PhoneScreenStreamer(VideoSourceMux(vsrc_qos), vcfg_qos)
+        orch_qos = DualBrainOrchestrator(
+            AppConfig(
+                live=LiveConfig(token="fake", idle_timeout_sec=60.0),
+                slow_brain=SlowBrainConfig(api_key="fake"),
+                audio=AudioConfig(backend="null", bt_auto_hfp=False),
+                vision=vcfg_qos,
+                ui_bus=UIBusConfig(enabled=False),
+            ),
+            transport_factory=lambda: tr_qos,
+            audio_io=NullAudioIO(),
+            vision_streamer=streamer_qos,
+            phone_bridge=PhoneBridge(controller=FakePhoneCtrl(), fastpath=FakeFastPath()),
+        )
+        await orch_qos.start()
+        await orch_qos.open_session(start_capture=False, start_vision=True)
+        # Model begins speaking -> vision speaking gate activates
+        tr_qos.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x02" * 40))
+        await asyncio.sleep(0.03)
+        assert streamer_qos._model_speaking is True
+        # Gesture called while speaking -> phone_swipe is SILENT, explicit silent=False & phone_tap stay WHEN_IDLE!
+        tr_qos.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_swipe_silent", name="phone_swipe", args={"direction": "down"}),),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert len(tr_qos.sent_tool_responses) >= 1
+        resp_item = tr_qos.sent_tool_responses[-1][0]
+        assert resp_item["id"] == "c_swipe_silent"
+        assert resp_item.get("scheduling") == "SILENT"
+
+        # MEDIUM-2a: Explicit silent=False on phone_swipe and speak-then-inspect phone_tap MUST stay WHEN_IDLE!
+        tr_qos.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(
+                    ToolCallItem(call_id="c_swipe_loud", name="phone_swipe", args={"direction": "up", "silent": False}),
+                ),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert tr_qos.sent_tool_responses[-1][0]["id"] == "c_swipe_loud"
+        assert tr_qos.sent_tool_responses[-1][0].get("scheduling") == "WHEN_IDLE"
+
+        tr_qos.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_tap_inspect", name="phone_tap", args={"ref": 1}),),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert tr_qos.sent_tool_responses[-1][0]["id"] == "c_tap_inspect"
+        assert tr_qos.sent_tool_responses[-1][0].get("scheduling") == "WHEN_IDLE"
+
+        # HIGH-2: interrupt_all() MUST clear vision._model_speaking and _turn_saw_audio!
+        assert streamer_qos._model_speaking is True
+        assert orch_qos._turn_saw_audio is True
+        await orch_qos.interrupt_all(reason="asr_barge_in_stop")
+        assert streamer_qos._model_speaking is False
+        assert orch_qos._turn_saw_audio is False
+        # Next turn's silent-start phone_swipe MUST NOT inherit stale _turn_saw_audio=True!
+        tr_qos.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_swipe_post_int", name="phone_swipe", args={"direction": "down"}),),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert tr_qos.sent_tool_responses[-1][0]["id"] == "c_swipe_post_int"
+        assert tr_qos.sent_tool_responses[-1][0].get("scheduling") == "WHEN_IDLE"
+
+        # MEDIUM-2b: phone_quick_action MUST invoke vision begin_action / end_action!
+        qa_actions = {"begin": 0, "end": 0}
+        orig_begin = streamer_qos.begin_action
+        orig_end = streamer_qos.end_action
+
+        def _spy_begin() -> None:
+            qa_actions["begin"] += 1
+            orig_begin()
+
+        def _spy_end() -> None:
+            qa_actions["end"] += 1
+            orig_end()
+
+        streamer_qos.begin_action = _spy_begin  # type: ignore[method-assign]
+        streamer_qos.end_action = _spy_end  # type: ignore[method-assign]
+        tr_qos.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_qa_vis", name="phone_quick_action", args={"command": "返回"}),),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert qa_actions["begin"] >= 1 and qa_actions["end"] >= 1
+
+        # turn_complete clears vision speaking gate
+        tr_qos.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x02" * 40))
+        await asyncio.sleep(0.03)
+        assert streamer_qos._model_speaking is True
+        tr_qos.push_event(VoiceEvent(kind="turn_complete"))
+        await asyncio.sleep(0.03)
+        assert streamer_qos._model_speaking is False
+        await orch_qos.shutdown()
+
+        # PR3-R2-M1: With a yielding UIEventBus client connected, _vision_end_action() MUST run AFTER
+        # _set_state() & notify_action_completed() so _adaptive_loop never fires premature active_stream!
+        class _YieldingUIClient:
+            async def send_obj(self, obj: dict[str, Any]) -> bool:
+                await asyncio.sleep(0.0)
+                return True
+
+            async def close(self) -> None:
+                return None
+
+        tr_coal = FakeVoiceTransport()
+        vsrc_coal = _FakeVideoSource()
+        vcfg_coal = VisionConfig(
+            enabled=True,
+            idle_fps=0.0,
+            active_fps=2.0,  # 0.5s interval -> 0.75*interval = 0.375s
+            active_burst_sec=3.0,
+            post_swipe_delay_sec=0.10,
+            post_action_cooldown_sec=0.80,
+            dedup_identical_frames=False,
+        )
+        push_reasons: list[str] = []
+        streamer_coal = PhoneScreenStreamer(VideoSourceMux(vsrc_coal), vcfg_coal)
+        orig_push_coal = streamer_coal.push_now
+
+        async def _spy_push_coal(*args: Any, **kwargs: Any) -> bool:
+            push_reasons.append(str(kwargs.get("reason", "")))
+            return await orig_push_coal(*args, **kwargs)
+
+        streamer_coal.push_now = _spy_push_coal  # type: ignore[method-assign]
+        orch_coal = DualBrainOrchestrator(
+            AppConfig(
+                live=LiveConfig(token="fake", idle_timeout_sec=60.0),
+                slow_brain=SlowBrainConfig(api_key="fake"),
+                audio=AudioConfig(backend="null", bt_auto_hfp=False),
+                vision=vcfg_coal,
+                ui_bus=UIBusConfig(enabled=False),
+            ),
+            transport_factory=lambda: tr_coal,
+            audio_io=NullAudioIO(),
+            vision_streamer=streamer_coal,
+            phone_bridge=PhoneBridge(controller=FakePhoneCtrl(), fastpath=FakeFastPath()),
+        )
+        orch_coal.ui_bus._clients.add(_YieldingUIClient())  # type: ignore[arg-type]
+        await orch_coal.start()
+        await orch_coal.open_session(start_capture=False, start_vision=True)
+        push_reasons.clear()
+        streamer_coal.notify_user_speech()
+        # Advance into the [0.75*interval, 1.0*interval] early-wake window (0.40s of 0.50s)
+        await asyncio.sleep(0.40)
+        tr_coal.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_coal_swipe", name="phone_swipe", args={"direction": "down"}),),
+            )
+        )
+        await asyncio.sleep(0.25)
+        assert push_reasons == ["post_action:phone_swipe"], f"premature active_stream leaked: {push_reasons}"
+        await orch_coal.shutdown()
+
     asyncio.run(_run())

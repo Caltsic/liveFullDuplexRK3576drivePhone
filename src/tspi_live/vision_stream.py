@@ -107,8 +107,8 @@ def render_som_and_click_echo(
     click_echo_xy: tuple[int, int] | None = None,
     font_size: int = 16,
     skip_container_area_ratio: float = 0.60,
-    jpeg_quality: int = 72,
-    max_jpeg_bytes: int = 98304,
+    jpeg_quality: int = 56,
+    max_jpeg_bytes: int = 53248,
     max_badges: int = 45,
 ) -> tuple[bytes, float, bool]:
     """Overlay leaf-only right-aligned `#ref` badges and localized faint click-echo ring onto JPEG.
@@ -217,10 +217,10 @@ def render_som_and_click_echo(
         return raw_jpeg_bytes, round((time.perf_counter() - t0) * 1000.0, 2), False
 
     out_bytes = b""
-    qualities = [q for q in (jpeg_quality, 58, 45, 34) if q <= jpeg_quality] or [jpeg_quality]
+    qualities = list(dict.fromkeys(q for q in (jpeg_quality, 46, 36) if q <= jpeg_quality)) or [jpeg_quality]
     for q in qualities:
         buf = io.BytesIO()
-        im.save(buf, format="JPEG", quality=q)
+        im.save(buf, format="JPEG", quality=q, subsampling=2, optimize=True)
         out_bytes = buf.getvalue()
         if max_jpeg_bytes <= 0 or len(out_bytes) <= max_jpeg_bytes:
             break
@@ -407,23 +407,32 @@ class PhoneScreenSource(VideoSource):
         if not raw_jpeg:
             return None
 
-        # Compute perceptual grid on clean raw frame BEFORE drawing click-echo/SoM overlays
-        luma_grid, raw_sha1 = compute_content_luma_grid(raw_jpeg)
-
         want_som = bool(annotate_som and self._config.enable_som_overlay and not fast_screenshot_only)
         eff_echo = click_echo_xy if self._config.enable_click_echo else None
-        out_jpeg, ov_ms, did_draw = render_som_and_click_echo(
-            raw_jpeg,
-            raw.get("elements") if want_som else None,
-            int(raw.get("orig_width") or raw.get("width") or 0),
-            int(raw.get("orig_height") or raw.get("height") or 0),
-            enable_som=want_som,
-            click_echo_xy=eff_echo,
-            font_size=self._config.som_font_size,
-            skip_container_area_ratio=self._config.skip_container_area_ratio,
-            jpeg_quality=self._config.jpeg_quality,
-            max_jpeg_bytes=self._config.max_jpeg_bytes,
-        )
+        elements = raw.get("elements") if want_som else None
+        orig_w = int(raw.get("orig_width") or raw.get("width") or 0)
+        orig_h = int(raw.get("orig_height") or raw.get("height") or 0)
+
+        def _process_frame_cpu() -> tuple[bytes | None, str, bytes, float, bool]:
+            # Compute perceptual grid on clean raw frame BEFORE drawing click-echo/SoM overlays.
+            # Runs inside a worker thread so Pillow decode/draw/encode (45-85ms on RK3576)
+            # NEVER freezes the asyncio event loop or starves PipeWire audio playback!
+            grid, sha1 = compute_content_luma_grid(raw_jpeg)
+            rendered, ov_ms_local, drew = render_som_and_click_echo(
+                raw_jpeg,
+                elements,
+                orig_w,
+                orig_h,
+                enable_som=want_som,
+                click_echo_xy=eff_echo,
+                font_size=self._config.som_font_size,
+                skip_container_area_ratio=self._config.skip_container_area_ratio,
+                jpeg_quality=self._config.jpeg_quality,
+                max_jpeg_bytes=self._config.max_jpeg_bytes,
+            )
+            return grid, sha1, rendered, ov_ms_local, drew
+
+        luma_grid, raw_sha1, out_jpeg, ov_ms, did_draw = await asyncio.to_thread(_process_frame_cpu)
         return VideoFrame(
             jpeg_bytes=out_jpeg,
             width=int(raw.get("width") or 0),
@@ -462,14 +471,20 @@ class PhoneScreenStreamer:
         config: VisionConfig | None = None,
         *,
         on_event: EventCallback | None = None,
+        cancel_token_factory: Callable[[str], Any] | None = None,
     ) -> None:
         self.mux = mux
         self.config = config or VisionConfig()
         self._on_event = on_event
+        self._cancel_token_factory = cancel_token_factory
 
         self._transport: VoiceTransport | None = None
         self._running = False
         self._paused = False
+        self._model_speaking = False
+        self._actions_in_flight = 0
+        self._active_capture_token: Any | None = None
+        self._post_action_cooldown_until: float = 0.0
         self._generation = 0
         self._send_lock = asyncio.Lock()
         self._wake_evt = asyncio.Event()
@@ -488,6 +503,8 @@ class PhoneScreenStreamer:
             "frames_deduped": 0,
             "frames_suppressed": 0,
             "frames_errors": 0,
+            "frames_deferred_speaking": 0,
+            "frames_preempted_by_action": 0,
             "last_capture_ms": 0.0,
             "last_overlay_ms": 0.0,
             "last_jpeg_bytes": 0,
@@ -517,6 +534,10 @@ class PhoneScreenStreamer:
         self._transport = transport
         self._running = True
         self._paused = False
+        self._model_speaking = False
+        self._actions_in_flight = 0
+        self._active_capture_token = None
+        self._post_action_cooldown_until = 0.0
         self._last_frame_hash = ""
         self._last_luma_grid = None
         self._last_window_key = None
@@ -542,6 +563,44 @@ class PhoneScreenStreamer:
     def resume(self) -> None:
         self._paused = False
         self._wake_evt.set()
+
+    def set_model_speaking(self, speaking: bool) -> None:
+        """Gate background `active_stream` frames while model is speaking to protect audio fluidity."""
+        flag = bool(speaking)
+        if flag == self._model_speaking:
+            return
+        self._model_speaking = flag
+        if not flag:
+            self._wake_evt.set()
+
+    def begin_action(self) -> None:
+        """Yield ADB / UI-tree capture immediately to an in-flight hand-eye gesture."""
+        self._actions_in_flight += 1
+        # Cancel any queued post_action push from a prior consecutive gesture so it never collides mid-action
+        post_task = self._post_action_task
+        self._post_action_task = None
+        if post_task is not None and not post_task.done():
+            post_task.cancel()
+        tok = self._active_capture_token
+        if tok is not None:
+            cancel_fn = getattr(tok, "cancel", None)
+            if callable(cancel_fn):
+                try:
+                    cancel_fn("preempted_by_direct_action")
+                except Exception:
+                    pass
+
+    def end_action(self) -> None:
+        self._actions_in_flight = max(0, self._actions_in_flight - 1)
+        if self._actions_in_flight == 0:
+            self._wake_evt.set()
+
+    def _should_gate_background_poll(self) -> bool:
+        if self._paused or self._actions_in_flight > 0:
+            return True
+        if self.config.pause_active_while_speaking and self._model_speaking:
+            return True
+        return False
 
     def notify_user_speech(self) -> None:
         """Elevate frame rate to `active_fps` for `active_burst_sec` while user is speaking."""
@@ -575,6 +634,13 @@ class PhoneScreenStreamer:
             else:
                 delay_sec = self.config.post_action_delay_sec
 
+        # Coalesce `active_stream` around scheduled `post_action` pushes to avoid back-to-back captures
+        cooldown = max(0.0, float(self.config.post_action_cooldown_sec))
+        self._post_action_cooldown_until = max(
+            self._post_action_cooldown_until,
+            time.monotonic() + float(delay_sec or 0.0) + cooldown,
+        )
+
         if self._post_action_task is not None and not self._post_action_task.done():
             self._post_action_task.cancel()
 
@@ -584,7 +650,7 @@ class PhoneScreenStreamer:
             try:
                 if delay_sec and delay_sec > 0:
                     await asyncio.sleep(delay_sec)
-                if not self._running or gen != self._generation or self._paused:
+                if not self._running or gen != self._generation or self._paused or self._actions_in_flight > 0:
                     return
                 await self.push_now(
                     force=True,
@@ -637,19 +703,50 @@ class PhoneScreenStreamer:
             transport = self._transport
             if transport is None or not transport.is_connected:
                 return False
+            is_bg_poll = reason in ("active_stream", "idle_keepalive")
+            is_post_action = reason.startswith("post_action:")
+            if is_bg_poll and self._should_gate_background_poll():
+                if self.config.pause_active_while_speaking and self._model_speaking:
+                    self.metrics["frames_deferred_speaking"] += 1
+                return False
+            if is_post_action and self._actions_in_flight > 0:
+                return False
+
+            cap_tok: Any | None = None
+            if (is_bg_poll or is_post_action) and self._cancel_token_factory is not None:
+                try:
+                    cap_tok = self._cancel_token_factory(f"vision:{reason}")
+                except Exception:
+                    cap_tok = None
+                self._active_capture_token = cap_tok
+
             try:
                 frame = await self.mux.capture_active(
                     annotate_som=annotate_som,
                     click_echo_xy=click_echo_xy,
                     fast_screenshot_only=fast_screenshot_only,
+                    cancel_token=cap_tok,
                 )
             except Exception as exc:
                 self._last_poll_mono = time.monotonic()
+                if (is_bg_poll or is_post_action) and (
+                    (cap_tok is not None and bool(getattr(cap_tok, "is_cancelled", False)))
+                    or type(exc).__name__ == "TaskCancelledError"
+                    or getattr(exc, "code", None) == "task_cancelled"
+                ):
+                    self.metrics["frames_preempted_by_action"] += 1
+                    return False
                 self.metrics["frames_errors"] += 1
                 await self._emit("vision_error", {"reason": reason, "error": str(exc)})
                 return False
+            finally:
+                if cap_tok is not None and self._active_capture_token is cap_tok:
+                    self._active_capture_token = None
 
             self._last_poll_mono = time.monotonic()
+            if cap_tok is not None and bool(getattr(cap_tok, "is_cancelled", False)):
+                self.metrics["frames_preempted_by_action"] += 1
+                return False
             if frame is None:
                 return False
 
@@ -672,8 +769,14 @@ class PhoneScreenStreamer:
                 self.metrics["frames_deduped"] += 1
                 return False
 
-            # Re-verify running, NOT paused (privacy gate!), generation, and transport after capture
+            # Re-verify running, NOT paused (privacy gate!), generation, audio/action QoS, and transport after capture
             if not self._running or self._paused or eff_gen != self._generation:
+                return False
+            if is_bg_poll and self._should_gate_background_poll():
+                if self.config.pause_active_while_speaking and self._model_speaking:
+                    self.metrics["frames_deferred_speaking"] += 1
+                return False
+            if is_post_action and self._actions_in_flight > 0:
                 return False
             transport = self._transport
             if transport is None or not transport.is_connected:
@@ -691,6 +794,12 @@ class PhoneScreenStreamer:
             self._last_window_key = (frame.screen_package, frame.screen_activity)
             self._last_sent_mono = time.monotonic()
             self._last_poll_mono = self._last_sent_mono
+            if reason.startswith("post_action:"):
+                cooldown = max(0.0, float(self.config.post_action_cooldown_sec))
+                self._post_action_cooldown_until = max(
+                    self._post_action_cooldown_until,
+                    self._last_sent_mono + cooldown,
+                )
 
             self.metrics["frames_sent"] += 1
             self.metrics["last_capture_ms"] = frame.capture_ms
@@ -716,7 +825,7 @@ class PhoneScreenStreamer:
         try:
             while self._running and gen == self._generation:
                 now = time.monotonic()
-                if self._paused:
+                if self._should_gate_background_poll():
                     self._wake_evt.clear()
                     await self._wake_evt.wait()
                     continue
@@ -724,16 +833,20 @@ class PhoneScreenStreamer:
                 if now < self._active_until:
                     interval = 1.0 / max(0.2, float(self.config.active_fps))
                     elapsed = now - self._last_poll_mono
-                    wait_sec = max(0.05, interval - elapsed)
+                    cooldown_rem = max(0.0, self._post_action_cooldown_until - now)
+                    wait_sec = max(0.05, interval - elapsed, cooldown_rem)
                     self._wake_evt.clear()
                     try:
                         await asyncio.wait_for(self._wake_evt.wait(), timeout=wait_sec)
-                        # Woken early (e.g. speech/activity); obey active_fps pacing strictly
-                        if (time.monotonic() - self._last_poll_mono) < interval * 0.75:
+                        # Woken early (e.g. speech/activity); obey active_fps & post_action cooldown strictly
+                        now2 = time.monotonic()
+                        if now2 < self._post_action_cooldown_until or (now2 - self._last_poll_mono) < interval * 0.75:
                             continue
                     except asyncio.TimeoutError:
                         pass
-                    if not self._running or gen != self._generation or self._paused:
+                    if not self._running or gen != self._generation or self._should_gate_background_poll():
+                        continue
+                    if time.monotonic() < self._post_action_cooldown_until:
                         continue
                     await self.push_now(
                         force=False,
@@ -756,7 +869,7 @@ class PhoneScreenStreamer:
                 try:
                     await asyncio.wait_for(self._wake_evt.wait(), timeout=idle_interval)
                 except asyncio.TimeoutError:
-                    if self._running and gen == self._generation and not self._paused:
+                    if self._running and gen == self._generation and not self._should_gate_background_poll():
                         await self.push_now(
                             force=False,
                             annotate_som=True,
@@ -769,6 +882,17 @@ class PhoneScreenStreamer:
     async def stop(self) -> None:
         self._running = False
         self._paused = False
+        self._model_speaking = False
+        self._actions_in_flight = 0
+        tok = self._active_capture_token
+        self._active_capture_token = None
+        if tok is not None:
+            cancel_fn = getattr(tok, "cancel", None)
+            if callable(cancel_fn):
+                try:
+                    cancel_fn("vision_stopped")
+                except Exception:
+                    pass
         self._generation += 1
         self._transport = None
         self._wake_evt.set()
@@ -779,7 +903,4 @@ class PhoneScreenStreamer:
             setattr(self, attr, None)
             if task is not None and task is not cur and not task.done():
                 task.cancel()
-                try:
-                    await task
-                except BaseException:
-                    pass
+                await asyncio.gather(task, return_exceptions=True)

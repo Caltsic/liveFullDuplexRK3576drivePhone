@@ -314,4 +314,113 @@ def test_phone_screen_streamer_pause_race_and_static_pacing_regressions() -> Non
         assert len(tr_pace.frames) == 1
         await streamer_pace.stop()
 
+        # QoS: Speaking pauses background active_stream (no mid-sentence WebSocket flood),
+        # while post_action still sends once and applies cooldown; begin_action preempts in-flight capture!
+        class _CancellableBridge(_FakePhoneBridgeForVision):
+            def __init__(self) -> None:
+                super().__init__()
+                self.captured_tokens: list[Any] = []
+                self.in_cap = asyncio.Event()
+                self.rel_cap = asyncio.Event()
+                self.block_next = False
+
+            async def capture_vision_frame(self, **kwargs: Any) -> dict[str, Any] | None:
+                tok = kwargs.get("cancel_token")
+                self.captured_tokens.append(tok)
+                if self.block_next:
+                    self.block_next = False
+                    self.in_cap.set()
+                    await self.rel_cap.wait()
+                return await super().capture_vision_frame(**kwargs)
+
+        class _Tok:
+            def __init__(self, name: str) -> None:
+                self.name = name
+                self.is_cancelled = False
+
+            def cancel(self, reason: str = "") -> None:
+                self.is_cancelled = True
+
+        bridge_qos = _CancellableBridge()
+        cfg_qos = VisionConfig(
+            enabled=True,
+            idle_fps=0.0,
+            active_fps=5.0,
+            active_burst_sec=2.0,
+            post_action_delay_sec=0.03,
+            post_action_cooldown_sec=0.6,
+            pause_active_while_speaking=True,
+            dedup_identical_frames=False,
+        )
+        streamer_qos = PhoneScreenStreamer(
+            VideoSourceMux(PhoneScreenSource(bridge_qos, cfg_qos)),
+            cfg_qos,
+            cancel_token_factory=lambda lbl: _Tok(lbl),
+        )
+        tr_qos = _FakeTransport()
+        await streamer_qos.start(tr_qos, push_initial=False)
+
+        # While model_speaking=True, active_stream MUST NOT push any frames!
+        streamer_qos.set_model_speaking(True)
+        streamer_qos.notify_user_speech()
+        await asyncio.sleep(0.28)
+        assert len(tr_qos.frames) == 0
+
+        # Explicit post_action still pushes once cleanly even during speaking, and starts cooldown
+        streamer_qos.notify_action_completed("phone_tap", tap_xy=(100, 200), delay_sec=0.02)
+        await asyncio.sleep(0.08)
+        assert len(tr_qos.frames) == 1
+
+        # begin_action() preempts in-flight active_stream capture token cleanly (no vision_error!)
+        streamer_qos.set_model_speaking(False)
+        bridge_qos.block_next = True
+        t_bg = asyncio.create_task(streamer_qos.push_now(force=True, reason="active_stream"))
+        await asyncio.wait_for(bridge_qos.in_cap.wait(), timeout=1.0)
+        streamer_qos.begin_action()
+        bridge_qos.rel_cap.set()
+        sent_bg = await t_bg
+        streamer_qos.end_action()
+        assert sent_bg is False
+        assert streamer_qos.metrics["frames_preempted_by_action"] >= 1
+        assert streamer_qos.metrics["frames_errors"] == 0
+
+        # MEDIUM-1: Consecutive begin_action() MUST cancel/gate Action 1's pending post_action_task!
+        calls_before_m1 = bridge_qos.calls
+        frames_before_m1 = len(tr_qos.frames)
+        streamer_qos.notify_action_completed("phone_tap", tap_xy=(50, 50), delay_sec=0.05)
+        await asyncio.sleep(0.015)
+        streamer_qos.begin_action()
+        await asyncio.sleep(0.08)
+        assert bridge_qos.calls == calls_before_m1
+        assert len(tr_qos.frames) == frames_before_m1
+        streamer_qos.end_action()
+        await streamer_qos.stop()
+
+        # LOW-1: render_som_and_click_echo with jpeg_quality=46 MUST NOT encode quality=46 twice!
+        if Image is not None:
+            seen_qualities: list[int] = []
+            orig_save = Image.Image.save
+
+            def _spy_save(self: Any, fp: Any, format: Any = None, **params: Any) -> Any:
+                if "quality" in params:
+                    seen_qualities.append(int(params["quality"]))
+                return orig_save(self, fp, format=format, **params)
+
+            raw_img = _make_jpeg((100, 120, 140))
+            Image.Image.save = _spy_save  # type: ignore[method-assign]
+            try:
+                render_som_and_click_echo(
+                    raw_img,
+                    elements=None,
+                    orig_width=270,
+                    orig_height=594,
+                    enable_som=False,
+                    click_echo_xy=(100, 200),
+                    jpeg_quality=46,
+                    max_jpeg_bytes=1,
+                )
+            finally:
+                Image.Image.save = orig_save  # type: ignore[method-assign]
+            assert seen_qualities == [46, 36]
+
     asyncio.run(_run())

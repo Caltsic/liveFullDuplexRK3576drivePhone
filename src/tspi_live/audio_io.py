@@ -431,6 +431,9 @@ class _SubprocessAudioIO(AudioIO):
         self._play_task: asyncio.Task[None] | None = None
         self._play_lock = asyncio.Lock()
         self._flush_event = asyncio.Event()
+        self._queue_activity_evt = asyncio.Event()
+        self._queued_pcm_bytes = 0
+        self._drain_waiters = 0
         self._flush_gen = 0
         self._in_speech_burst = False
         self._last_output_sample = 0
@@ -467,11 +470,16 @@ class _SubprocessAudioIO(AudioIO):
         while True:
             try:
                 item = self._play_queue.get_nowait()
-                if isinstance(item, tuple) and item[0] == "pcm":
+                if item is None:
+                    self._drain_waiters = max(0, self._drain_waiters - 1)
+                elif isinstance(item, tuple) and item[0] == "pcm":
                     dropped += len(item[2])
+                    self._queued_pcm_bytes = max(0, self._queued_pcm_bytes - len(item[2]))
                 self._play_queue.task_done()
             except asyncio.QueueEmpty:
                 break
+        self._queued_pcm_bytes = 0
+        self._drain_waiters = 0
         return dropped
 
     async def rebind_devices(
@@ -513,6 +521,8 @@ class _SubprocessAudioIO(AudioIO):
             await self._ensure_player()
             if self._play_queue.empty():
                 await self._play_queue.put(("pcm", self._flush_gen, b"\x00" * bytes_160ms))
+                self._queued_pcm_bytes += bytes_160ms
+                self._queue_activity_evt.set()
 
     async def capture_frames(self) -> AsyncIterator[bytes]:
         if self._closed:
@@ -580,12 +590,16 @@ class _SubprocessAudioIO(AudioIO):
         slice_bytes = max(bytes_per_sample * 160, int(round(bytes_per_sec * (slice_ms / 1000.0))))
         slice_bytes -= slice_bytes % bytes_per_sample
         silence_slice = b"\x00" * slice_bytes
-        lead_sec = max(0.04, min(0.12, float(self.config.latency_ms) / 1000.0))
+        lead_sec = max(0.04, min(0.16, float(self.config.latency_ms) / 1000.0))
         slice_sec = slice_bytes / bytes_per_sec
         keepalive_sec = max(0.02, min(float(self.config.keepalive_interval_sec), slice_sec))
         keepalive_bytes = max(bytes_per_sample * 160, int(round(bytes_per_sec * keepalive_sec)))
         keepalive_bytes -= keepalive_bytes % bytes_per_sample
         keepalive_silence = b"\x00" * keepalive_bytes
+        jitter_sec = max(0.0, min(0.40, float(self.config.jitter_buffer_ms) / 1000.0))
+        jitter_target_bytes = int(round(bytes_per_sec * jitter_sec))
+        jitter_target_bytes -= jitter_target_bytes % bytes_per_sample
+        jitter_max_wait_sec = min(0.45, jitter_sec + 0.04) if jitter_sec > 0.0 else 0.0
         next_write_mono = time.monotonic()
         applied_flush_gen = self._flush_gen
 
@@ -657,6 +671,11 @@ class _SubprocessAudioIO(AudioIO):
                             self._in_speech_burst = False
                     continue
 
+                if item is None:
+                    self._drain_waiters = max(0, self._drain_waiters - 1)
+                elif isinstance(item, tuple) and item[0] == "pcm":
+                    self._queued_pcm_bytes = max(0, self._queued_pcm_bytes - len(item[2]))
+
                 try:
                     if item is None:
                         # End-of-drain sentinel (used for graceful farewell playback drain)
@@ -726,11 +745,62 @@ class _SubprocessAudioIO(AudioIO):
                         next_write_mono = time.monotonic()
 
                     if self._use_persistent_playback:
-                        # Real-time paced 40 ms slices keep PipeWire pipe buffer tight (~40-80 ms),
-                        # enabling pop-free <60 ms barge-in flush without killing `pw-play`!
+                        is_pure_silence = not any(chunk)
+                        # Speech-onset jitter pre-buffer: build real lookahead headroom before starting
+                        # a new speech burst — even when Chunk 1 is already 120-240ms (real Gemini Live
+                        # server chunks are 5760-11520B) — while waking immediately on fast server bursts,
+                        # drain_playback(), or barge-in flush!
+                        if (
+                            not is_pure_silence
+                            and not self._in_speech_burst
+                            and jitter_target_bytes > 0
+                            and jitter_max_wait_sec > 0.0
+                        ):
+                            if len(chunk) < jitter_target_bytes:
+                                target_bytes = jitter_target_bytes
+                                wait_budget = jitter_max_wait_sec
+                            else:
+                                target_bytes = len(chunk) + jitter_target_bytes
+                                wait_budget = jitter_sec
+                            jitter_deadline = time.monotonic() + wait_budget
+                            while (
+                                (len(chunk) + self._queued_pcm_bytes) < target_bytes
+                                and self._drain_waiters == 0
+                                and not self._closed
+                                and gen == self._generation
+                            ):
+                                if item_gen < self._flush_gen:
+                                    break
+                                now_j = time.monotonic()
+                                rem_jitter = jitter_deadline - now_j
+                                if rem_jitter <= 0.002:
+                                    break
+                                rem_pipe = (next_write_mono - now_j) - lead_sec * 0.4
+                                if rem_pipe <= 0.004 and proc.returncode is None and proc.stdin is not None:
+                                    await self._write_pcm(proc, keepalive_silence)
+                                    next_write_mono = max(next_write_mono, now_j) + len(keepalive_silence) / bytes_per_sec
+                                    continue
+                                self._queue_activity_evt.clear()
+                                if (
+                                    (len(chunk) + self._queued_pcm_bytes) >= target_bytes
+                                    or self._drain_waiters > 0
+                                    or item_gen < self._flush_gen
+                                    or self._closed
+                                    or gen != self._generation
+                                ):
+                                    break
+                                wait_step = min(rem_jitter, max(0.005, rem_pipe))
+                                try:
+                                    await asyncio.wait_for(self._queue_activity_evt.wait(), timeout=wait_step)
+                                except asyncio.TimeoutError:
+                                    pass
+                            if item_gen < self._flush_gen or self._closed or gen != self._generation:
+                                continue
+
+                        # Real-time paced slices keep PipeWire ring buffer smoothly filled (~latency_ms)
+                        # while still allowing pop-free instant barge-in flush without killing `pw-play`!
                         offset = 0
                         chunk_len = len(chunk)
-                        is_pure_silence = not any(chunk)
                         while offset < chunk_len and not self._closed and gen == self._generation:
                             if item_gen < self._flush_gen:
                                 break
@@ -777,11 +847,17 @@ class _SubprocessAudioIO(AudioIO):
             await self._ensure_player()
             if self._play_queue.full():
                 try:
-                    self._play_queue.get_nowait()
+                    old = self._play_queue.get_nowait()
+                    if old is None:
+                        self._drain_waiters = max(0, self._drain_waiters - 1)
+                    elif isinstance(old, tuple) and old[0] == "pcm":
+                        self._queued_pcm_bytes = max(0, self._queued_pcm_bytes - len(old[2]))
                     self._play_queue.task_done()
                 except asyncio.QueueEmpty:
                     pass
             await self._play_queue.put(("pcm", self._flush_gen, pcm_24k))
+            self._queued_pcm_bytes += len(pcm_24k)
+            self._queue_activity_evt.set()
 
     async def flush_playback(self, *, terminate: bool = False) -> int:
         """Immediately stop ongoing playback and discard all queued PCM chunks.
@@ -794,6 +870,7 @@ class _SubprocessAudioIO(AudioIO):
         async with self._play_lock:
             dropped = self._drain_queue_nowait()
             self._flush_gen += 1
+            self._queue_activity_evt.set()
             if (
                 not terminate
                 and self._use_persistent_playback
@@ -838,6 +915,8 @@ class _SubprocessAudioIO(AudioIO):
                     return True
                 rem1 = max(0.01, deadline - time.monotonic())
                 await asyncio.wait_for(self._play_queue.put(None), timeout=rem1)
+                self._drain_waiters += 1
+                self._queue_activity_evt.set()
             rem2 = max(0.01, deadline - time.monotonic())
             await asyncio.wait_for(self._play_queue.join(), timeout=rem2)
             return True
@@ -875,6 +954,8 @@ class PipeWireAudioIO(_SubprocessAudioIO):
         ]
         if self.config.latency_ms > 0:
             argv.extend(["--latency", f"{self.config.latency_ms}ms"])
+        rq = max(0, min(15, int(self.config.resample_quality)))
+        argv.extend(["--quality", str(rq)])
         if detect_pw_cat_supports_raw("pw-record"):
             argv.append("--raw")
         if self._active_capture_device:
@@ -896,6 +977,8 @@ class PipeWireAudioIO(_SubprocessAudioIO):
         ]
         if self.config.latency_ms > 0:
             argv.extend(["--latency", f"{self.config.latency_ms}ms"])
+        rq = max(0, min(15, int(self.config.resample_quality)))
+        argv.extend(["--quality", str(rq)])
         if detect_pw_cat_supports_raw("pw-play"):
             argv.append("--raw")
         if self._active_playback_device:
