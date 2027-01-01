@@ -107,8 +107,8 @@ def render_som_and_click_echo(
     click_echo_xy: tuple[int, int] | None = None,
     font_size: int = 16,
     skip_container_area_ratio: float = 0.60,
-    jpeg_quality: int = 72,
-    max_jpeg_bytes: int = 98304,
+    jpeg_quality: int = 56,
+    max_jpeg_bytes: int = 53248,
     max_badges: int = 45,
 ) -> tuple[bytes, float, bool]:
     """Overlay leaf-only right-aligned `#ref` badges and localized faint click-echo ring onto JPEG.
@@ -217,7 +217,7 @@ def render_som_and_click_echo(
         return raw_jpeg_bytes, round((time.perf_counter() - t0) * 1000.0, 2), False
 
     out_bytes = b""
-    qualities = [q for q in (jpeg_quality, 46, 36) if q <= jpeg_quality] or [jpeg_quality]
+    qualities = list(dict.fromkeys(q for q in (jpeg_quality, 46, 36) if q <= jpeg_quality)) or [jpeg_quality]
     for q in qualities:
         buf = io.BytesIO()
         im.save(buf, format="JPEG", quality=q, subsampling=2, optimize=True)
@@ -576,6 +576,11 @@ class PhoneScreenStreamer:
     def begin_action(self) -> None:
         """Yield ADB / UI-tree capture immediately to an in-flight hand-eye gesture."""
         self._actions_in_flight += 1
+        # Cancel any queued post_action push from a prior consecutive gesture so it never collides mid-action
+        post_task = self._post_action_task
+        self._post_action_task = None
+        if post_task is not None and not post_task.done():
+            post_task.cancel()
         tok = self._active_capture_token
         if tok is not None:
             cancel_fn = getattr(tok, "cancel", None)
@@ -645,7 +650,7 @@ class PhoneScreenStreamer:
             try:
                 if delay_sec and delay_sec > 0:
                     await asyncio.sleep(delay_sec)
-                if not self._running or gen != self._generation or self._paused:
+                if not self._running or gen != self._generation or self._paused or self._actions_in_flight > 0:
                     return
                 await self.push_now(
                     force=True,
@@ -699,13 +704,16 @@ class PhoneScreenStreamer:
             if transport is None or not transport.is_connected:
                 return False
             is_bg_poll = reason in ("active_stream", "idle_keepalive")
+            is_post_action = reason.startswith("post_action:")
             if is_bg_poll and self._should_gate_background_poll():
                 if self.config.pause_active_while_speaking and self._model_speaking:
                     self.metrics["frames_deferred_speaking"] += 1
                 return False
+            if is_post_action and self._actions_in_flight > 0:
+                return False
 
             cap_tok: Any | None = None
-            if is_bg_poll and self._cancel_token_factory is not None:
+            if (is_bg_poll or is_post_action) and self._cancel_token_factory is not None:
                 try:
                     cap_tok = self._cancel_token_factory(f"vision:{reason}")
                 except Exception:
@@ -721,7 +729,7 @@ class PhoneScreenStreamer:
                 )
             except Exception as exc:
                 self._last_poll_mono = time.monotonic()
-                if is_bg_poll and (
+                if (is_bg_poll or is_post_action) and (
                     (cap_tok is not None and bool(getattr(cap_tok, "is_cancelled", False)))
                     or type(exc).__name__ == "TaskCancelledError"
                     or getattr(exc, "code", None) == "task_cancelled"
@@ -761,12 +769,14 @@ class PhoneScreenStreamer:
                 self.metrics["frames_deduped"] += 1
                 return False
 
-            # Re-verify running, NOT paused (privacy gate!), generation, audio QoS, and transport after capture
+            # Re-verify running, NOT paused (privacy gate!), generation, audio/action QoS, and transport after capture
             if not self._running or self._paused or eff_gen != self._generation:
                 return False
             if is_bg_poll and self._should_gate_background_poll():
                 if self.config.pause_active_while_speaking and self._model_speaking:
                     self.metrics["frames_deferred_speaking"] += 1
+                return False
+            if is_post_action and self._actions_in_flight > 0:
                 return False
             transport = self._transport
             if transport is None or not transport.is_connected:

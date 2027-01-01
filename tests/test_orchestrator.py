@@ -1765,7 +1765,7 @@ def test_orchestrator_pr2_r1_regressions_aclosing_lock_free_bt_prep_and_device_r
         tr_qos.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x02" * 40))
         await asyncio.sleep(0.03)
         assert streamer_qos._model_speaking is True
-        # Gesture called while speaking -> scheduling MUST be SILENT!
+        # Gesture called while speaking -> phone_swipe is SILENT, explicit silent=False & phone_tap stay WHEN_IDLE!
         tr_qos.push_event(
             VoiceEvent(
                 kind="tool_call",
@@ -1777,7 +1777,75 @@ def test_orchestrator_pr2_r1_regressions_aclosing_lock_free_bt_prep_and_device_r
         resp_item = tr_qos.sent_tool_responses[-1][0]
         assert resp_item["id"] == "c_swipe_silent"
         assert resp_item.get("scheduling") == "SILENT"
+
+        # MEDIUM-2a: Explicit silent=False on phone_swipe and speak-then-inspect phone_tap MUST stay WHEN_IDLE!
+        tr_qos.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(
+                    ToolCallItem(call_id="c_swipe_loud", name="phone_swipe", args={"direction": "up", "silent": False}),
+                ),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert tr_qos.sent_tool_responses[-1][0]["id"] == "c_swipe_loud"
+        assert tr_qos.sent_tool_responses[-1][0].get("scheduling") == "WHEN_IDLE"
+
+        tr_qos.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_tap_inspect", name="phone_tap", args={"ref": 1}),),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert tr_qos.sent_tool_responses[-1][0]["id"] == "c_tap_inspect"
+        assert tr_qos.sent_tool_responses[-1][0].get("scheduling") == "WHEN_IDLE"
+
+        # HIGH-2: interrupt_all() MUST clear vision._model_speaking and _turn_saw_audio!
+        assert streamer_qos._model_speaking is True
+        assert orch_qos._turn_saw_audio is True
+        await orch_qos.interrupt_all(reason="asr_barge_in_stop")
+        assert streamer_qos._model_speaking is False
+        assert orch_qos._turn_saw_audio is False
+        # Next turn's silent-start phone_swipe MUST NOT inherit stale _turn_saw_audio=True!
+        tr_qos.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_swipe_post_int", name="phone_swipe", args={"direction": "down"}),),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert tr_qos.sent_tool_responses[-1][0]["id"] == "c_swipe_post_int"
+        assert tr_qos.sent_tool_responses[-1][0].get("scheduling") == "WHEN_IDLE"
+
+        # MEDIUM-2b: phone_quick_action MUST invoke vision begin_action / end_action!
+        qa_actions = {"begin": 0, "end": 0}
+        orig_begin = streamer_qos.begin_action
+        orig_end = streamer_qos.end_action
+
+        def _spy_begin() -> None:
+            qa_actions["begin"] += 1
+            orig_begin()
+
+        def _spy_end() -> None:
+            qa_actions["end"] += 1
+            orig_end()
+
+        streamer_qos.begin_action = _spy_begin  # type: ignore[method-assign]
+        streamer_qos.end_action = _spy_end  # type: ignore[method-assign]
+        tr_qos.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_qa_vis", name="phone_quick_action", args={"command": "返回"}),),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert qa_actions["begin"] >= 1 and qa_actions["end"] >= 1
+
         # turn_complete clears vision speaking gate
+        tr_qos.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x02" * 40))
+        await asyncio.sleep(0.03)
+        assert streamer_qos._model_speaking is True
         tr_qos.push_event(VoiceEvent(kind="turn_complete"))
         await asyncio.sleep(0.03)
         assert streamer_qos._model_speaking is False

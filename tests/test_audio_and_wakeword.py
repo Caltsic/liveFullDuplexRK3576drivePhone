@@ -599,6 +599,36 @@ def test_audio_r1_regressions_lock_overlap_rebind_reset_pacing_alignment_and_raw
         await io_jb.flush_playback(terminate=False)
         await asyncio.sleep(0.04)
         assert not any(any(w) for w in jb_writes)
+
+        # HIGH-1: Real Gemini Live 120ms (5760B) chunks MUST still pre-buffer lookahead so +80ms WAN jitter
+        # (200ms gap between two 120ms chunks) causes ZERO mid-speech fade-out or silence cuts!
+        await asyncio.sleep(0.18)
+        jb_writes.clear()
+        c120 = generate_sine_pcm16(freq_hz=520.0, duration_sec=0.12, sample_rate=24000, amplitude=0.25)
+        assert len(c120) == 5760
+        await io_jb.play_chunk(c120)
+        await asyncio.sleep(0.04)
+        # Must still be pre-buffering (not started playing immediately with 0ms lookahead!)
+        assert not any(any(w) for w in jb_writes)
+        await asyncio.sleep(0.16)  # total 200ms gap (+80ms WAN jitter!)
+        await io_jb.play_chunk(c120)
+        assert await io_jb.drain_playback(timeout_sec=2.0) is True
+        speech_indices = [i for i, w in enumerate(jb_writes) if any(w)]
+        assert speech_indices
+        first_sp, last_sp = speech_indices[0], speech_indices[-1]
+        # Between first and last speech write (excluding trailing drain ramp), zero silence cuts!
+        mid_writes = jb_writes[first_sp : last_sp + 1]
+        mid_silences = [w for w in mid_writes if not any(w)]
+        assert mid_silences == [], f"mid-speech silence gap on 120ms+80ms jitter: {[len(w) for w in mid_writes]}"
+
+        # Barge-in during pre-buffer of a real 120ms chunk discards it with 0 non-zero bytes played!
+        await asyncio.sleep(0.18)
+        jb_writes.clear()
+        await io_jb.play_chunk(c120)
+        await asyncio.sleep(0.02)
+        await io_jb.flush_playback(terminate=False)
+        await asyncio.sleep(0.04)
+        assert not any(any(w) for w in jb_writes)
         await io_jb.close()
 
     asyncio.run(_run())

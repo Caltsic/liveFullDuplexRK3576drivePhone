@@ -383,6 +383,44 @@ def test_phone_screen_streamer_pause_race_and_static_pacing_regressions() -> Non
         assert sent_bg is False
         assert streamer_qos.metrics["frames_preempted_by_action"] >= 1
         assert streamer_qos.metrics["frames_errors"] == 0
+
+        # MEDIUM-1: Consecutive begin_action() MUST cancel/gate Action 1's pending post_action_task!
+        calls_before_m1 = bridge_qos.calls
+        frames_before_m1 = len(tr_qos.frames)
+        streamer_qos.notify_action_completed("phone_tap", tap_xy=(50, 50), delay_sec=0.05)
+        await asyncio.sleep(0.015)
+        streamer_qos.begin_action()
+        await asyncio.sleep(0.08)
+        assert bridge_qos.calls == calls_before_m1
+        assert len(tr_qos.frames) == frames_before_m1
+        streamer_qos.end_action()
         await streamer_qos.stop()
+
+        # LOW-1: render_som_and_click_echo with jpeg_quality=46 MUST NOT encode quality=46 twice!
+        if Image is not None:
+            seen_qualities: list[int] = []
+            orig_save = Image.Image.save
+
+            def _spy_save(self: Any, fp: Any, format: Any = None, **params: Any) -> Any:
+                if "quality" in params:
+                    seen_qualities.append(int(params["quality"]))
+                return orig_save(self, fp, format=format, **params)
+
+            raw_img = _make_jpeg((100, 120, 140))
+            Image.Image.save = _spy_save  # type: ignore[method-assign]
+            try:
+                render_som_and_click_echo(
+                    raw_img,
+                    elements=None,
+                    orig_width=270,
+                    orig_height=594,
+                    enable_som=False,
+                    click_echo_xy=(100, 200),
+                    jpeg_quality=46,
+                    max_jpeg_bytes=1,
+                )
+            finally:
+                Image.Image.save = orig_save  # type: ignore[method-assign]
+            assert seen_qualities == [46, 36]
 
     asyncio.run(_run())

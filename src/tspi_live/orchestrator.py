@@ -1202,6 +1202,7 @@ class DualBrainOrchestrator:
                 return {"ok": False, "error": "empty_command"}, "WHEN_IDLE"
             prev_state = self._state
             self._direct_actions_in_flight += 1
+            self._vision_begin_action()
             tok = self.phone.create_cancel_token(f"fastpath:{cmd[:20]}")
             tok_key = call.call_id or tok.task_id
             self._active_direct_tokens[tok_key] = tok
@@ -1214,6 +1215,7 @@ class DualBrainOrchestrator:
             finally:
                 self._active_direct_tokens.pop(tok_key, None)
                 self._direct_actions_in_flight = max(0, self._direct_actions_in_flight - 1)
+                self._vision_end_action()
 
             if res.get("need_confirm") and isinstance(res.get("confirmation"), dict):
                 self.vision.pause()
@@ -1274,7 +1276,9 @@ class DualBrainOrchestrator:
     ) -> tuple[dict[str, Any], str]:
         """Execute a direct `NON_BLOCKING` Live hand-eye action through `ActionGuard` + async Push-on-Change."""
         self.metrics["direct_tool_calls"] += 1
-        want_silent = bool(args.get("silent", False))
+        raw_silent = args.get("silent")
+        want_silent = bool(raw_silent) if raw_silent is not None else False
+        explicit_loud = raw_silent is False
         spoke_already = bool(self._model_speaking or self._turn_saw_audio)
         prev_state = self._state
         self._direct_actions_in_flight += 1
@@ -1325,10 +1329,13 @@ class DualBrainOrchestrator:
             )
             # Non-blocking async Push-on-Change (+120ms tap / +420ms swipe) — never delays toolResponse!
             self.vision.notify_action_completed(name, tap_xy=tap_xy)
-            # Avoid duplicate confirmation speech / self-over-swiping when model already spoke during gesture
+            # Avoid duplicate confirmation speech / self-over-swiping on pure scroll/key gestures when
+            # model already spoke during this turn, while preserving speak-then-inspect for tap/type_text
+            # and honoring explicit `silent=False`.
             auto_silent = (
-                (spoke_already or self._model_speaking or self._turn_saw_audio)
-                and name in ("phone_swipe", "phone_tap", "phone_key", "phone_type_text")
+                not explicit_loud
+                and (spoke_already or self._model_speaking or self._turn_saw_audio)
+                and name in ("phone_swipe", "phone_key")
             )
             return res, ("SILENT" if (want_silent or auto_silent) else "WHEN_IDLE")
 
@@ -1666,6 +1673,8 @@ class DualBrainOrchestrator:
         if not self._ending_session:
             self.vision.resume()
         self._model_speaking = False
+        self._turn_saw_audio = False
+        self._set_vision_speaking(False)
         await self._emit_ui("interrupted", {"reason": reason, "phone": phone_res, "dropped_audio_bytes": dropped})
         if self.is_session_active and not self._ending_session:
             await self._set_state(AssistantState.LISTENING, reason=f"interrupted:{reason}")
@@ -1897,6 +1906,8 @@ class DualBrainOrchestrator:
             self._saw_post_tool_content = False
             self._subturn_pending_seq = None
             self._model_speaking = False
+            self._turn_saw_audio = False
+            self._set_vision_speaking(False)
             self._direct_actions_in_flight = 0
             self._pending_bg_notices.clear()
             self._input_transcript_chunks.clear()
