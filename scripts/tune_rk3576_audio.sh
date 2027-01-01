@@ -37,7 +37,7 @@ restart_user_audio() {
         echo "[tspi-audio] Reloading user systemd & restarting pipewire + wireplumber..."
         systemctl --user daemon-reload || true
         systemctl --user restart pipewire wireplumber || true
-        sleep 0.6
+        sleep 1.2
     fi
 }
 
@@ -49,12 +49,15 @@ write_user_configs() {
 
     cat > "$PW_CLOCK_FILE" <<'EOF'
 # Managed by tspi-live (scripts/tune_rk3576_audio.sh)
-# Enable native 16 kHz / 24 kHz / 48 kHz PipeWire graph rates and disable
-# power-of-two quantum rounding so 16 kHz HFP mSBC runs at 15.0 ms (2x 7.5 ms mSBC frames;
-# 720 @ 48 kHz scales proportionally to 240 @ 16 kHz and 360 @ 24 kHz).
+# Enable native 16 kHz / 48 kHz PipeWire graph rates and disable power-of-two quantum
+# rounding so 16 kHz HFP mSBC runs at 15.0 ms (2x 7.5 ms mSBC frames; 720 @ 48 kHz
+# scales proportionally to 240 @ 16 kHz).
+# NOTE: Do NOT include 24000 here — RK3576 onboard ES8388 hardware PLL does not support
+# 24 kHz (ALSA rounds 24000 -> 22050 and faults the sink); keeping [16000 48000] gives
+# zero-resampling 16 kHz BT HFP / ES8388 and clean 2x integer 24k->48k ES8388 playback.
 context.properties = {
     default.clock.rate          = 48000
-    default.clock.allowed-rates = [ 16000 24000 48000 ]
+    default.clock.allowed-rates = [ 16000 48000 ]
     clock.power-of-two-quantum  = false
     default.clock.quantum       = 720
     default.clock.min-quantum   = 360

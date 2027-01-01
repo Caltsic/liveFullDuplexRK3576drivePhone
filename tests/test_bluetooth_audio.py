@@ -787,4 +787,88 @@ def test_bluetooth_pw_mon_r1_regressions_nested_ids_chatter_flapping_readline_er
         assert sr_procs[0].terminated is True
         assert mgr_sr.monitor_mode == "idle"
 
+        # 8) Stage-2 R2-3: Immediately exiting pw-mon MUST back off exponentially toward reconnect_interval_sec
+        #    (no 10 subprocess/sec respawn storm when PipeWire is stopped/unreachable!)
+        fast_spawns = {"n": 0}
+
+        async def _spawn_eof_immediately() -> Any:
+            fast_spawns["n"] += 1
+            p = _ScriptedProc()
+            p.stdout.push_eof()
+            return p
+
+        async def _empty_cmd(argv: Sequence[str], timeout_sec: float) -> tuple[int, str, str]:
+            return (0, "[]", "")
+
+        mgr_fast = BluetoothAudioManager(
+            target_mac="20:AF:1B:4D:42:DC",
+            reconnect_interval_sec=3.0,
+            fallback_poll_interval_sec=30.0,
+            event_debounce_sec=0.05,
+            use_event_monitor=True,
+            cmd_runner=_empty_cmd,
+            pw_mon_factory=_spawn_eof_immediately,
+        )
+        mgr_fast.start_monitor(on_reconnected=_post_reconn)
+        await asyncio.sleep(1.3)
+        await asyncio.wait_for(mgr_fast.stop_monitor(), timeout=1.0)
+        # Backoff schedule: t=0s (spawn 1 -> sleep 0.5s), t=0.5s (spawn 2 -> sleep 1.0s) -> <= 3 spawns in 1.3s
+        assert fast_spawns["n"] <= 3, f"Fast-exit respawn storm: {fast_spawns['n']} spawns in 1.3s"
+
+        # 9) Stage-2 R2-4: `removed:` on a tracked BlueZ ID inside the initial settle_until window MUST
+        #    still arm immediate disconnect/reconnect (NOT suppressed until 30s fallback poll!)
+        early_reconn = asyncio.Event()
+        early_state = {"connected": True, "hfp": True, "card_id": 91}
+
+        async def _spawn_early_remove() -> Any:
+            p = _ScriptedProc()
+            # Push real `removed:` immediately at t=0ms (well inside 250ms settle_until!)
+            p.stdout.push_lines("removed:\n\tid: 91\n")
+            return p
+
+        async def _early_cmd(argv: Sequence[str], timeout_sec: float) -> tuple[int, str, str]:
+            cmd = list(argv)
+            if cmd == ["pw-dump"]:
+                return (
+                    0,
+                    json.dumps(
+                        _sample_pw_dump(
+                            hfp_active=early_state["hfp"],
+                            connected=early_state["connected"],
+                            card_id=early_state["card_id"],
+                        )
+                    ),
+                    "",
+                )
+            if cmd[:2] == ["wpctl", "set-profile"]:
+                early_state["hfp"] = True
+                return (0, "", "")
+            if cmd[:2] == ["bluetoothctl", "connect"]:
+                early_state["connected"] = True
+                early_state["hfp"] = False
+                early_state["card_id"] = 333
+                return (0, "Connection successful\n", "")
+            return (0, "", "")
+
+        mgr_early = BluetoothAudioManager(
+            target_mac="20:AF:1B:4D:42:DC",
+            reconnect_interval_sec=3.0,
+            fallback_poll_interval_sec=30.0,
+            event_debounce_sec=0.05,
+            use_event_monitor=True,
+            cmd_runner=_early_cmd,
+            pw_mon_factory=_spawn_early_remove,
+        )
+        assert await mgr_early.ensure_hfp_duplex(set_default=False) is not None
+        early_state["connected"] = False
+        early_state["hfp"] = False
+
+        async def _on_early_reconn(d: BluetoothAudioDevice) -> None:
+            if d.card_id == 333:
+                early_reconn.set()
+
+        mgr_early.start_monitor(on_reconnected=_on_early_reconn)
+        await asyncio.wait_for(early_reconn.wait(), timeout=1.0)
+        await asyncio.wait_for(mgr_early.stop_monitor(), timeout=1.0)
+
     asyncio.run(_run())

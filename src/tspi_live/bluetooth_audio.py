@@ -686,6 +686,7 @@ class BluetoothAudioManager:
         healthy = self._last_device is not None and self._last_device.is_hfp_duplex_ready
         max_debounce_ceiling = max(1.0, self.event_debounce_sec * 4.0)
         max_line_buf_bytes = 262144
+        consecutive_fast_exits = 0
         while not self._stop_requested:
             proc: Any | None = None
             try:
@@ -750,23 +751,22 @@ class BluetoothAudioManager:
 
             try:
                 while not self._stop_requested:
-                    now = time.monotonic()
-                    if (pending_check_at is not None and now >= pending_check_at) or now >= next_fallback_at:
-                        pending_check_at = None
-                        pending_since_mono = None
-                        healthy = await self._monitor_check_once(
-                            state=state,
-                            tracked_ids=tracked_ids,
-                            on_reconnected=on_reconnected,
-                            on_disconnected=on_disconnected,
-                            on_error=on_error,
-                        )
-                        next_fallback_at = time.monotonic() + (
-                            self.fallback_poll_interval_sec if healthy else self.reconnect_interval_sec
-                        )
-                        continue
-
                     if not pending_lines:
+                        now = time.monotonic()
+                        if (pending_check_at is not None and now >= pending_check_at) or now >= next_fallback_at:
+                            pending_check_at = None
+                            pending_since_mono = None
+                            healthy = await self._monitor_check_once(
+                                state=state,
+                                tracked_ids=tracked_ids,
+                                on_reconnected=on_reconnected,
+                                on_disconnected=on_disconnected,
+                                on_error=on_error,
+                            )
+                            next_fallback_at = time.monotonic() + (
+                                self.fallback_poll_interval_sec if healthy else self.reconnect_interval_sec
+                            )
+                            continue
                         if eof_seen:
                             break
                         deadline = pending_check_at if pending_check_at is not None else next_fallback_at
@@ -833,10 +833,10 @@ class BluetoothAudioManager:
                         if id_match:
                             block_id = int(id_match.group(1))
                             if block_kind == "removed" and block_id in tracked_ids:
+                                # `pw-mon -N` only emits `added:` during initial graph dump, so a
+                                # `removed:` on a tracked BlueZ ID is ALWAYS a real disconnect.
                                 tracked_ids.discard(block_id)
-                                now_ev = time.monotonic()
-                                if now_ev >= settle_until:
-                                    _arm_pending(now_ev)
+                                _arm_pending(time.monotonic())
                             elif block_kind == "changed" and block_id in tracked_ids:
                                 now_ev = time.monotonic()
                                 if now_ev >= settle_until:
@@ -844,7 +844,7 @@ class BluetoothAudioManager:
                             continue
 
                     if any(marker in line for marker in _PW_MON_BLUEZ_MARKERS):
-                        if block_id is not None and block_id > 0:
+                        if block_kind != "removed" and block_id is not None and block_id > 0:
                             tracked_ids.add(block_id)
                         now_ev = time.monotonic()
                         if now_ev >= settle_until:
@@ -859,7 +859,16 @@ class BluetoothAudioManager:
             if self._stop_requested:
                 break
 
-            # `pw-mon` stream ended; run immediate check and short backoff before respawning
+            # `pw-mon` stream ended; apply exponential backoff on fast exits so a stopped/unreachable
+            # PipeWire daemon never causes a tight subprocess respawn storm.
+            uptime_sec = time.monotonic() - started_mono
+            if uptime_sec < 1.0:
+                consecutive_fast_exits += 1
+                backoff_sec = min(self.reconnect_interval_sec, 0.5 * (2 ** min(consecutive_fast_exits - 1, 4)))
+            else:
+                consecutive_fast_exits = 0
+                backoff_sec = min(0.5, self.reconnect_interval_sec)
+
             healthy = await self._monitor_check_once(
                 state=state,
                 tracked_ids=tracked_ids,
@@ -869,7 +878,7 @@ class BluetoothAudioManager:
             )
             if self._stop_requested:
                 break
-            await asyncio.sleep(min(0.5, self.reconnect_interval_sec))
+            await asyncio.sleep(backoff_sec)
 
 
 def probe_bluetooth_audio_sync() -> dict[str, Any]:

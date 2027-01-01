@@ -246,4 +246,48 @@ def test_ws_priority_lock_ordering_cancellation_and_offload_builder() -> None:
         assert received_texts[1] == '{"kind":"audio2"}'
         assert received_texts[2].startswith('{"kind":"video"')
 
+        # 3) RFC 6455 §5.5.1 regression: close() preempting queued HIGH/LOW writers MUST NOT emit
+        #    any DATA frames after OPCODE_CLOSE, and queued writers MUST raise TransportError!
+        server_frames: list[tuple[int, bytes]] = []
+
+        async def _close_race_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await _server_handshake(reader, writer)
+                while True:
+                    try:
+                        _, op, payload = await read_ws_frame(reader, require_masked=True)
+                    except (EOFError, TransportError, ConnectionError):
+                        break
+                    server_frames.append((op, payload))
+                    if op == OPCODE_CLOSE:
+                        writer.write(encode_ws_frame(OPCODE_CLOSE, struct.pack("!H", 1000), fin=True, masked=False))
+                        await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        srv_c, port_c = await _start_ws_test_server(_close_race_handler)
+        ws_c = AsyncWebSocketClient(f"ws://127.0.0.1:{port_c}/ws", ping_interval_sec=0.0)
+        try:
+            await ws_c.connect()
+            await ws_c._write_lock.acquire(PRIORITY_CONTROL)
+            t_hi = asyncio.create_task(ws_c.send_text_bytes(b"AUDIO_AFTER_CLOSE", priority=PRIORITY_HIGH))
+            t_lo = asyncio.create_task(ws_c.send_text_bytes(b"VIDEO_AFTER_CLOSE", priority=PRIORITY_LOW))
+            await asyncio.sleep(0.01)
+            t_cl = asyncio.create_task(ws_c.close(1000, "bye"))
+            await asyncio.sleep(0.01)
+            ws_c._write_lock.release()
+            res_hi, res_lo, res_cl = await asyncio.gather(t_hi, t_lo, t_cl, return_exceptions=True)
+            assert isinstance(res_hi, TransportError), f"Expected TransportError for queued audio, got {res_hi!r}"
+            assert isinstance(res_lo, TransportError), f"Expected TransportError for queued video, got {res_lo!r}"
+            assert res_cl is None
+            await asyncio.sleep(0.03)
+        finally:
+            await ws_c.abort()
+            srv_c.close()
+            await srv_c.wait_closed()
+
+        assert len(server_frames) == 1, f"Unexpected frames after OPCODE_CLOSE: {server_frames!r}"
+        assert server_frames[0][0] == OPCODE_CLOSE
+
     asyncio.run(_run())
