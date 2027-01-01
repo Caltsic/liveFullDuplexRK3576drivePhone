@@ -14,7 +14,14 @@ import urllib.request
 from dataclasses import replace
 from typing import Any
 
-from .audio_io import NullAudioIO, WavFileAudioIO, generate_sine_pcm16, write_pcm16_to_wav
+from .audio_io import (
+    NullAudioIO,
+    WavFileAudioIO,
+    detect_pw_cat_supports_raw,
+    generate_sine_pcm16,
+    write_pcm16_to_wav,
+)
+from .bluetooth_audio import normalize_mac, probe_bluetooth_audio_sync
 from .config import AppConfig, AudioConfig, PACKAGE_VERSION, UIBusConfig
 from .events import UIEvent
 from .orchestrator import DualBrainOrchestrator
@@ -82,7 +89,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     finally:
         bridge.close()
 
-    audio_bins = {b: shutil.which(b) is not None for b in ("pw-record", "pw-play", "arecord", "aplay", "wpctl", "bluetoothctl")}
+    audio_bins = {
+        b: shutil.which(b) is not None
+        for b in ("pw-record", "pw-play", "pw-dump", "arecord", "aplay", "wpctl", "bluetoothctl")
+    }
     report = {
         "version": PACKAGE_VERSION,
         "uid": uid,
@@ -94,6 +104,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "npu": probe_rk3576_npu(),
         "camera": PhoneBridge.probe_optional_camera(),
         "audio_tools": audio_bins,
+        "pw_cat_supports_raw": detect_pw_cat_supports_raw("pw-play"),
+        "bluetooth_audio": probe_bluetooth_audio_sync(),
     }
     print(_compact_json(report))
     ok = (
@@ -277,11 +289,27 @@ async def _run_slow_brain(args: argparse.Namespace) -> int:
 
 async def _run_daemon(args: argparse.Namespace) -> int:
     cfg = AppConfig.from_env(live_env_file=args.live_env, slow_env_file=args.slow_env)
-    audio_cfg = AudioConfig(
-        backend=args.audio_backend,
-        capture_device=args.capture_device,
-        playback_device=args.playback_device,
-    )
+    audio_cfg = cfg.audio
+    if args.audio_backend is not None:
+        audio_cfg = replace(audio_cfg, backend=args.audio_backend)
+    if args.capture_device is not None:
+        audio_cfg = replace(audio_cfg, capture_device=args.capture_device)
+    if args.playback_device is not None:
+        audio_cfg = replace(audio_cfg, playback_device=args.playback_device)
+    if args.bt_mac is not None:
+        norm_mac = normalize_mac(args.bt_mac)
+        if norm_mac is None:
+            raise ValueError(f"Invalid --bt-mac address: {args.bt_mac!r}")
+        audio_cfg = replace(audio_cfg, bt_device_mac=norm_mac)
+    if args.bt_name is not None:
+        audio_cfg = replace(audio_cfg, bt_name_hint=args.bt_name)
+    if args.bt_auto_hfp is not None:
+        audio_cfg = replace(audio_cfg, bt_auto_hfp=bool(args.bt_auto_hfp))
+    if args.latency_ms is not None:
+        audio_cfg = replace(audio_cfg, latency_ms=max(10, min(200, int(args.latency_ms))))
+    if args.persistent_playback is not None:
+        audio_cfg = replace(audio_cfg, persistent_playback=bool(args.persistent_playback))
+
     bus_cfg = UIBusConfig(
         enabled=True,
         unix_socket_path=args.ui_sock,
@@ -315,6 +343,11 @@ async def _run_daemon(args: argparse.Namespace) -> int:
             "confirm_required",
             "vision_frame",
             "vision_suppressed",
+            "bt_audio_ready",
+            "bt_audio_disconnected",
+            "bt_audio_reconnected",
+            "bt_audio_error",
+            "audio_capture_restarting",
             "session_resumed",
             "session_closed",
             "session_error",
@@ -325,7 +358,7 @@ async def _run_daemon(args: argparse.Namespace) -> int:
     await orch.start()
     try:
         if args.auto_wake:
-            await orch.open_session(start_capture=(args.audio_backend != "null"))
+            await orch.open_session(start_capture=(audio_cfg.backend != "null"))
         await stop_evt.wait()
         return 0
     finally:
@@ -373,9 +406,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_slow.add_argument("--complexity", choices=["normal", "complex"], default="normal")
 
     p_run = sub.add_parser("run", help="Run persistent full-duplex assistant daemon with Local UI Event Bus")
-    p_run.add_argument("--audio-backend", choices=["pipewire", "alsa", "null"], default="pipewire")
+    p_run.add_argument("--audio-backend", choices=["pipewire", "alsa", "null"], default=None)
     p_run.add_argument("--capture-device", default=None)
     p_run.add_argument("--playback-device", default=None)
+    p_run.add_argument("--bt-mac", default=None, help="Pin specific Bluetooth headset MAC (e.g. 20:AF:1B:4D:42:DC)")
+    p_run.add_argument("--bt-name", default=None, help="Substring filter for Bluetooth headset name")
+    p_run.add_argument("--no-bt-auto-hfp", dest="bt_auto_hfp", action="store_false", default=None, help="Disable auto-switching BT headset to HFP mSBC")
+    p_run.add_argument("--latency-ms", type=int, default=None, help="PipeWire audio stream latency in ms (default 40)")
+    p_run.add_argument("--no-persistent-playback", dest="persistent_playback", action="store_false", default=None, help="Disable keep-open playback stream")
     p_run.add_argument("--ui-sock", default=None, help="Unix socket path for Local UI Event Bus")
     p_run.add_argument("--ui-ws-port", type=int, default=0, help="Optional localhost WebSocket port for UI clients")
     p_run.add_argument("--idle-timeout", type=float, default=60.0)

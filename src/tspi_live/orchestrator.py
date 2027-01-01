@@ -15,11 +15,13 @@ Connects:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import time
 from typing import Any, Callable
 
 from .audio_io import AudioIO, create_audio_io, pcm16_rms
+from .bluetooth_audio import BluetoothAudioDevice, BluetoothAudioManager
 from .config import AppConfig
 from .events import AssistantState, PendingConfirmation, ToolCallItem, UIEvent, VoiceEvent
 from .exceptions import ConfirmationError
@@ -77,6 +79,7 @@ LIVE_VOICE_SYSTEM_INSTRUCTION = (
     "   - 打开应用/系统设置/直达链接：调用 `phone_open_app`；长列表找某一项调用 `phone_scroll_find`。\n"
     "   - 查电量/Wi-Fi/蓝牙/当前状态：调用 `phone_get_status(include_sysinfo=true)`。\n"
     "   - 连续快速微调（如连滑多下、连续调音量）不需要每次播报时，可传 `silent=true`。\n"
+    "   - 实时口头纠偏（Live Steering）：用户边看边说「往回滑一点 / 再往下 / 别点那个点上面那个 / 停一下看看这个」时，立刻按当前最新画面执行微调并只用半句话确认。\n"
     "2) 仅当需要后台无人值守的批量多页整理对比或复杂长表单流程时，调用 `delegate_deep_task` 交由后台专家异步执行，并简短告知用户正在处理。\n"
     "3) 用户说「停下/别动/取消/不要操作了」时，立刻调用 `phone_interrupt` 急停。\n"
     "4) 当任何操作触发安全防护返回 `need_confirm=true` 和 `confirm_token` 时，必须先口头向用户说明风险并征得明确同意，"
@@ -319,6 +322,7 @@ class DualBrainOrchestrator:
         *,
         transport_factory: Callable[[], VoiceTransport] | None = None,
         audio_io: AudioIO | None = None,
+        bt_audio: BluetoothAudioManager | None = None,
         wakeword: WakeWordDetector | None = None,
         phone_bridge: PhoneBridge | None = None,
         slow_brain: HeliumSlowBrain | None = None,
@@ -331,6 +335,17 @@ class DualBrainOrchestrator:
         self.config = config
         self._transport_factory = transport_factory or (lambda: GeminiLiveClient(config.live))
         self.audio: AudioIO = audio_io if audio_io is not None else create_audio_io(config.audio)
+        if bt_audio is not None:
+            self.bt_audio: BluetoothAudioManager | None = bt_audio
+        elif audio_io is None and config.audio.backend == "pipewire" and config.audio.bt_auto_hfp:
+            self.bt_audio = BluetoothAudioManager(
+                target_mac=config.audio.bt_device_mac,
+                name_hint=config.audio.bt_name_hint,
+                auto_reconnect=config.audio.bt_auto_reconnect,
+                reconnect_interval_sec=config.audio.bt_reconnect_interval_sec,
+            )
+        else:
+            self.bt_audio = None
         self.wakeword: WakeWordDetector = wakeword if wakeword is not None else ManualWakeWordDetector()
         self.phone: PhoneBridge = phone_bridge if phone_bridge is not None else PhoneBridge(
             serial=config.phone_serial,
@@ -376,6 +391,8 @@ class DualBrainOrchestrator:
         self._active_direct_tokens: dict[str, Any] = {}
 
         self._session_lock = asyncio.Lock()
+        self._open_lock = asyncio.Lock()
+        self._session_epoch: int = 0
         self._session_closed_evt = asyncio.Event()
         self._session_closed_evt.set()
         self._farewell_turn_done = asyncio.Event()
@@ -418,6 +435,9 @@ class DualBrainOrchestrator:
             "tool_calls": 0,
             "direct_tool_calls": 0,
             "barge_in_count": 0,
+            "bt_disconnects": 0,
+            "bt_reconnects": 0,
+            "audio_capture_restarts": 0,
             "farewell_completed": False,
             "last_close_reason": "",
             "input_transcripts": [],
@@ -487,72 +507,224 @@ class DualBrainOrchestrator:
         system_instruction: str | None = None,
     ) -> None:
         """Connect to the Live Voice frontend and enter full-duplex `LISTENING` state."""
-        async with self._session_lock:
-            if self._transport is not None and self._transport.is_connected:
+        if self._stop_requested:
+            return
+        # Serialize concurrent `open_session()` callers via `_open_lock` (kept separate from
+        # `_session_lock` so `close_session()` / `shutdown()` NEVER block on slow BT/WS Phase 1!).
+        async with self._open_lock:
+            if self._stop_requested:
                 return
-            self._loop = asyncio.get_running_loop()
-            self._ending_session = False
-            self._reconnecting = False
-            self._awaiting_tool_followup = False
-            self._saw_post_tool_content = False
-            self._model_speaking = False
-            self._subturn_pending_seq = None
-            self._direct_actions_in_flight = 0
-            self._tool_response_sent_mono = 0.0
-            self._farewell_turn_done.clear()
-            self._session_closed_evt.clear()
-            self._turn_sent_mono = None
-            self._turn_saw_audio = False
-            self._resumption_handle = None
-            self._input_transcript_chunks.clear()
-            self._pending_bg_notices.clear()
-            self._cancelled_call_ids.clear()
-            self._cancel_active_direct_tokens("new_session")
-            self._active_direct_tokens.clear()
-            self._clear_pending_confirmation()
-            self._user_speaking_until = 0.0
-            self.metrics["farewell_completed"] = False
+            async with self._session_lock:
+                if self._transport is not None and self._transport.is_connected:
+                    return
+                open_epoch = self._session_epoch
 
-            transport = self._transport_factory()
-            sys_prompt = (
-                system_instruction
-                if system_instruction is not None
-                else (self.config.live.system_instruction or LIVE_VOICE_SYSTEM_INSTRUCTION)
+            # Phase 1 (outside `_session_lock`): lock BT HFP mSBC & pre-warm eSCO playback BEFORE
+            # connecting Live WebSocket so (a) shutdown/close is never blocked up to 11s on BT connect,
+            # (b) audio streams bind before `_recv_task` can produce audio, and (c) eSCO ~600ms warm-up
+            # overlaps with WebSocket handshake so the very first syllable is never clipped!
+            bt_dev: BluetoothAudioDevice | None = None
+            warmed_playback = False
+            session_activated = False
+            stale_transport: VoiceTransport | None = None
+            try:
+                if start_capture:
+                    bt_dev = await self._prepare_bluetooth_hfp_audio(start_monitor=False)
+                    if self._stop_requested or self._session_epoch != open_epoch or self.is_session_active:
+                        return
+                    # Mark before awaiting so cancellation mid-warm_up_playback still cleans up `pw-play`
+                    warmed_playback = True
+                    await self.audio.warm_up_playback()
+                    if self._stop_requested or self._session_epoch != open_epoch or self.is_session_active:
+                        return
+
+                transport = self._transport_factory()
+                # Track `transport` for cleanup immediately so cancellation or error before Phase 2
+                # activation (including while waiting for `_session_lock`) never leaks an open socket.
+                stale_transport = transport
+                sys_prompt = (
+                    system_instruction
+                    if system_instruction is not None
+                    else (self.config.live.system_instruction or LIVE_VOICE_SYSTEM_INSTRUCTION)
+                )
+                tools = build_fast_brain_tool_declarations(
+                    include_camera=self.config.enable_camera,
+                    non_blocking=self.config.live.enable_non_blocking_tools,
+                )
+                eff_vision = self.config.vision.enabled if start_vision is None else bool(start_vision)
+
+                await transport.connect(system_instruction=sys_prompt, tool_declarations=tools)
+
+                async with self._session_lock:
+                    if (
+                        self._stop_requested
+                        or self._session_epoch != open_epoch
+                        or (self._transport is not None and self._transport.is_connected)
+                    ):
+                        pass
+                    else:
+                        try:
+                            self._loop = asyncio.get_running_loop()
+                            self._ending_session = False
+                            self._reconnecting = False
+                            self._awaiting_tool_followup = False
+                            self._saw_post_tool_content = False
+                            self._model_speaking = False
+                            self._subturn_pending_seq = None
+                            self._direct_actions_in_flight = 0
+                            self._tool_response_sent_mono = 0.0
+                            self._farewell_turn_done.clear()
+                            self._session_closed_evt.clear()
+                            self._turn_sent_mono = None
+                            self._turn_saw_audio = False
+                            self._resumption_handle = None
+                            self._input_transcript_chunks.clear()
+                            self._pending_bg_notices.clear()
+                            self._cancelled_call_ids.clear()
+                            self._cancel_active_direct_tokens("new_session")
+                            self._active_direct_tokens.clear()
+                            self._clear_pending_confirmation()
+                            self._user_speaking_until = 0.0
+                            self.metrics["farewell_completed"] = False
+
+                            self._active_sys_prompt = sys_prompt
+                            self._active_tools = tools
+                            self._session_start_capture = bool(start_capture)
+                            self._session_start_vision = eff_vision
+
+                            self._transport = transport
+                            self.metrics["sessions_started"] += 1
+                            self._touch_activity()
+
+                            await self._set_state(AssistantState.LISTENING, reason=f"connected:{transport.active_model}")
+                            await self._emit_ui(
+                                "session_started",
+                                {
+                                    "model": transport.active_model,
+                                    "setup_elapsed_ms": getattr(transport, "setup_elapsed_ms", None),
+                                    "vision_enabled": eff_vision,
+                                    "non_blocking": transport.non_blocking_supported,
+                                },
+                            )
+
+                            self._recv_task = asyncio.create_task(self._recv_loop(transport), name="tspi-live-recv")
+                            if self.config.live.idle_timeout_sec > 0:
+                                self._watchdog_task = asyncio.create_task(
+                                    self._idle_watchdog_loop(), name="tspi-live-idle"
+                                )
+                            if eff_vision:
+                                await self.vision.start(transport, push_initial=True)
+                            if start_capture:
+                                if self.bt_audio is not None and (
+                                    bt_dev is not None or self.bt_audio.target_mac or self.bt_audio.name_hint
+                                ):
+                                    self.bt_audio.start_monitor(
+                                        on_reconnected=self._on_bt_audio_reconnected,
+                                        on_disconnected=self._on_bt_audio_disconnected,
+                                        on_error=self._on_bt_audio_error,
+                                    )
+                                self._capture_task = asyncio.create_task(
+                                    self._capture_loop(transport), name="tspi-live-capture"
+                                )
+                            session_activated = True
+                            stale_transport = None
+                        except BaseException:
+                            to_cancel = [
+                                t
+                                for t in (self._capture_task, self._watchdog_task, self._recv_task)
+                                if t is not None and not t.done()
+                            ]
+                            for t in to_cancel:
+                                t.cancel()
+                            if to_cancel:
+                                await asyncio.gather(*to_cancel, return_exceptions=True)
+                            self._capture_task = None
+                            self._watchdog_task = None
+                            self._recv_task = None
+                            with contextlib.suppress(Exception):
+                                await self.audio.stop_capture()
+                            with contextlib.suppress(Exception):
+                                await self.vision.stop()
+                            if self.bt_audio is not None:
+                                with contextlib.suppress(Exception):
+                                    await self.bt_audio.stop_monitor()
+                            if self._transport is transport:
+                                self._transport = None
+                            self._session_closed_evt.set()
+                            stale_transport = transport
+                            with contextlib.suppress(Exception):
+                                await self._set_state(AssistantState.SLEEP_KWS, reason="open_session_failed")
+                            raise
+            finally:
+                if stale_transport is not None:
+                    with contextlib.suppress(Exception):
+                        await stale_transport.close()
+                if warmed_playback and not session_activated and not self.is_session_active:
+                    with contextlib.suppress(Exception):
+                        await self.audio.stop_playback()
+
+    async def _prepare_bluetooth_hfp_audio(self, *, start_monitor: bool = True) -> BluetoothAudioDevice | None:
+        """Auto-lock connected Bluetooth headset to HFP mSBC full-duplex (or revert to configured defaults)."""
+        if self.bt_audio is None:
+            return None
+        try:
+            dev = await self.bt_audio.ensure_hfp_duplex(set_default=True, reconnect_if_missing=True)
+        except Exception as exc:
+            await self._emit_ui("bt_audio_error", {"error": str(exc)})
+            return None
+        if dev is not None and dev.is_hfp_duplex_ready:
+            await self.audio.rebind_devices(
+                capture_device=(
+                    self.config.audio.capture_device
+                    if self.config.audio.capture_device is not None
+                    else dev.source_name
+                ),
+                playback_device=(
+                    self.config.audio.playback_device
+                    if self.config.audio.playback_device is not None
+                    else dev.sink_name
+                ),
             )
-            tools = build_fast_brain_tool_declarations(
-                include_camera=self.config.enable_camera,
-                non_blocking=self.config.live.enable_non_blocking_tools,
+            await self._emit_ui("bt_audio_ready", dev.as_dict())
+        else:
+            # Revert any previously bound BT node names back to configured defaults (Defect #7)
+            await self.audio.rebind_devices(
+                capture_device=self.config.audio.capture_device,
+                playback_device=self.config.audio.playback_device,
             )
-            self._active_sys_prompt = sys_prompt
-            self._active_tools = tools
-            self._session_start_capture = bool(start_capture)
-            eff_vision = self.config.vision.enabled if start_vision is None else bool(start_vision)
-            self._session_start_vision = eff_vision
-
-            await transport.connect(system_instruction=sys_prompt, tool_declarations=tools)
-
-            self._transport = transport
-            self.metrics["sessions_started"] += 1
-            self._touch_activity()
-
-            await self._set_state(AssistantState.LISTENING, reason=f"connected:{transport.active_model}")
-            await self._emit_ui(
-                "session_started",
-                {
-                    "model": transport.active_model,
-                    "setup_elapsed_ms": getattr(transport, "setup_elapsed_ms", None),
-                    "vision_enabled": eff_vision,
-                    "non_blocking": transport.non_blocking_supported,
-                },
+        if start_monitor and (dev is not None or self.bt_audio.target_mac or self.bt_audio.name_hint):
+            self.bt_audio.start_monitor(
+                on_reconnected=self._on_bt_audio_reconnected,
+                on_disconnected=self._on_bt_audio_disconnected,
+                on_error=self._on_bt_audio_error,
             )
+        return dev
 
-            self._recv_task = asyncio.create_task(self._recv_loop(transport), name="tspi-live-recv")
-            if self.config.live.idle_timeout_sec > 0:
-                self._watchdog_task = asyncio.create_task(self._idle_watchdog_loop(), name="tspi-live-idle")
-            if eff_vision:
-                await self.vision.start(transport, push_initial=True)
-            if start_capture:
-                self._capture_task = asyncio.create_task(self._capture_loop(transport), name="tspi-live-capture")
+    async def _on_bt_audio_error(self, exc: Exception) -> None:
+        await self._emit_ui("bt_audio_error", {"error": str(exc)})
+
+    async def _on_bt_audio_disconnected(self, mac: str) -> None:
+        self.metrics["bt_disconnects"] += 1
+        await self._emit_ui("bt_audio_disconnected", {"mac": mac})
+
+    async def _on_bt_audio_reconnected(self, dev: BluetoothAudioDevice) -> None:
+        self.metrics["bt_reconnects"] += 1
+        await self._emit_ui("bt_audio_reconnected", dev.as_dict())
+        if (self.is_session_active or self._reconnecting) and not self._ending_session and not self._stop_requested:
+            await self.audio.rebind_devices(
+                capture_device=(
+                    self.config.audio.capture_device
+                    if self.config.audio.capture_device is not None
+                    else dev.source_name
+                ),
+                playback_device=(
+                    self.config.audio.playback_device
+                    if self.config.audio.playback_device is not None
+                    else dev.sink_name
+                ),
+                force_restart=True,
+            )
+            await self.audio.warm_up_playback()
 
     async def send_text(self, text: str) -> None:
         """Send a user text utterance into the active Live session."""
@@ -569,26 +741,54 @@ class DualBrainOrchestrator:
         await self._transport.send_text_turn(text, role="user", end_of_turn=True)
 
     async def _capture_loop(self, transport: VoiceTransport) -> None:
+        backoff = 0.35
         try:
-            async for frame in self.audio.capture_frames():
-                if self._stop_requested or self._transport is not transport:
+            while not self._stop_requested and self._transport is transport and transport.is_connected:
+                saw_frame = False
+                try:
+                    async with contextlib.aclosing(self.audio.capture_frames()) as frames:
+                        async for frame in frames:
+                            saw_frame = True
+                            backoff = 0.35
+                            if self._stop_requested or self._transport is not transport:
+                                break
+                            if self._ending_session:
+                                # Stop sending mic audio during farewell so room noise cannot interrupt goodbye
+                                continue
+                            if pcm16_rms(frame) >= self._speech_rms_threshold:
+                                self._touch_activity()
+                                self.vision.notify_user_speech()
+                            await transport.send_audio_pcm16(frame)
+                            self.metrics["audio_bytes_sent"] += len(frame)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await self._emit_ui("audio_error", {"error": str(exc)})
+                    if not self.audio.is_live_stream or "not found" in str(exc).lower():
+                        break
+
+                if not self.audio.is_live_stream:
+                    # Finite source (e.g. WavFileAudioIO EOF): notify end of audio turn and exit
+                    if not self._ending_session and self._transport is transport and transport.is_connected:
+                        self._turn_sent_mono = time.perf_counter()
+                        self._turn_saw_audio = False
+                        await transport.send_audio_stream_end()
                     break
-                if self._ending_session:
-                    # Stop sending mic audio during farewell so room noise cannot interrupt goodbye
-                    continue
-                if pcm16_rms(frame) >= self._speech_rms_threshold:
-                    self._touch_activity()
-                    self.vision.notify_user_speech()
-                await transport.send_audio_pcm16(frame)
-                self.metrics["audio_bytes_sent"] += len(frame)
-            if not self._ending_session and self._transport is transport and transport.is_connected:
-                self._turn_sent_mono = time.perf_counter()
-                self._turn_saw_audio = False
-                await transport.send_audio_stream_end()
+
+                if self._stop_requested or self._ending_session or self._transport is not transport or not transport.is_connected:
+                    break
+
+                # Live hardware mic stream ended unexpectedly (e.g. BT headset disconnect/rebind):
+                # keep Live session alive and retry capture with bounded backoff.
+                self.metrics["audio_capture_restarts"] += 1
+                await self._emit_ui(
+                    "audio_capture_restarting",
+                    {"backoff_sec": round(backoff, 2), "had_frames": saw_frame},
+                )
+                await asyncio.sleep(backoff)
+                backoff = min(2.0, backoff * 1.5)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
-            await self._emit_ui("audio_error", {"error": str(exc)})
 
     async def _recv_loop(self, transport: VoiceTransport) -> None:
         try:
@@ -1108,10 +1308,7 @@ class DualBrainOrchestrator:
             self.phone.interrupt(reason=f"preempted_by:{goal[:24]}")
             if self._slow_bg_task is not None:
                 self._slow_bg_task.cancel()
-                try:
-                    await self._slow_bg_task
-                except BaseException:
-                    pass
+                await asyncio.gather(self._slow_bg_task, return_exceptions=True)
 
         tok = self.phone.tasks.begin_task(f"slow:{goal[:32]}", preempt_current=True)
         self._slow_bg_call_id = call_id
@@ -1350,19 +1547,18 @@ class DualBrainOrchestrator:
                     old_recv = self._recv_task
                     old_cap = self._capture_task
                     was_speaking = self._model_speaking or self._state == AssistantState.SPEAKING
-                    self._transport = new_transport
-                    self.vision.rebind_transport(new_transport)
 
-                    # Cancel & await old capture/recv BEFORE starting new capture subprocess to avoid
-                    # overlapping `arecord`/`pw-record` handles (H5).
+                    # Cancel & await old capture/recv BEFORE swapping transport & spawning new capture
+                    # so `contextlib.aclosing` finishes reaping `pw-record` synchronously (H5 / R1-#1).
                     cur = asyncio.current_task()
                     for task in (old_cap, old_recv):
                         if task is not None and task is not cur and not task.done():
                             task.cancel()
-                            try:
-                                await task
-                            except BaseException:
-                                pass
+                            await asyncio.gather(task, return_exceptions=True)
+                    await self.audio.stop_capture()
+
+                    self._transport = new_transport
+                    self.vision.rebind_transport(new_transport)
                     try:
                         await old_transport.close()
                     except Exception:
@@ -1659,6 +1855,7 @@ class DualBrainOrchestrator:
 
     async def _finalize_session_teardown(self, *, reason: str) -> None:
         async with self._session_lock:
+            self._session_epoch += 1
             transport = self._transport
             self._transport = None
             self._ending_session = False
@@ -1672,18 +1869,26 @@ class DualBrainOrchestrator:
             self._input_transcript_chunks.clear()
             self._user_speaking_until = 0.0
 
+            cur = asyncio.current_task()
+            # Cancel & await `_capture_task` BEFORE awaiting vision/bt teardown so `pw-record`
+            # async-generator cleanup always completes before `close_session()` returns (R1-#1).
+            cap_task = self._capture_task
+            self._capture_task = None
+            if cap_task is not None and cap_task is not cur and not cap_task.done():
+                cap_task.cancel()
+                await asyncio.gather(cap_task, return_exceptions=True)
+            await self.audio.stop_capture()
+
             await self.vision.stop()
+            if self.bt_audio is not None:
+                await self.bt_audio.stop_monitor()
             self._clear_pending_confirmation()
             self._cancel_active_direct_tokens(f"session_closed:{reason}")
 
-            cur = asyncio.current_task()
             for task in list(self._direct_tool_tasks):
                 if task is not cur and not task.done():
                     task.cancel()
-                    try:
-                        await task
-                    except BaseException:
-                        pass
+                    await asyncio.gather(task, return_exceptions=True)
             self._direct_tool_tasks.clear()
             self._cancelled_call_ids.clear()
             self._active_direct_tokens.clear()
@@ -1693,10 +1898,7 @@ class DualBrainOrchestrator:
                 setattr(self, attr, None)
                 if task is not None and task is not cur and not task.done():
                     task.cancel()
-                    try:
-                        await task
-                    except BaseException:
-                        pass
+                    await asyncio.gather(task, return_exceptions=True)
 
             if transport is not None:
                 try:
@@ -1706,6 +1908,7 @@ class DualBrainOrchestrator:
 
             if not self.metrics["farewell_completed"]:
                 await self.audio.flush_playback()
+            await self.audio.stop_playback()
 
             self._session_closed_evt.set()
             if self._state != AssistantState.SLEEP_KWS:
@@ -1762,13 +1965,12 @@ class DualBrainOrchestrator:
         self.phone.interrupt("orchestrator_shutdown")
         if self._slow_bg_task is not None and not self._slow_bg_task.done():
             self._slow_bg_task.cancel()
-            try:
-                await self._slow_bg_task
-            except BaseException:
-                pass
+            await asyncio.gather(self._slow_bg_task, return_exceptions=True)
         self._slow_bg_task = None
 
         await self.close_session(reason="shutdown")
+        if self.bt_audio is not None:
+            await self.bt_audio.stop_monitor()
         await self.video_mux.close()
         await self.audio.close()
         self.wakeword.close()

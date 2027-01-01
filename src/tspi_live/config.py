@@ -319,10 +319,96 @@ class AudioConfig:
     capture_device: str | None = None
     playback_device: str | None = None
     max_playback_queue_chunks: int = 256
+    latency_ms: int = 40
+    persistent_playback: bool = True
+    keepalive_interval_sec: float = 0.04
+    bt_auto_hfp: bool = True
+    bt_device_mac: str | None = None
+    bt_name_hint: str | None = None
+    bt_auto_reconnect: bool = True
+    bt_reconnect_interval_sec: float = 3.0
 
     @property
     def input_frame_bytes(self) -> int:
         return int(self.input_sample_rate * self.channels * 2 * (self.frame_ms / 1000.0))
+
+    def as_safe_dict(self) -> dict[str, Any]:
+        return {
+            "backend": self.backend,
+            "input_sample_rate": self.input_sample_rate,
+            "output_sample_rate": self.output_sample_rate,
+            "frame_ms": self.frame_ms,
+            "capture_device": self.capture_device,
+            "playback_device": self.playback_device,
+            "latency_ms": self.latency_ms,
+            "persistent_playback": self.persistent_playback,
+            "bt_auto_hfp": self.bt_auto_hfp,
+            "bt_device_mac": self.bt_device_mac,
+            "bt_name_hint": self.bt_name_hint,
+            "bt_auto_reconnect": self.bt_auto_reconnect,
+        }
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        env_file: str | Path | None = None,
+        environ: Mapping[str, str] | None = None,
+    ) -> "AudioConfig":
+        src_env = os.environ if environ is None else environ
+        file_path = Path(env_file) if env_file is not None else Path(
+            src_env.get("TSPI_LIVE_ENV_FILE", str(DEFAULT_LIVE_ENV_PATH))
+        )
+        file_vals = parse_env_file(file_path)
+
+        def _get(key: str, default: str = "") -> str:
+            val = src_env.get(key)
+            if val is not None and val.strip():
+                return val.strip()
+            return file_vals.get(key, default).strip()
+
+        def _int(key: str, default: int, lo: int, hi: int) -> int:
+            raw = _get(key, "")
+            if not raw:
+                return default
+            try:
+                v = int(raw)
+            except ValueError:
+                return default
+            return max(lo, min(hi, v))
+
+        def _float(key: str, default: float, lo: float, hi: float) -> float:
+            raw = _get(key, "")
+            if not raw:
+                return default
+            try:
+                v = float(raw)
+            except ValueError:
+                return default
+            return max(lo, min(hi, v))
+
+        backend = (_get("TSPI_AUDIO_BACKEND", "pipewire") or "pipewire").lower()
+        if backend not in ("pipewire", "alsa", "wav", "null"):
+            backend = "pipewire"
+        raw_bt_mac = _get("TSPI_BT_MAC", "")
+        norm_bt_mac: str | None = None
+        if raw_bt_mac:
+            if not re.match(r"^[0-9A-Fa-f]{2}(?:[:_-][0-9A-Fa-f]{2}){5}$", raw_bt_mac):
+                raise ValueError(f"Invalid TSPI_BT_MAC address: {raw_bt_mac!r}")
+            norm_bt_mac = ":".join(p.upper() for p in re.split(r"[:_-]", raw_bt_mac))
+        return cls(
+            backend=backend,
+            capture_device=_get("TSPI_AUDIO_CAPTURE_DEVICE", "") or None,
+            playback_device=_get("TSPI_AUDIO_PLAYBACK_DEVICE", "") or None,
+            latency_ms=_int("TSPI_AUDIO_LATENCY_MS", 40, 10, 200),
+            persistent_playback=_parse_bool_env(_get("TSPI_AUDIO_PERSISTENT_PLAYBACK", ""), True),
+            keepalive_interval_sec=_float("TSPI_AUDIO_KEEPALIVE_SEC", 0.04, 0.02, 1.0),
+            bt_auto_hfp=_parse_bool_env(_get("TSPI_BT_AUTO_HFP", ""), True),
+            bt_device_mac=norm_bt_mac,
+            bt_name_hint=_get("TSPI_BT_NAME", "") or None,
+            bt_auto_reconnect=_parse_bool_env(_get("TSPI_BT_AUTO_RECONNECT", ""), True),
+            bt_reconnect_interval_sec=_float("TSPI_BT_RECONNECT_INTERVAL_SEC", 3.0, 0.5, 30.0),
+        )
 
 
 @dataclass(frozen=True)
@@ -434,14 +520,7 @@ class AppConfig:
             "version": PACKAGE_VERSION,
             "live": self.live.as_safe_dict(),
             "slow_brain": self.slow_brain.as_safe_dict(),
-            "audio": {
-                "backend": self.audio.backend,
-                "input_sample_rate": self.audio.input_sample_rate,
-                "output_sample_rate": self.audio.output_sample_rate,
-                "frame_ms": self.audio.frame_ms,
-                "capture_device": self.audio.capture_device,
-                "playback_device": self.audio.playback_device,
-            },
+            "audio": self.audio.as_safe_dict(),
             "vision": self.vision.as_safe_dict(),
             "ui_bus": {
                 "enabled": self.ui_bus.enabled,
@@ -465,6 +544,7 @@ class AppConfig:
         return cls(
             live=LiveConfig.from_env(env_file=live_env_file, environ=src_env),
             slow_brain=SlowBrainConfig.from_env(env_file=slow_env_file, environ=src_env),
+            audio=AudioConfig.from_env(env_file=live_env_file, environ=src_env),
             vision=VisionConfig.from_env(env_file=live_env_file, environ=src_env),
             phone_serial=src_env.get("TSPI_PHONE_SERIAL", "").strip() or None,
         )

@@ -4,18 +4,23 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from tspi_live.audio_io import (
+    PipeWireAudioIO,
     WavFileAudioIO,
+    apply_fade_in_pcm16,
     downmix_pcm16_to_mono,
     generate_sine_pcm16,
+    make_fade_ramp_from_sample,
     pcm16_rms,
     read_wav_as_pcm16_mono,
     resample_pcm16_mono,
     write_pcm16_to_wav,
 )
+from tspi_live.config import AudioConfig
 from tspi_live.wakeword import EnergyVadDetector, ManualWakeWordDetector, RknnWakeWordDetector, probe_rk3576_npu
 
 
@@ -94,3 +99,425 @@ def test_wakeword_detectors_and_rknn_seam() -> None:
     assert rknn.process_frame(loud) is None
     with pytest.raises((RuntimeError, FileNotFoundError)):
         rknn.load()
+
+
+def test_fade_helpers_pipewire_argv_and_persistent_pop_free_barge_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tspi_live.audio_io as aio_mod
+
+    # 1) Cosine fade-in and fade-out ramp continuity (pop-free transitions)
+    tone = generate_sine_pcm16(freq_hz=500.0, duration_sec=0.05, sample_rate=24000, amplitude=0.5)
+    faded_in = apply_fade_in_pcm16(tone, fade_ms=3.0, sample_rate=24000)
+    assert len(faded_in) == len(tone)
+    assert int.from_bytes(faded_in[:2], "little", signed=True) == 0
+
+    ramp = make_fade_ramp_from_sample(12000, fade_ms=5.0, sample_rate=24000)
+    assert len(ramp) == 240  # 120 samples * 2B
+    assert abs(int.from_bytes(ramp[-2:], "little", signed=True)) == 0
+    assert abs(int.from_bytes(ramp[:2], "little", signed=True)) < 12000
+    assert make_fade_ramp_from_sample(0) == b""
+
+    # 2) PipeWire argv omits --raw on Debian 12 PipeWire 0.3.65, includes --raw on PipeWire 1.x
+    monkeypatch.setattr(aio_mod, "detect_pw_cat_supports_raw", lambda binary="pw-play": False)
+    pw_old = PipeWireAudioIO(AudioConfig(backend="pipewire", latency_ms=40, capture_device="bluez_input.x", playback_device="bluez_output.x"))
+    cap_argv_old = pw_old._capture_argv()
+    play_argv_old = pw_old._playback_argv()
+    assert "--raw" not in cap_argv_old and "--raw" not in play_argv_old
+    assert "--media-role" in cap_argv_old and "Communication" in cap_argv_old
+    assert "--latency" in play_argv_old and "40ms" in play_argv_old
+    assert "--target" in cap_argv_old and "bluez_input.x" in cap_argv_old
+
+    monkeypatch.setattr(aio_mod, "detect_pw_cat_supports_raw", lambda binary="pw-play": True)
+    assert "--raw" in pw_old._capture_argv()
+    assert "--raw" in pw_old._playback_argv()
+
+    # 3) Persistent PipeWireAudioIO keeps single playback process alive across in-place barge-in flush
+    #    and plays Turn 2 audio immediately without dropping post-flush chunks!
+    class _FakeStdin:
+        def __init__(self) -> None:
+            self.writes: list[bytes] = []
+            self.closed = False
+
+        def write(self, data: bytes) -> None:
+            self.writes.append(bytes(data))
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            return None
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = _FakeStdin()
+            self.returncode: int | None = None
+            self.terminated = False
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.terminated = True
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            if self.returncode is None:
+                self.returncode = 0
+            return self.returncode
+
+    async def _run() -> None:
+        spawned: list[_FakeProc] = []
+        audio = PipeWireAudioIO(
+            AudioConfig(
+                backend="pipewire",
+                latency_ms=40,
+                frame_ms=40,
+                persistent_playback=True,
+                keepalive_interval_sec=0.15,
+            )
+        )
+
+        async def _fake_spawn() -> Any:
+            p = _FakeProc()
+            spawned.append(p)
+            audio._play_proc = p  # type: ignore[assignment]
+            return p
+
+        monkeypatch.setattr(audio, "_spawn_play_proc", _fake_spawn)
+
+        await audio.warm_up_playback()
+        await asyncio.sleep(0.04)
+        assert len(spawned) == 1
+
+        # Enqueue Turn 1 (200ms) + extra queued chunk, then barge-in flush in-place
+        turn1 = generate_sine_pcm16(freq_hz=440.0, duration_sec=0.20, sample_rate=24000, amplitude=0.3)
+        await audio.play_chunk(turn1)
+        await audio.play_chunk(turn1)
+        await asyncio.sleep(0.03)
+        dropped = await audio.flush_playback()
+        assert dropped > 0
+        # Persistent process MUST still be alive (zero kill/respawn!)
+        assert len(spawned) == 1
+        assert spawned[0].terminated is False
+
+        # Immediately enqueue Turn 2 -> MUST play on same process and NOT be dropped by flush!
+        writes_before_t2 = len(spawned[0].stdin.writes)
+        turn2 = generate_sine_pcm16(freq_hz=880.0, duration_sec=0.04, sample_rate=24000, amplitude=0.3)
+        await audio.play_chunk(turn2)
+        assert await audio.drain_playback(timeout_sec=1.5) is True
+        assert len(spawned) == 1
+        assert len(spawned[0].stdin.writes) > writes_before_t2
+        # Post-flush writes must contain non-zero Turn 2 audio (not dropped!)
+        assert any(any(w) for w in spawned[0].stdin.writes[writes_before_t2:])
+
+        # Standby stop_playback() MUST terminate persistent process cleanly (zero idle processes)
+        await audio.stop_playback()
+        assert spawned[0].terminated is True
+        await audio.close()
+
+    asyncio.run(_run())
+
+
+def test_audio_r1_regressions_lock_overlap_rebind_reset_pacing_alignment_and_raw_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regressions for Reviewer 1 #2 (no overlapping pw-play on terminate), #3a/#7 (base rebind force_restart & None reset), #6a/c/d (pacing clamp, spawn error no drain hang, odd-byte alignment), #10 (no caching transient raw probe errors)."""
+    import subprocess
+    import time
+    import tspi_live.audio_io as aio_mod
+    from tspi_live.audio_io import NullAudioIO
+    from tspi_live.exceptions import AudioIOError
+
+    # #10: Transient subprocess timeout MUST NOT be permanently cached as False
+    aio_mod._PW_RAW_SUPPORT_CACHE.clear()
+    monkeypatch.setattr(aio_mod.shutil, "which", lambda b: "/usr/bin/fake-pw-play")
+    probe_calls = {"n": 0}
+
+    def _flaky_run(*args: Any, **kwargs: Any) -> Any:
+        probe_calls["n"] += 1
+        if probe_calls["n"] == 1:
+            raise subprocess.TimeoutExpired(cmd="fake-pw-play", timeout=2.0)
+        return type("_P", (), {"stdout": "  --raw  raw pcm", "stderr": ""})()
+
+    monkeypatch.setattr(aio_mod.subprocess, "run", _flaky_run)
+    assert aio_mod.detect_pw_cat_supports_raw("pw-play") is False
+    assert aio_mod.detect_pw_cat_supports_raw("pw-play") is True  # recovered on next call!
+    aio_mod._PW_RAW_SUPPORT_CACHE.clear()
+
+    async def _run() -> None:
+        # #3a: Base AudioIO ABC accepts force_restart=True cleanly
+        null_io = NullAudioIO()
+        await null_io.rebind_devices(capture_device=None, playback_device=None, force_restart=True)
+        await null_io.stop_capture()
+
+        # #7: Explicit None in rebind_devices resets active devices back to system default
+        pw = PipeWireAudioIO(AudioConfig(backend="pipewire", capture_device=None, playback_device=None))
+        await pw.rebind_devices(capture_device="bluez_input.x", playback_device="bluez_output.x")
+        assert pw.active_capture_device == "bluez_input.x"
+        assert pw.active_playback_device == "bluez_output.x"
+        await pw.rebind_devices(capture_device=None, playback_device=None)
+        assert pw.active_capture_device is None
+        assert pw.active_playback_device is None
+
+        # #2 + #6a + #6d: Hold _play_lock across slow terminate (zero overlapping procs!), clamp pacing after pause,
+        # and align odd-byte chunks!
+        active_procs = 0
+        max_concurrent = 0
+        written_chunks: list[bytes] = []
+
+        class _SlowExitProc:
+            def __init__(self) -> None:
+                nonlocal active_procs, max_concurrent
+                active_procs += 1
+                max_concurrent = max(max_concurrent, active_procs)
+                self.returncode: int | None = None
+                self._counted_down = False
+                self.stdin = self
+
+            def write(self, data: bytes) -> None:
+                written_chunks.append(bytes(data))
+
+            async def drain(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+            async def wait_closed(self) -> None:
+                return None
+
+            def terminate(self) -> None:
+                return None
+
+            def kill(self) -> None:
+                return None
+
+            async def wait(self) -> int:
+                nonlocal active_procs
+                await asyncio.sleep(0.10)
+                if not self._counted_down:
+                    self._counted_down = True
+                    active_procs -= 1
+                self.returncode = 0
+                return 0
+
+        audio = PipeWireAudioIO(AudioConfig(backend="pipewire", latency_ms=40, frame_ms=40, persistent_playback=True))
+
+        async def _spawn_slow() -> Any:
+            p = _SlowExitProc()
+            audio._play_proc = p  # type: ignore[assignment]
+            return p
+
+        monkeypatch.setattr(audio, "_spawn_play_proc", _spawn_slow)
+        await audio.warm_up_playback()
+        await asyncio.sleep(0.03)
+
+        # Trigger terminate=True concurrently with play_chunk -> max_concurrent MUST stay 1!
+        t_flush = asyncio.create_task(audio.flush_playback(terminate=True))
+        await asyncio.sleep(0.02)
+        t_play = asyncio.create_task(audio.play_chunk(b"\x01\x02" * 960 + b"\xff"))  # odd-byte 1921B!
+        await asyncio.gather(t_flush, t_play)
+        await asyncio.sleep(0.08)
+        assert max_concurrent == 1
+        # Every written chunk MUST be even-byte s16 aligned!
+        assert all(len(w) % 2 == 0 for w in written_chunks)
+
+        # #6a: After a 200ms pause, writing 240ms of audio MUST be paced (not burst-dumped in <30ms!)
+        await asyncio.sleep(0.22)
+        t0 = time.monotonic()
+        await audio.play_chunk(generate_sine_pcm16(duration_sec=0.24, sample_rate=24000, amplitude=0.2))
+        assert await audio.drain_playback(timeout_sec=2.0) is True
+        assert (time.monotonic() - t0) >= 0.12  # paced instead of instant burst!
+        await audio.close()
+
+        # #6c: Spawn failure raising AudioIOError MUST NOT hang drain_playback()!
+        audio_err = PipeWireAudioIO(AudioConfig(backend="pipewire", persistent_playback=True))
+
+        async def _spawn_boom() -> Any:
+            raise AudioIOError("pw-play missing")
+
+        monkeypatch.setattr(audio_err, "_spawn_play_proc", _spawn_boom)
+        await audio_err.play_chunk(b"\x01\x02" * 960)
+        assert await audio_err.drain_playback(timeout_sec=1.0) is True
+        await audio_err.close()
+
+        # R2-1: Keepalive silence pacing MUST stay ~1.0x realtime when keepalive_interval_sec < frame_ms
+        for ka_sec, fr_ms in ((0.02, 40), (0.04, 60)):
+            ka_bytes_list: list[int] = []
+
+            class _CountStdin:
+                def write(self, data: bytes) -> None:
+                    ka_bytes_list.append(len(data))
+
+                async def drain(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    return None
+
+                async def wait_closed(self) -> None:
+                    return None
+
+            class _CountProc:
+                def __init__(self) -> None:
+                    self.stdin = _CountStdin()
+                    self.returncode: int | None = None
+
+                def terminate(self) -> None:
+                    self.returncode = 0
+
+                def kill(self) -> None:
+                    self.returncode = -9
+
+                async def wait(self) -> int:
+                    self.returncode = 0
+                    return 0
+
+            ka_io = PipeWireAudioIO(
+                AudioConfig(
+                    backend="pipewire",
+                    latency_ms=40,
+                    frame_ms=fr_ms,
+                    keepalive_interval_sec=ka_sec,
+                    persistent_playback=True,
+                )
+            )
+
+            async def _spawn_cnt(_io: PipeWireAudioIO = ka_io) -> Any:
+                p = _CountProc()
+                _io._play_proc = p  # type: ignore[assignment]
+                return p
+
+            monkeypatch.setattr(ka_io, "_spawn_play_proc", _spawn_cnt)
+            await ka_io.warm_up_playback()
+            # Wait for initial 160ms warm-up prime to settle, then measure steady-state 400ms keepalive rate
+            await asyncio.sleep(0.22)
+            baseline = sum(ka_bytes_list)
+            t_start = time.monotonic()
+            await asyncio.sleep(0.40)
+            elapsed = max(0.05, time.monotonic() - t_start)
+            steady_bytes = sum(ka_bytes_list) - baseline
+            await ka_io.close()
+            # 24kHz * 2B = 48000 B/s -> steady rate MUST be ~1.0x realtime (never 1.44x-1.92x runaway!)
+            realtime_ratio = (steady_bytes / 48000.0) / elapsed
+            assert 0.70 <= realtime_ratio <= 1.25, (
+                f"keepalive runaway for ({ka_sec}, {fr_ms}): ratio={realtime_ratio:.2f}x"
+            )
+
+        # R2v2-#1: Cancelling caller inside flush_playback(terminate=True) MUST propagate CancelledError & reap proc
+        class _SlowKillProc:
+            def __init__(self) -> None:
+                self.stdin = _CountStdin()
+                self.returncode: int | None = None
+                self.terminated = False
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def kill(self) -> None:
+                self.terminated = True
+                self.returncode = -9
+
+            async def wait(self) -> int:
+                await asyncio.sleep(0.08)
+                self.returncode = 0
+                return 0
+
+        cancel_proc = _SlowKillProc()
+        io_c = PipeWireAudioIO(AudioConfig(backend="pipewire", persistent_playback=True))
+
+        async def _spawn_cancel_proc() -> Any:
+            io_c._play_proc = cancel_proc  # type: ignore[assignment]
+            return cancel_proc
+
+        monkeypatch.setattr(io_c, "_spawn_play_proc", _spawn_cancel_proc)
+        await io_c.warm_up_playback()
+        await asyncio.sleep(0.03)
+        outer_flush = asyncio.create_task(io_c.flush_playback(terminate=True))
+        await asyncio.sleep(0.02)
+        outer_flush.cancel()
+        got_cancelled = False
+        try:
+            await asyncio.wait_for(outer_flush, timeout=1.0)
+        except asyncio.CancelledError:
+            got_cancelled = True
+        assert got_cancelled is True
+        assert cancel_proc.terminated is True
+        assert cancel_proc.returncode is not None
+        await io_c.close()
+
+        # R2v2-#5a: drain_playback() racing with flush_playback(terminate=True) MUST NOT hang full timeout
+        io_d = PipeWireAudioIO(AudioConfig(backend="pipewire", persistent_playback=True))
+
+        async def _spawn_d() -> Any:
+            p = _SlowKillProc()
+            io_d._play_proc = p  # type: ignore[assignment]
+            return p
+
+        monkeypatch.setattr(io_d, "_spawn_play_proc", _spawn_d)
+        await io_d.warm_up_playback()
+        await asyncio.sleep(0.03)
+        t_term = asyncio.create_task(io_d.flush_playback(terminate=True))
+        t_drain = asyncio.create_task(io_d.drain_playback(timeout_sec=1.5))
+        t0_d = time.monotonic()
+        _, drain_ok = await asyncio.gather(t_term, t_drain)
+        assert drain_ok is True
+        assert (time.monotonic() - t0_d) < 0.6
+        await io_d.close()
+
+        # R2v2-#5b: stop_capture/rebind during capture_frames create_subprocess_exec MUST reap stale proc
+        spawn_started = asyncio.Event()
+        spawn_release = asyncio.Event()
+        stale_cap_procs: list[Any] = []
+
+        class _FakeCapStdout:
+            async def read(self, n: int) -> bytes:
+                return b"\x00\x00" * 160
+
+        class _FakeCapProc:
+            def __init__(self) -> None:
+                self.stdout = _FakeCapStdout()
+                self.returncode: int | None = None
+                self.terminated = False
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self.returncode = 0
+
+            def kill(self) -> None:
+                self.terminated = True
+                self.returncode = -9
+
+            async def wait(self) -> int:
+                self.returncode = 0
+                return 0
+
+        async def _slow_create_subproc(*args: Any, **kwargs: Any) -> Any:
+            spawn_started.set()
+            await spawn_release.wait()
+            p = _FakeCapProc()
+            stale_cap_procs.append(p)
+            return p
+
+        io_cap = PipeWireAudioIO(AudioConfig(backend="pipewire", capture_device="old_src"))
+        monkeypatch.setattr(aio_mod.shutil, "which", lambda b: "/usr/bin/fake-pw-record")
+        monkeypatch.setattr(aio_mod.asyncio, "create_subprocess_exec", _slow_create_subproc)
+        yielded_frames: list[bytes] = []
+
+        async def _consume_cap() -> None:
+            async for fr in io_cap.capture_frames():
+                yielded_frames.append(fr)
+
+        t_cap = asyncio.create_task(_consume_cap())
+        await asyncio.wait_for(spawn_started.wait(), timeout=1.0)
+        await io_cap.rebind_devices(capture_device="new_src", force_restart=True)
+        spawn_release.set()
+        await asyncio.wait_for(t_cap, timeout=1.0)
+        assert len(stale_cap_procs) == 1
+        assert stale_cap_procs[0].terminated is True
+        assert io_cap._capture_proc is None
+        assert yielded_frames == []
+        await io_cap.close()
+
+    asyncio.run(_run())
