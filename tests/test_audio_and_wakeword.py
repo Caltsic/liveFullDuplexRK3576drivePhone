@@ -342,4 +342,67 @@ def test_audio_r1_regressions_lock_overlap_rebind_reset_pacing_alignment_and_raw
         assert await audio_err.drain_playback(timeout_sec=1.0) is True
         await audio_err.close()
 
+        # R2-1: Keepalive silence pacing MUST stay ~1.0x realtime when keepalive_interval_sec < frame_ms
+        for ka_sec, fr_ms in ((0.02, 40), (0.04, 60)):
+            ka_bytes_list: list[int] = []
+
+            class _CountStdin:
+                def write(self, data: bytes) -> None:
+                    ka_bytes_list.append(len(data))
+
+                async def drain(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    return None
+
+                async def wait_closed(self) -> None:
+                    return None
+
+            class _CountProc:
+                def __init__(self) -> None:
+                    self.stdin = _CountStdin()
+                    self.returncode: int | None = None
+
+                def terminate(self) -> None:
+                    self.returncode = 0
+
+                def kill(self) -> None:
+                    self.returncode = -9
+
+                async def wait(self) -> int:
+                    self.returncode = 0
+                    return 0
+
+            ka_io = PipeWireAudioIO(
+                AudioConfig(
+                    backend="pipewire",
+                    latency_ms=40,
+                    frame_ms=fr_ms,
+                    keepalive_interval_sec=ka_sec,
+                    persistent_playback=True,
+                )
+            )
+
+            async def _spawn_cnt(_io: PipeWireAudioIO = ka_io) -> Any:
+                p = _CountProc()
+                _io._play_proc = p  # type: ignore[assignment]
+                return p
+
+            monkeypatch.setattr(ka_io, "_spawn_play_proc", _spawn_cnt)
+            await ka_io.warm_up_playback()
+            # Wait for initial 160ms warm-up prime to settle, then measure steady-state 400ms keepalive rate
+            await asyncio.sleep(0.22)
+            baseline = sum(ka_bytes_list)
+            t_start = time.monotonic()
+            await asyncio.sleep(0.40)
+            elapsed = max(0.05, time.monotonic() - t_start)
+            steady_bytes = sum(ka_bytes_list) - baseline
+            await ka_io.close()
+            # 24kHz * 2B = 48000 B/s -> steady rate MUST be ~1.0x realtime (never 1.44x-1.92x runaway!)
+            realtime_ratio = (steady_bytes / 48000.0) / elapsed
+            assert 0.70 <= realtime_ratio <= 1.25, (
+                f"keepalive runaway for ({ka_sec}, {fr_ms}): ratio={realtime_ratio:.2f}x"
+            )
+
     asyncio.run(_run())

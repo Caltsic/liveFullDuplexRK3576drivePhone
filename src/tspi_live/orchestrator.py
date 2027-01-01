@@ -391,6 +391,7 @@ class DualBrainOrchestrator:
         self._active_direct_tokens: dict[str, Any] = {}
 
         self._session_lock = asyncio.Lock()
+        self._session_epoch: int = 0
         self._session_closed_evt = asyncio.Event()
         self._session_closed_evt.set()
         self._farewell_turn_done = asyncio.Event()
@@ -510,6 +511,7 @@ class DualBrainOrchestrator:
         async with self._session_lock:
             if self._transport is not None and self._transport.is_connected:
                 return
+            open_epoch = self._session_epoch
 
         # Phase 1 (outside `_session_lock`): lock BT HFP mSBC & pre-warm eSCO playback BEFORE
         # connecting Live WebSocket so (a) shutdown/close is never blocked up to 11s on BT connect,
@@ -522,14 +524,17 @@ class DualBrainOrchestrator:
         try:
             if start_capture:
                 bt_dev = await self._prepare_bluetooth_hfp_audio(start_monitor=False)
-                if self._stop_requested:
+                if self._stop_requested or self._session_epoch != open_epoch:
                     return
                 await self.audio.warm_up_playback()
                 warmed_playback = True
-                if self._stop_requested:
+                if self._stop_requested or self._session_epoch != open_epoch:
                     return
 
             transport = self._transport_factory()
+            # Track `transport` for cleanup immediately so cancellation or error before Phase 2
+            # activation (including while waiting for `_session_lock`) never leaks an open socket.
+            stale_transport = transport
             sys_prompt = (
                 system_instruction
                 if system_instruction is not None
@@ -544,8 +549,12 @@ class DualBrainOrchestrator:
             await transport.connect(system_instruction=sys_prompt, tool_declarations=tools)
 
             async with self._session_lock:
-                if self._stop_requested or (self._transport is not None and self._transport.is_connected):
-                    stale_transport = transport
+                if (
+                    self._stop_requested
+                    or self._session_epoch != open_epoch
+                    or (self._transport is not None and self._transport.is_connected)
+                ):
+                    pass
                 else:
                     try:
                         self._loop = asyncio.get_running_loop()
@@ -609,6 +618,7 @@ class DualBrainOrchestrator:
                                 self._capture_loop(transport), name="tspi-live-capture"
                             )
                         session_activated = True
+                        stale_transport = None
                     except BaseException:
                         to_cancel = [
                             t
@@ -1841,6 +1851,7 @@ class DualBrainOrchestrator:
 
     async def _finalize_session_teardown(self, *, reason: str) -> None:
         async with self._session_lock:
+            self._session_epoch += 1
             transport = self._transport
             self._transport = None
             self._ending_session = False

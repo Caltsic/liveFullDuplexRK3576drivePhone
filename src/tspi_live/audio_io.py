@@ -577,6 +577,9 @@ class _SubprocessAudioIO(AudioIO):
         lead_sec = max(0.04, min(0.12, float(self.config.latency_ms) / 1000.0))
         slice_sec = slice_bytes / bytes_per_sec
         keepalive_sec = max(0.02, min(float(self.config.keepalive_interval_sec), slice_sec))
+        keepalive_bytes = max(bytes_per_sample * 160, int(round(bytes_per_sec * keepalive_sec)))
+        keepalive_bytes -= keepalive_bytes % bytes_per_sample
+        keepalive_silence = b"\x00" * keepalive_bytes
         next_write_mono = time.monotonic()
         applied_flush_gen = self._flush_gen
 
@@ -618,14 +621,15 @@ class _SubprocessAudioIO(AudioIO):
 
                 try:
                     if self._use_persistent_playback and proc is not None and proc.returncode is None:
-                        # Wake right before PipeWire's ring buffer runs dry (continuous 40 ms zero-XRUN fill!)
+                        # Pace keepalive strictly to wall-clock buffer drain (exact 1.0x realtime,
+                        # never over-stuffing PipeWire's pipe regardless of keepalive_interval_sec/frame_ms!)
                         now_q = time.monotonic()
-                        idle_wait = min(keepalive_sec, max(0.005, (next_write_mono - now_q) - lead_sec * 0.4))
+                        idle_wait = max(0.005, (next_write_mono - now_q) - lead_sec * 0.4)
                         item = await asyncio.wait_for(self._play_queue.get(), timeout=idle_wait)
                     else:
                         item = await self._play_queue.get()
                 except asyncio.TimeoutError:
-                    # Continuous 40 ms silence keepalive prevents Bluetooth HFP SCO XRUNs & first-word clipping!
+                    # Continuous zero-XRUN silence keepalive prevents Bluetooth HFP SCO XRUNs & first-word clipping!
                     if proc is not None and proc.returncode is None and proc.stdin is not None:
                         try:
                             now_k = time.monotonic()
@@ -637,7 +641,7 @@ class _SubprocessAudioIO(AudioIO):
                                     )
                             self._last_output_sample = 0
                             self._in_speech_burst = False
-                            payload = tail + silence_slice
+                            payload = tail + keepalive_silence
                             await self._write_pcm(proc, payload)
                             next_write_mono = max(next_write_mono, now_k) + len(payload) / bytes_per_sec
                         except (BrokenPipeError, ConnectionResetError, OSError):

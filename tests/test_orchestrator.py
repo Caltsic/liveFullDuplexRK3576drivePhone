@@ -1511,4 +1511,65 @@ def test_orchestrator_pr2_r1_regressions_aclosing_lock_free_bt_prep_and_device_r
         assert vis_boom.stopped >= 1
         await orch3.shutdown()
 
+        # R2-2a: Cancelling open_session() while waiting on _session_lock MUST close connected transport!
+        tr_cancel_created: list[FakeVoiceTransport] = []
+        connect_enter = asyncio.Event()
+        connect_release = asyncio.Event()
+
+        class _GatedConnectTransport(FakeVoiceTransport):
+            async def connect(self, **kwargs: Any) -> None:
+                connect_enter.set()
+                await connect_release.wait()
+                await super().connect(**kwargs)
+
+        def _factory_gated() -> FakeVoiceTransport:
+            t = _GatedConnectTransport()
+            tr_cancel_created.append(t)
+            return t
+
+        orch4 = DualBrainOrchestrator(
+            AppConfig(
+                live=LiveConfig(token="fake", idle_timeout_sec=60.0),
+                slow_brain=SlowBrainConfig(api_key="fake"),
+                audio=AudioConfig(backend="null", bt_auto_hfp=False),
+                vision=VisionConfig(enabled=False),
+                ui_bus=UIBusConfig(enabled=False),
+            ),
+            transport_factory=_factory_gated,
+            audio_io=NullAudioIO(),
+            phone_bridge=PhoneBridge(controller=FakePhoneCtrl(), fastpath=FakeFastPath()),
+        )
+        await orch4.start()
+        t_open_lock = asyncio.create_task(orch4.open_session(start_capture=False, start_vision=False))
+        await asyncio.wait_for(connect_enter.wait(), timeout=1.0)
+        async with orch4._session_lock:
+            connect_release.set()
+            await asyncio.sleep(0.03)
+            # Now transport.connect() succeeded and t_open_lock is waiting on _session_lock!
+            assert len(tr_cancel_created) == 1
+            assert tr_cancel_created[0].is_connected is True
+            t_open_lock.cancel()
+            await asyncio.sleep(0.02)
+        try:
+            await t_open_lock
+        except asyncio.CancelledError:
+            pass
+        assert tr_cancel_created[0].is_connected is False
+        assert orch4.is_session_active is False
+
+        # R2-2b: close_session() during open_session() Phase 1 MUST abort Phase 2 (no zombie session!)
+        tr_cancel_created.clear()
+        connect_enter.clear()
+        connect_release.clear()
+        t_open_zombie = asyncio.create_task(orch4.open_session(start_capture=False, start_vision=False))
+        await asyncio.wait_for(connect_enter.wait(), timeout=1.0)
+        await orch4.close_session(reason="ui_sleep_during_open")
+        connect_release.set()
+        await t_open_zombie
+        assert len(tr_cancel_created) == 1
+        assert tr_cancel_created[0].is_connected is False
+        assert orch4.is_session_active is False
+        assert orch4.state == AssistantState.SLEEP_KWS
+        await orch4.shutdown()
+
     asyncio.run(_run())
