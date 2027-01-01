@@ -365,6 +365,9 @@ class AudioConfig:
     bt_auto_reconnect: bool = True
     bt_reconnect_interval_sec: float = 3.0
     bt_fallback_poll_sec: float = 30.0
+    enable_aec: bool = True
+    aec_source_name: str = "tspi_aec_source"
+    aec_sink_name: str = "tspi_aec_sink"
 
     @property
     def input_frame_bytes(self) -> int:
@@ -388,6 +391,9 @@ class AudioConfig:
             "bt_name_hint": self.bt_name_hint,
             "bt_auto_reconnect": self.bt_auto_reconnect,
             "bt_fallback_poll_sec": self.bt_fallback_poll_sec,
+            "enable_aec": self.enable_aec,
+            "aec_source_name": self.aec_source_name,
+            "aec_sink_name": self.aec_sink_name,
         }
 
     @classmethod
@@ -455,6 +461,9 @@ class AudioConfig:
             bt_auto_reconnect=_parse_bool_env(_get("TSPI_BT_AUTO_RECONNECT", ""), True),
             bt_reconnect_interval_sec=_float("TSPI_BT_RECONNECT_INTERVAL_SEC", 3.0, 0.5, 30.0),
             bt_fallback_poll_sec=_float("TSPI_BT_FALLBACK_POLL_SEC", 30.0, 5.0, 120.0),
+            enable_aec=_parse_bool_env(_get("TSPI_AUDIO_AEC", ""), True),
+            aec_source_name=_get("TSPI_AUDIO_AEC_SOURCE", "tspi_aec_source") or "tspi_aec_source",
+            aec_sink_name=_get("TSPI_AUDIO_AEC_SINK", "tspi_aec_sink") or "tspi_aec_sink",
         )
 
 

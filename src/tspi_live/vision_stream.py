@@ -301,6 +301,11 @@ class VideoSourceMux:
             self._active_name = next(iter(self._sources), None)
         return removed
 
+    def get_active_source(self) -> VideoSource | None:
+        if self._active_name is None:
+            return None
+        return self._sources.get(self._active_name)
+
     def switch(self, name: str) -> None:
         if name not in self._sources:
             raise KeyError(f"Unknown video source: {name!r} (registered: {sorted(self._sources)})")
@@ -363,20 +368,20 @@ class PhoneScreenSource(VideoSource):
     def name(self) -> str:
         return "phone"
 
-    async def capture_frame(
+    async def process_raw_frame(
         self,
+        raw: dict[str, Any] | None,
         *,
         annotate_som: bool = True,
         click_echo_xy: tuple[int, int] | None = None,
         fast_screenshot_only: bool = False,
-        cancel_token: Any | None = None,
     ) -> VideoFrame | None:
-        raw = await self._phone.capture_vision_frame(
-            max_width=self._config.max_width,
-            max_inline_bytes=self._config.max_jpeg_bytes,
-            fast_screenshot_only=fast_screenshot_only,
-            cancel_token=cancel_token,
-        )
+        """Convert an already-captured raw `PhoneBridge` vision dict into a rendered `VideoFrame`.
+
+        Enforces the exact same `flag_secure` / `has_password` fail-closed privacy gate and off-loop
+        Pillow SoM + click-echo rendering as `capture_frame()`, avoiding redundant ADB dumps when
+        a post-action observe already captured both UI tree and screenshot concurrently.
+        """
         if not raw:
             return None
 
@@ -449,6 +454,27 @@ class PhoneScreenSource(VideoSource):
             overlay_ms=ov_ms,
             screen_package=pkg,
             screen_activity=act,
+        )
+
+    async def capture_frame(
+        self,
+        *,
+        annotate_som: bool = True,
+        click_echo_xy: tuple[int, int] | None = None,
+        fast_screenshot_only: bool = False,
+        cancel_token: Any | None = None,
+    ) -> VideoFrame | None:
+        raw = await self._phone.capture_vision_frame(
+            max_width=self._config.max_width,
+            max_inline_bytes=self._config.max_jpeg_bytes,
+            fast_screenshot_only=fast_screenshot_only,
+            cancel_token=cancel_token,
+        )
+        return await self.process_raw_frame(
+            raw,
+            annotate_som=annotate_som,
+            click_echo_xy=click_echo_xy,
+            fast_screenshot_only=fast_screenshot_only,
         )
 
 
@@ -665,6 +691,119 @@ class PhoneScreenStreamer:
                 return
 
         self._post_action_task = asyncio.create_task(_delayed_push(), name="tspi-vision-post-action")
+
+    async def push_raw_frame(
+        self,
+        raw: dict[str, Any] | None,
+        *,
+        annotate_som: bool = True,
+        click_echo_xy: tuple[int, int] | None = None,
+        reason: str = "post_action",
+        force: bool = True,
+    ) -> bool:
+        """Render and synchronously push an already-captured raw `PhoneBridge` vision frame.
+
+        Used by direct hand-eye tools so the exact JPEG + `#ref` SoM + click-echo matching
+        `toolResponse.post_screen` reaches Gemini Live immediately with ZERO duplicate ADB dump
+        and arms `post_action_cooldown_sec` to suppress redundant background polling.
+        """
+        if not self.config.enabled or not raw:
+            return False
+        self.notify_activity()
+        # Cancel any older delayed post-action push so it can never overwrite this fresher frame
+        old_task = self._post_action_task
+        self._post_action_task = None
+        if old_task is not None and not old_task.done():
+            old_task.cancel()
+
+        async with self._send_lock:
+            eff_gen = self._generation
+            if not self._running or self._paused:
+                return False
+            transport = self._transport
+            if transport is None or not transport.is_connected:
+                return False
+
+            active_src = self.mux.get_active_source()
+            process_fn = getattr(active_src, "process_raw_frame", None)
+            if callable(process_fn):
+                frame = await process_fn(
+                    raw,
+                    annotate_som=annotate_som,
+                    click_echo_xy=click_echo_xy,
+                    fast_screenshot_only=False,
+                )
+            else:
+                helper = PhoneScreenSource(None, self.config)
+                frame = await helper.process_raw_frame(
+                    raw,
+                    annotate_som=annotate_som,
+                    click_echo_xy=click_echo_xy,
+                    fast_screenshot_only=False,
+                )
+
+            if frame is None:
+                return False
+            if frame.suppressed:
+                self.metrics["frames_suppressed"] += 1
+                await self._emit(
+                    "vision_suppressed",
+                    {
+                        "source": frame.source_name,
+                        "reason": frame.suppress_reason,
+                        "package": frame.screen_package,
+                    },
+                )
+                return False
+            if not frame.jpeg_bytes:
+                return False
+            if not force and click_echo_xy is None and self._is_duplicate_frame(frame):
+                self.metrics["frames_deduped"] += 1
+                return False
+            if not self._running or self._paused or eff_gen != self._generation:
+                return False
+            transport = self._transport
+            if transport is None or not transport.is_connected:
+                return False
+
+            try:
+                await transport.send_video_jpeg(frame.jpeg_bytes, mime_type="image/jpeg")
+            except Exception as exc:
+                self.metrics["frames_errors"] += 1
+                await self._emit("vision_error", {"reason": reason, "error": str(exc)})
+                return False
+
+            now_sent = time.monotonic()
+            self._last_frame_hash = frame.frame_hash
+            self._last_luma_grid = frame.luma_grid
+            self._last_window_key = (frame.screen_package, frame.screen_activity)
+            self._last_sent_mono = now_sent
+            self._last_poll_mono = now_sent
+            cooldown = max(0.0, float(self.config.post_action_cooldown_sec))
+            self._post_action_cooldown_until = max(
+                self._post_action_cooldown_until,
+                now_sent + cooldown,
+            )
+
+            self.metrics["frames_sent"] += 1
+            self.metrics["last_capture_ms"] = frame.capture_ms
+            self.metrics["last_overlay_ms"] = frame.overlay_ms
+            self.metrics["last_jpeg_bytes"] = len(frame.jpeg_bytes)
+            await self._emit(
+                "vision_frame",
+                {
+                    "source": frame.source_name,
+                    "reason": reason,
+                    "bytes": len(frame.jpeg_bytes),
+                    "som": frame.annotated_som,
+                    "click_echo": list(frame.click_echo_xy) if frame.click_echo_xy else None,
+                    "package": frame.screen_package,
+                    "ui_epoch": frame.ui_epoch,
+                    "capture_ms": frame.capture_ms,
+                    "overlay_ms": frame.overlay_ms,
+                },
+            )
+            return True
 
     def _is_duplicate_frame(self, frame: VideoFrame) -> bool:
         if not self.config.dedup_identical_frames:

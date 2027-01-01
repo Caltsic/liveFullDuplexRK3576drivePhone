@@ -3,10 +3,10 @@
 # PipeWire 0.3.65 + WirePlumber 0.4.13 + BlueZ 5.66 (non-root user `lckfb`).
 #
 # Usage:
-#   ./scripts/tune_rk3576_audio.sh --apply          # User-level PipeWire/WirePlumber/A72 tuning (no sudo)
-#   ./scripts/tune_rk3576_audio.sh --apply-system   # User-level + system RT group & TCP sysctl (uses sudo)
-#   ./scripts/tune_rk3576_audio.sh --status         # Read-only status check
-#   ./scripts/tune_rk3576_audio.sh --revert         # Remove user-level tspi-live audio configs
+#   ./scripts/tune_rk3576_audio.sh --apply [--no-aec]         # User-level PipeWire/WirePlumber/A72 + WebRTC AEC (no sudo)
+#   ./scripts/tune_rk3576_audio.sh --apply-system [--no-aec]  # User-level + system RT group & TCP sysctl (uses sudo)
+#   ./scripts/tune_rk3576_audio.sh --status                   # Read-only status check
+#   ./scripts/tune_rk3576_audio.sh --revert                   # Remove user-level tspi-live audio configs
 
 set -euo pipefail
 
@@ -16,9 +16,11 @@ PW_UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/pipewire.service.d"
 
 LEGACY_PW_RT_FILE="$PW_CONF_DIR/10-tspi-rt.conf"
 PW_CLOCK_FILE="$PW_CONF_DIR/20-tspi-voice-clock.conf"
+PW_AEC_FILE="$PW_CONF_DIR/30-tspi-aec.conf"
 WP_HFP_FILE="$WP_BT_DIR/51-tspi-hfp.lua"
 PW_AFFINITY_FILE="$PW_UNIT_DIR/10-tspi-audio.conf"
 SYSCTL_FILE="/etc/sysctl.d/99-tspi-live-audio.conf"
+ENABLE_AEC=1
 
 if [[ -z "${XDG_RUNTIME_DIR:-}" && -d "/run/user/$(id -u)" ]]; then
     export XDG_RUNTIME_DIR="/run/user/$(id -u)"
@@ -99,9 +101,96 @@ CPUAffinity=4-7
 EOF
     fi
 
+    # Optional PipeWire WebRTC acoustic echo cancellation (AEC) virtual nodes.
+    # Bluetooth headsets sending AT+NREC=0 disable headset-side NREC and delegate echo cancellation
+    # to the host; without host AEC, assistant TTS leaks into the HFP mic and self-triggers actions.
+    if [[ "$ENABLE_AEC" -eq 1 ]]; then
+        local has_ec_mod=0 has_webrtc_spa=0
+        if compgen -G "/usr/lib*/pipewire-0.3/libpipewire-module-echo-cancel.so" >/dev/null 2>&1 \
+            || compgen -G "/usr/lib/*-linux-gnu/pipewire-0.3/libpipewire-module-echo-cancel.so" >/dev/null 2>&1; then
+            has_ec_mod=1
+        fi
+        if compgen -G "/usr/lib*/spa-0.2/aec/libspa-aec-webrtc.so" >/dev/null 2>&1 \
+            || compgen -G "/usr/lib/*-linux-gnu/spa-0.2/aec/libspa-aec-webrtc.so" >/dev/null 2>&1; then
+            has_webrtc_spa=1
+        fi
+        if [[ "$has_ec_mod" -eq 1 && "$has_webrtc_spa" -eq 1 ]]; then
+            cat > "$PW_AEC_FILE" <<'EOF'
+# Managed by tspi-live (scripts/tune_rk3576_audio.sh)
+# PipeWire 0.3.65+ WebRTC AEC virtual nodes for full-duplex HFP mSBC (AT+NREC=0) & ES8388 voice.
+# IMPORTANT: priority.session/driver = 0 keeps tspi_aec_sink / tspi_aec_source from hijacking
+# PipeWire's default sink/source so tspi_aec_playback / tspi_aec_capture always follow the active
+# physical default (Bluetooth HFP headset when connected, else onboard ES8388).
+context.modules = [
+    { name = libpipewire-module-echo-cancel
+      args = {
+          library.name   = aec/libspa-aec-webrtc
+          node.latency   = 240/16000
+          audio.rate     = 16000
+          audio.channels = 1
+          audio.position = [ MONO ]
+          aec.args = {
+              webrtc.gain_control       = false
+              webrtc.extended_filter    = true
+              webrtc.delay_agnostic     = true
+              webrtc.noise_suppression  = true
+              webrtc.high_pass_filter   = true
+              webrtc.voice_detection    = false
+          }
+          capture.props = {
+              node.name        = "tspi_aec_capture"
+              node.description = "TSPI AEC Capture"
+              node.passive     = true
+              audio.rate       = 16000
+              audio.channels   = 1
+              audio.position   = [ MONO ]
+          }
+          source.props = {
+              node.name        = "tspi_aec_source"
+              node.description = "TSPI Echo-Cancelled Mic"
+              media.class      = "Audio/Source"
+              priority.session = 0
+              priority.driver  = 0
+              audio.rate       = 16000
+              audio.channels   = 1
+              audio.position   = [ MONO ]
+          }
+          sink.props = {
+              node.name        = "tspi_aec_sink"
+              node.description = "TSPI Echo-Cancelled Speaker"
+              media.class      = "Audio/Sink"
+              priority.session = 0
+              priority.driver  = 0
+              audio.rate       = 16000
+              audio.channels   = 1
+              audio.position   = [ MONO ]
+          }
+          playback.props = {
+              node.name        = "tspi_aec_playback"
+              node.description = "TSPI AEC Playback"
+              node.passive     = true
+              audio.rate       = 16000
+              audio.channels   = 1
+              audio.position   = [ MONO ]
+          }
+      }
+    }
+]
+EOF
+        else
+            rm -f "$PW_AEC_FILE"
+            echo "[tspi-audio] WARN: PipeWire WebRTC AEC plugin not found; skipping $PW_AEC_FILE."
+        fi
+    else
+        rm -f "$PW_AEC_FILE"
+    fi
+
     echo "[tspi-audio] Wrote:"
     echo "  - $PW_CLOCK_FILE"
     echo "  - $WP_HFP_FILE"
+    if [[ -f "$PW_AEC_FILE" ]]; then
+        echo "  - $PW_AEC_FILE (WebRTC AEC: tspi_aec_source / tspi_aec_sink @ 16kHz MONO)"
+    fi
     if [[ -f "$PW_AFFINITY_FILE" ]]; then
         echo "  - $PW_AFFINITY_FILE (Cortex-A72 cpu4-7)"
     fi
@@ -161,13 +250,32 @@ print_status() {
         fi
     fi
 
-    for f in "$PW_CLOCK_FILE" "$WP_HFP_FILE" "$PW_AFFINITY_FILE"; do
+    for f in "$PW_CLOCK_FILE" "$PW_AEC_FILE" "$WP_HFP_FILE" "$PW_AFFINITY_FILE"; do
         if [[ -f "$f" ]]; then
             echo "[OK] Config present: $f"
         else
             echo "[MISSING] Config absent: $f"
         fi
     done
+
+    if command -v pw-dump >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+        python3 - <<'PY' 2>/dev/null || true
+import json, subprocess
+objs = json.loads(subprocess.check_output(["pw-dump"], text=True, timeout=4))
+found = {}
+for o in objs:
+    if o.get("type") == "PipeWire:Interface:Node":
+        info = o.get("info") or {}
+        props = info.get("props") or {}
+        name = str(props.get("node.name") or "")
+        if name in ("tspi_aec_source", "tspi_aec_sink"):
+            found[name] = info.get("state", "unknown")
+if len(found) == 2:
+    print(f"[OK] WebRTC AEC nodes active: tspi_aec_source={found['tspi_aec_source']}, tspi_aec_sink={found['tspi_aec_sink']}")
+else:
+    print("[INFO] WebRTC AEC nodes not loaded (run --apply to enable)")
+PY
+    fi
 
     if command -v pw-metadata >/dev/null 2>&1; then
         echo "--- PipeWire clock settings ---"
@@ -179,12 +287,26 @@ print_status() {
 }
 
 revert_user_configs() {
-    rm -f "$LEGACY_PW_RT_FILE" "$PW_CLOCK_FILE" "$WP_HFP_FILE" "$PW_AFFINITY_FILE"
-    echo "[tspi-audio] Removed tspi-live user PipeWire/WirePlumber/affinity configs."
+    rm -f "$LEGACY_PW_RT_FILE" "$PW_CLOCK_FILE" "$PW_AEC_FILE" "$WP_HFP_FILE" "$PW_AFFINITY_FILE"
+    echo "[tspi-audio] Removed tspi-live user PipeWire/AEC/WirePlumber/affinity configs."
     restart_user_audio
 }
 
-MODE="${1:---apply}"
+MODE="--apply"
+for arg in "$@"; do
+    case "$arg" in
+        --apply|--apply-system|--status|--revert|-h|--help)
+            MODE="$arg"
+            ;;
+        --no-aec)
+            ENABLE_AEC=0
+            ;;
+        *)
+            echo "Unknown option: $arg (use --apply, --apply-system, --status, --revert, or --no-aec)" >&2
+            exit 2
+            ;;
+    esac
+done
 case "$MODE" in
     --apply)
         require_non_root

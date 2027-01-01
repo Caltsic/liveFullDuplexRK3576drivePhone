@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import math
+import re
 import secrets
 import threading
 import time
@@ -350,10 +352,404 @@ def _coerce_optional_int(val: Any) -> int | None:
     s = str(val).strip()
     if not s:
         return None
+    if s.startswith("#"):
+        s = s[1:].strip()
     try:
         return int(s)
     except ValueError:
         return int(float(s))
+
+
+_SUBMIT_LABEL_EXACT: frozenset[str] = frozenset(
+    {
+        "发送",
+        "发布",
+        "发表",
+        "回复",
+        "搜索",
+        "提交",
+        "send",
+        "post",
+        "search",
+        "submit",
+        "reply",
+    }
+)
+_SUBMIT_ID_HINTS: tuple[str, ...] = (
+    "send",
+    "publish",
+    "submit",
+    "post_comment",
+    "btn_send",
+    "iv_send",
+    "tv_send",
+    "search_btn",
+)
+_DANGEROUS_SUBMIT_RE = re.compile(
+    r"(支付|付款|转账|确认付款|立即支付|立刻付款|删除|注销|卸载|清空|确认删除|pay|transfer|delete|remove|uninstall)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_grid_point(
+    x_raw: Any,
+    y_raw: Any,
+    *,
+    normalized_flag: bool | None = None,
+) -> tuple[float, float, bool]:
+    """Validate and convert `(x, y)` coordinates onto Stage-1 `[0.0, 1.0]` normalized space.
+
+    Live hand-eye tools use Gemini's native `0..1000` normalized grid (`0=left/top, 1000=right/bottom`),
+    while preserving legacy `[0.0, 1.0]` fractional float coordinates and rejecting out-of-range
+    pixel guesses (e.g. `(925, 2627)` on a `1264x2780` display) instead of blindly tapping.
+    """
+    try:
+        x = float(x_raw)
+        y = float(y_raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid coordinate values ({x_raw!r}, {y_raw!r}); expected numbers in 0..1000.") from exc
+    if not (math.isfinite(x) and math.isfinite(y)):
+        raise ValueError(f"Non-finite coordinates ({x_raw!r}, {y_raw!r}); expected numbers in 0..1000.")
+
+    if normalized_flag is False:
+        if x < 0.0 or y < 0.0:
+            raise ValueError(f"Negative pixel coordinates ({x}, {y}) are not allowed.")
+        return x, y, False
+
+    if x < 0.0 or y < 0.0 or x > 1000.0 or y > 1000.0:
+        raise ValueError(
+            f"Coordinates ({x_raw}, {y_raw}) exceed the 0..1000 normalized grid! "
+            "Do NOT guess raw screen pixels; use `ref`/`text` from `post_screen.elements` or `x, y` in 0..1000."
+        )
+
+    if normalized_flag is True:
+        if x <= 1.0 and y <= 1.0:
+            return x, y, True
+        return x / 1000.0, y / 1000.0, True
+
+    # Auto mode: accept legacy `[0.0, 1.0]` fractional coordinates; otherwise treat as `0..1000` grid
+    if x <= 1.0 and y <= 1.0 and ((0.0 < x < 1.0) or (0.0 < y < 1.0)):
+        return x, y, True
+    return x / 1000.0, y / 1000.0, True
+
+
+def _short_res_id(res_id: str) -> str:
+    s = (res_id or "").strip()
+    if not s:
+        return ""
+    if ":id/" in s:
+        s = s.split(":id/", 1)[1]
+    elif "/" in s:
+        s = s.rsplit("/", 1)[1]
+    return s[:28]
+
+
+def _infer_element_role(el: Any) -> str:
+    cls_low = str(getattr(el, "cls", "") or "").lower()
+    if bool(getattr(el, "editable", False)) or "edittext" in cls_low:
+        return "edit"
+    if bool(getattr(el, "checkable", False)) or "switch" in cls_low or "checkbox" in cls_low:
+        return "switch"
+    clickable = bool(getattr(el, "clickable", False)) or bool(getattr(el, "long_clickable", False))
+    text = str(getattr(el, "text", "") or "").strip()
+    desc = str(getattr(el, "desc", "") or "").strip()
+    if clickable:
+        return "button" if (text or desc) else "icon"
+    return "text"
+
+
+def _norm_box_1000(bounds: Any, orig_w: int, orig_h: int) -> list[int] | None:
+    if not bounds or len(bounds) != 4 or orig_w <= 0 or orig_h <= 0:
+        return None
+    try:
+        l, t, r, b = (int(bounds[0]), int(bounds[1]), int(bounds[2]), int(bounds[3]))
+    except (TypeError, ValueError):
+        return None
+    return [
+        max(0, min(1000, int(round(l * 1000.0 / orig_w)))),
+        max(0, min(1000, int(round(t * 1000.0 / orig_h)))),
+        max(0, min(1000, int(round(r * 1000.0 / orig_w)))),
+        max(0, min(1000, int(round(b * 1000.0 / orig_h)))),
+    ]
+
+
+def _format_compact_element(el: Any, orig_w: int, orig_h: int) -> dict[str, Any] | None:
+    """Format a `UiElement` (or dict) into a compact, privacy-safe `0..1000` grounding record."""
+    if isinstance(el, dict):
+        if el.get("password"):
+            return None
+        flags_in = el.get("flags") or []
+        if isinstance(flags_in, (list, tuple)) and "password" in flags_in:
+            return None
+        out: dict[str, Any] = {}
+        if el.get("ref") is not None:
+            out["ref"] = int(el["ref"])
+        txt = str(el.get("text") or "").strip()
+        desc = str(el.get("desc") or "").strip()
+        if txt:
+            out["text"] = txt[:48]
+        if desc and desc != txt:
+            out["desc"] = desc[:48]
+        sid = _short_res_id(str(el.get("id") or el.get("res_id") or ""))
+        if sid:
+            out["id"] = sid
+        if flags_in:
+            out["flags"] = [str(f) for f in flags_in[:5]]
+        box = _norm_box_1000(el.get("bounds"), orig_w, orig_h)
+        if box is not None:
+            out["box"] = box
+        return out
+
+    if bool(getattr(el, "password", False)):
+        return None
+    out = {
+        "ref": int(getattr(el, "ref", 0) or 0),
+        "role": _infer_element_role(el),
+    }
+    txt = str(getattr(el, "text", "") or "").strip()
+    desc = str(getattr(el, "desc", "") or "").strip()
+    if txt:
+        out["text"] = txt[:48]
+    if desc and desc != txt:
+        out["desc"] = desc[:48]
+    sid = _short_res_id(str(getattr(el, "res_id", "") or ""))
+    if sid:
+        out["id"] = sid
+    flags: list[str] = []
+    if getattr(el, "clickable", False):
+        flags.append("click")
+    if getattr(el, "long_clickable", False):
+        flags.append("long")
+    if getattr(el, "editable", False):
+        flags.append("edit")
+    if getattr(el, "focused", False):
+        flags.append("focus")
+    if getattr(el, "checkable", False):
+        flags.append("checked" if getattr(el, "checked", False) else "unchecked")
+    if not getattr(el, "enabled", True):
+        flags.append("disabled")
+    if flags:
+        out["flags"] = flags
+    box = _norm_box_1000(getattr(el, "bounds", None), orig_w, orig_h)
+    if box is not None:
+        out["box"] = box
+    return out
+
+
+def _extract_visible_texts(elements: Any, *, limit: int = 40) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for el in elements or ():
+        if bool(getattr(el, "password", False)):
+            continue
+        lbl = str(getattr(el, "text", "") or "").strip() or str(getattr(el, "desc", "") or "").strip()
+        if not lbl:
+            continue
+        short = lbl[:48]
+        if short not in seen:
+            seen.add(short)
+            out.append(short)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def build_post_screen_summary(
+    raw_frame: dict[str, Any] | None,
+    *,
+    before_meta: dict[str, Any] | None = None,
+    max_elements: int = 22,
+) -> dict[str, Any] | None:
+    """Build a compact, privacy-gated `post_screen` UI summary (with `0..1000` boxes) for `toolResponse`."""
+    if not raw_frame:
+        return None
+    pkg = str(raw_frame.get("package") or "")
+    act = str(raw_frame.get("activity") or "")
+    ui_epoch = raw_frame.get("ui_epoch")
+    flag_secure = bool(raw_frame.get("flag_secure", False))
+    has_password = bool(raw_frame.get("has_password", False))
+    if flag_secure or has_password:
+        return {
+            "package": pkg,
+            "activity": act,
+            "ui_epoch": ui_epoch,
+            "privacy_redacted": True,
+            "reason": "flag_secure" if flag_secure else "password_field",
+            "elements": [],
+        }
+
+    orig_w = int(raw_frame.get("orig_width") or raw_frame.get("width") or 0)
+    orig_h = int(raw_frame.get("orig_height") or raw_frame.get("height") or 0)
+    screen_area = float(orig_w * orig_h) if (orig_w > 0 and orig_h > 0) else 0.0
+    ime_visible = bool(raw_frame.get("ime_visible", False))
+    elements_raw = raw_frame.get("elements") or ()
+
+    scored: list[tuple[tuple[int, int, int], tuple[int, int], dict[str, Any]]] = []
+    focused_input: dict[str, Any] | None = None
+    first_editable: dict[str, Any] | None = None
+
+    for el in elements_raw:
+        if bool(getattr(el, "password", False)):
+            continue
+        bounds = getattr(el, "bounds", None)
+        if not bounds or len(bounds) != 4:
+            continue
+        l, t, r, b = (int(bounds[0]), int(bounds[1]), int(bounds[2]), int(bounds[3]))
+        bw, bh = r - l, b - t
+        if bw <= 0 or bh <= 0:
+            continue
+        editable = bool(getattr(el, "editable", False)) or ("edittext" in str(getattr(el, "cls", "") or "").lower())
+        focused = bool(getattr(el, "focused", False))
+        clickable = bool(getattr(el, "clickable", False))
+        long_click = bool(getattr(el, "long_clickable", False))
+        checkable = bool(getattr(el, "checkable", False))
+        txt = str(getattr(el, "text", "") or "").strip()
+        desc = str(getattr(el, "desc", "") or "").strip()
+        has_label = bool(txt or desc)
+
+        if screen_area > 0.0 and (bw * bh) / screen_area >= 0.65:
+            if not (editable or focused):
+                continue
+        if not (has_label or editable or focused or clickable or long_click or checkable):
+            continue
+
+        rec = _format_compact_element(el, orig_w, orig_h)
+        if rec is None:
+            continue
+        if editable and focused and focused_input is None:
+            focused_input = rec
+        elif editable and first_editable is None:
+            first_editable = rec
+
+        if editable or focused:
+            prio = 0
+        elif (clickable or long_click or checkable) and has_label:
+            prio = 1
+        elif has_label:
+            prio = 2
+        else:
+            prio = 3
+        scored.append(((prio, t, l), (t, l), rec))
+
+    scored.sort(key=lambda item: item[0])
+    chosen = scored[: max(1, int(max_elements))]
+    # Present selected elements in natural top-to-bottom, left-to-right reading order
+    chosen.sort(key=lambda item: item[1])
+    compact_els = [item[2] for item in chosen]
+
+    if focused_input is None and ime_visible and first_editable is not None:
+        focused_input = first_editable
+
+    summary: dict[str, Any] = {
+        "package": pkg,
+        "activity": act,
+        "ui_epoch": ui_epoch,
+        "ime_visible": ime_visible,
+        "elements": compact_els,
+    }
+    if orig_w > 0 and orig_h > 0:
+        summary["screen_size"] = [orig_w, orig_h]
+    if focused_input is not None:
+        summary["focused_input"] = focused_input
+
+    if before_meta is not None and not before_meta.get("privacy_redacted"):
+        b_pkg = str(before_meta.get("package") or "")
+        b_act = str(before_meta.get("activity") or "")
+        b_ime = bool(before_meta.get("ime_visible", False))
+        b_hash = str(before_meta.get("ui_hash") or "")
+        a_hash = str(raw_frame.get("ui_hash") or "")
+        b_texts = list(before_meta.get("visible_texts") or ())
+        a_texts = _extract_visible_texts(elements_raw)
+        b_set = set(b_texts)
+        a_set = set(a_texts)
+        added = [t for t in a_texts if t not in b_set][:6]
+        removed = [t for t in b_texts if t not in a_set][:6]
+        pkg_changed = (b_pkg != pkg) or (b_act != act)
+        ime_changed = b_ime != ime_visible
+        hash_changed = bool(b_hash and a_hash and b_hash != a_hash)
+        screen_changed = bool(pkg_changed or ime_changed or hash_changed or added or removed)
+        summary["screen_changed"] = screen_changed
+        diff: dict[str, Any] = {}
+        if pkg_changed:
+            diff["package_changed"] = f"{b_pkg} -> {pkg}"
+        if ime_changed:
+            diff["ime_visible"] = ime_visible
+        if added:
+            diff["added_texts"] = added
+        if removed:
+            diff["removed_texts"] = removed
+        if diff:
+            summary["diff_summary"] = diff
+
+    return summary
+
+
+def _find_submit_buttons(elements: Any, orig_w: int, orig_h: int) -> list[tuple[Any, dict[str, Any]]]:
+    """Identify safe, enabled, clickable send/publish/search buttons (strictly excluding payment/delete)."""
+    cands: list[tuple[tuple[int, int, int], Any, dict[str, Any]]] = []
+    for el in elements or ():
+        if bool(getattr(el, "password", False)) or not bool(getattr(el, "enabled", True)):
+            continue
+        if bool(getattr(el, "editable", False)):
+            continue
+        txt = str(getattr(el, "text", "") or "").strip()
+        desc = str(getattr(el, "desc", "") or "").strip()
+        sid = _short_res_id(str(getattr(el, "res_id", "") or ""))
+        combined = f"{txt} {desc} {sid}"
+        if _DANGEROUS_SUBMIT_RE.search(combined):
+            continue
+        clickable = bool(getattr(el, "clickable", False))
+        cls_low = str(getattr(el, "cls", "") or "").lower()
+        is_btn_like = clickable or ("button" in cls_low) or ("textview" in cls_low) or ("imageview" in cls_low)
+        if not is_btn_like:
+            continue
+
+        t_low = txt.lower()
+        d_low = desc.lower()
+        s_low = sid.lower()
+        exact_hit = (t_low in _SUBMIT_LABEL_EXACT) or (d_low in _SUBMIT_LABEL_EXACT)
+        id_hit = any(h in s_low for h in _SUBMIT_ID_HINTS) and clickable
+        if not (exact_hit or id_hit):
+            continue
+
+        rec = _format_compact_element(el, orig_w, orig_h)
+        if rec is None:
+            continue
+        bounds = getattr(el, "bounds", None)
+        cx = ((int(bounds[0]) + int(bounds[2])) // 2) if bounds and len(bounds) == 4 else 0
+        cy = ((int(bounds[1]) + int(bounds[3])) // 2) if bounds and len(bounds) == 4 else 0
+        in_lower_or_right = 0 if ((orig_h > 0 and cy >= orig_h * 0.35) or (orig_w > 0 and cx >= orig_w * 0.65)) else 1
+        rank = (0 if exact_hit else 1, in_lower_or_right, -cx)
+        cands.append((rank, el, rec))
+
+    cands.sort(key=lambda item: item[0])
+    return [(item[1], item[2]) for item in cands]
+
+
+def _input_still_holds_draft(elements: Any, typed_text: str) -> bool:
+    """Return True if a visible non-password editable input field still contains `typed_text`."""
+    needle = (typed_text or "").strip()
+    if not needle:
+        return False
+    short_needle = needle[:16]
+    for el in elements or ():
+        if bool(getattr(el, "password", False)):
+            continue
+        cls_low = str(getattr(el, "cls", "") or "").lower()
+        sid_low = _short_res_id(str(getattr(el, "res_id", "") or "")).lower()
+        is_input_widget = (
+            bool(getattr(el, "editable", False))
+            or ("edittext" in cls_low)
+            or (bool(getattr(el, "focused", False)) and any(k in sid_low for k in ("edit", "input", "comment_et", "search_src")))
+        )
+        if not is_input_widget:
+            continue
+        val = str(getattr(el, "text", "") or "").strip()
+        if not val:
+            continue
+        if needle == val or needle in val or (len(short_needle) >= 3 and short_needle in val):
+            return True
+    return False
 
 
 def _cancellable_sleep_sync(duration_sec: float, cancel_token: Any | None) -> None:
@@ -713,7 +1109,9 @@ class PhoneBridge:
 
         self._init_lock = threading.Lock()
         self._confirm_lock = threading.Lock()
+        self._meta_lock = threading.Lock()
         self._pending_confirmation: PendingConfirmation | None = None
+        self._last_screen_meta: dict[str, Any] | None = None
         self._closed = False
 
     def _ensure_ready(self) -> tuple[Any, Any]:
@@ -965,6 +1363,8 @@ class PhoneBridge:
         st = getattr(obs, "state", None)
         ui = getattr(obs, "ui", None)
         ss = getattr(obs, "screenshot", None)
+        if st is None and ui is None and ss is None:
+            return None
         pkg = str(getattr(st, "package", "") or "")
         act = str(getattr(st, "activity", "") or "")
         flag_secure = bool(getattr(st, "flag_secure", False))
@@ -994,12 +1394,20 @@ class PhoneBridge:
 
         ui_epoch = getattr(ui, "ui_epoch", None) if ui is not None else getattr(ctrl, "ui_epoch", None)
         if flag_secure or has_password:
+            with self._meta_lock:
+                self._last_screen_meta = {
+                    "package": pkg,
+                    "activity": act,
+                    "ui_epoch": ui_epoch,
+                    "privacy_redacted": True,
+                }
             return {
                 "jpeg_bytes": b"",
                 "package": pkg,
                 "activity": act,
                 "flag_secure": flag_secure,
                 "has_password": has_password,
+                "ime_visible": ime_visible,
                 "ui_epoch": ui_epoch,
                 "capture_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
@@ -1007,14 +1415,34 @@ class PhoneBridge:
         b64 = getattr(ss, "inline_base64", "") or "" if ss is not None else ""
         jpeg_bytes = base64.b64decode(b64) if b64 else b""
         elements = tuple(getattr(ui, "elements", ()) or ()) if ui is not None else ()
+        orig_w = int((getattr(ss, "orig_width", 0) if ss is not None else 0) or getattr(st, "width", 0) or 0)
+        orig_h = int((getattr(ss, "orig_height", 0) if ss is not None else 0) or getattr(st, "height", 0) or 0)
+        ui_hash = str(getattr(ui, "ui_hash", "") or "") if ui is not None else ""
+        focused_window = str(getattr(st, "focused_window", "") or "")
+        with self._meta_lock:
+            self._last_screen_meta = {
+                "package": pkg,
+                "activity": act,
+                "ui_epoch": ui_epoch,
+                "ui_hash": ui_hash,
+                "ime_visible": ime_visible,
+                "orig_width": orig_w,
+                "orig_height": orig_h,
+                "visible_texts": _extract_visible_texts(elements),
+                "elements": elements,
+                "privacy_redacted": False,
+            }
         return {
             "jpeg_bytes": jpeg_bytes,
             "width": int(getattr(ss, "width", 0) or 0) if ss is not None else 0,
             "height": int(getattr(ss, "height", 0) or 0) if ss is not None else 0,
-            "orig_width": int(getattr(ss, "orig_width", 0) or 0) if ss is not None else 0,
-            "orig_height": int(getattr(ss, "orig_height", 0) or 0) if ss is not None else 0,
+            "orig_width": orig_w,
+            "orig_height": orig_h,
             "elements": elements,
             "ui_epoch": ui_epoch,
+            "ui_hash": ui_hash,
+            "ime_visible": ime_visible,
+            "focused_window": focused_window,
             "package": pkg,
             "activity": act,
             "flag_secure": False,
@@ -1097,6 +1525,35 @@ class PhoneBridge:
             cancel_token=cancel_token,
         )
 
+    def _get_cached_screen_meta(self) -> dict[str, Any] | None:
+        with self._meta_lock:
+            return dict(self._last_screen_meta) if self._last_screen_meta is not None else None
+
+    @staticmethod
+    def _lookup_element_at_xy(meta: dict[str, Any] | None, tap_xy: tuple[int, int] | None) -> dict[str, Any] | None:
+        if not meta or meta.get("privacy_redacted") or tap_xy is None:
+            return None
+        px, py = tap_xy
+        els = meta.get("elements") or ()
+        orig_w = int(meta.get("orig_width") or 0)
+        orig_h = int(meta.get("orig_height") or 0)
+        hits: list[tuple[int, int, Any]] = []
+        for el in els:
+            if bool(getattr(el, "password", False)):
+                continue
+            bounds = getattr(el, "bounds", None)
+            if not bounds or len(bounds) != 4:
+                continue
+            l, t, r, b = (int(bounds[0]), int(bounds[1]), int(bounds[2]), int(bounds[3]))
+            if l <= px <= r and t <= py <= b:
+                area = max(0, r - l) * max(0, b - t)
+                inter = 0 if (getattr(el, "clickable", False) or getattr(el, "editable", False) or getattr(el, "long_clickable", False)) else 1
+                hits.append((area, inter, el))
+        if not hits:
+            return None
+        hits.sort(key=lambda item: (item[0], item[1]))
+        return _format_compact_element(hits[0][2], orig_w, orig_h)
+
     def execute_direct_tool_sync(
         self,
         name: str,
@@ -1104,10 +1561,16 @@ class PhoneBridge:
         *,
         confirm_token: str | None = None,
         cancel_token: Any | None = None,
+        capture_post_screen: bool = True,
+        post_settle_sec: float | None = None,
+        vision_max_width: int = 420,
+        vision_max_bytes: int = 53248,
     ) -> dict[str, Any]:
         """Execute a direct Live hand-eye primitive strictly through `ActionGuard`.
 
-        Returns a structured JSON-safe dict; on `GuardBlockedError` records a `PendingConfirmation`
+        Returns a structured JSON-safe dict enriched with synchronous `post_screen` (plus internal
+        `_raw_vision_frame` popped by `DualBrainOrchestrator` to push the exact matching SoM JPEG
+        with zero duplicate ADB dumps). On `GuardBlockedError` records a `PendingConfirmation`
         (`source="direct"`) and returns `need_confirm=True` (NEVER bypasses `ActionGuard`).
         """
         ctrl, _ = self._ensure_ready()
@@ -1116,16 +1579,87 @@ class PhoneBridge:
         a.pop("confirm_token", None)
         eff_token = confirm_token
         t0 = time.perf_counter()
+        before_meta = self._get_cached_screen_meta()
+        can_observe = bool(capture_post_screen and hasattr(ctrl, "observe") and hasattr(ctrl, "state"))
+
+        def _capture_post(
+            settle: float,
+            *,
+            ref_before: dict[str, Any] | None = before_meta,
+            max_elements: int = 22,
+        ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+            if not can_observe:
+                return None, None
+            if settle > 0.0:
+                _cancellable_sleep_sync(settle, cancel_token)
+            try:
+                raw = self.capture_vision_frame_sync(
+                    max_width=vision_max_width,
+                    max_inline_bytes=vision_max_bytes,
+                    fast_screenshot_only=False,
+                    force_refresh=True,
+                    cancel_token=cancel_token,
+                )
+            except Exception as exc:
+                if is_task_cancelled_exception(exc):
+                    raise
+                return None, None
+            if raw is None:
+                return None, None
+            summary = build_post_screen_summary(raw, before_meta=ref_before, max_elements=max_elements)
+            return raw, summary
+
+        def _attach_post(
+            out: dict[str, Any],
+            *,
+            default_settle: float,
+            ref_before: dict[str, Any] | None = before_meta,
+            max_elements: int = 22,
+        ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+            eff_settle = default_settle if post_settle_sec is None else max(0.0, float(post_settle_sec))
+            raw, summary = _capture_post(eff_settle, ref_before=ref_before, max_elements=max_elements)
+            if summary is not None:
+                out["post_screen"] = summary
+                if "screen_changed" in summary:
+                    out["screen_changed"] = summary["screen_changed"]
+                if summary.get("ui_epoch") is not None:
+                    out["ui_epoch"] = summary["ui_epoch"]
+            if raw is not None:
+                out["_raw_vision_frame"] = raw
+            return raw, summary
 
         try:
+            if name == "phone_read_screen":
+                if not (hasattr(ctrl, "observe") and hasattr(ctrl, "state")):
+                    return {"ok": False, "error": "observe_unavailable", "message": "Controller does not support observe()."}
+                raw = self.capture_vision_frame_sync(
+                    max_width=vision_max_width,
+                    max_inline_bytes=vision_max_bytes,
+                    fast_screenshot_only=False,
+                    force_refresh=True,
+                    cancel_token=cancel_token,
+                )
+                if raw is None:
+                    return {"ok": False, "error": "empty_observation", "message": "Failed to observe current screen."}
+                summary = build_post_screen_summary(raw, before_meta=before_meta, max_elements=26)
+                out: dict[str, Any] = {
+                    "ok": True,
+                    "action": "read_screen",
+                    "post_screen": summary,
+                    "_raw_vision_frame": raw,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+                if summary and summary.get("ui_epoch") is not None:
+                    out["ui_epoch"] = summary["ui_epoch"]
+                return out
+
             if name == "phone_tap":
                 txt = str(a["text"]).strip() if a.get("text") else None
                 desc = str(a["desc"]).strip() if a.get("desc") else None
                 res_id = str(a["res_id"]).strip() if a.get("res_id") else None
                 ref = _coerce_optional_int(a.get("ref"))
                 expected_epoch = _coerce_optional_int(a.get("expected_epoch"))
-                x_val = float(a["x"]) if a.get("x") is not None else None
-                y_val = float(a["y"]) if a.get("y") is not None else None
+                has_xy = a.get("x") is not None and a.get("y") is not None
                 exact = bool(a.get("exact", False))
                 dbl = bool(a.get("double_tap", False))
                 lp = int(a.get("long_press_ms") or 0)
@@ -1146,7 +1680,7 @@ class PhoneBridge:
                     )
 
                 res: dict[str, Any]
-                # Hybrid grounding order: visible text/desc/res_id first -> fallback to ref -> normalized (x,y)
+                # Hybrid grounding order: visible text/desc/res_id first -> fallback to ref -> 0..1000 grid (x,y)
                 if txt or desc or res_id:
                     try:
                         res = _do_tap(text=txt, desc=desc, res_id=res_id, exact=exact)
@@ -1163,50 +1697,95 @@ class PhoneBridge:
                     if expected_epoch is not None:
                         ref_kw["expected_epoch"] = expected_epoch
                     res = _do_tap(**ref_kw)
-                elif x_val is not None and y_val is not None:
-                    norm = a.get("normalized")
-                    if norm is None:
-                        norm = 0.0 <= x_val <= 1.0 and 0.0 <= y_val <= 1.0
-                    res = _do_tap(x=x_val, y=y_val, normalized=bool(norm))
+                elif has_xy:
+                    norm_flag = a.get("normalized") if isinstance(a.get("normalized"), bool) else None
+                    try:
+                        nx, ny, use_norm = _normalize_grid_point(a["x"], a["y"], normalized_flag=norm_flag)
+                    except ValueError as coord_exc:
+                        err_out: dict[str, Any] = {
+                            "ok": False,
+                            "error": "coordinates_out_of_range",
+                            "needs_frame_refresh": True,
+                            "message": str(coord_exc),
+                        }
+                        _attach_post(err_out, default_settle=0.0)
+                        err_out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                        return err_out
+                    res = _do_tap(x=nx, y=ny, normalized=use_norm)
                 else:
-                    return {"ok": False, "error": "missing_tap_target", "message": "Provide text, ref, or (x, y)."}
+                    return {"ok": False, "error": "missing_tap_target", "message": "Provide text, ref, or (x, y) in 0..1000."}
 
                 out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
                 out.setdefault("ok", True)
                 tap_xy = _extract_tap_xy(out)
                 if tap_xy is not None:
                     out["tap_xy"] = list(tap_xy)
+                orig_w = int((before_meta or {}).get("orig_width") or 0)
+                orig_h = int((before_meta or {}).get("orig_height") or 0)
+                if isinstance(out.get("element"), dict):
+                    tapped_el = _format_compact_element(out["element"], orig_w, orig_h)
+                    if tapped_el is not None:
+                        out["tapped_element"] = tapped_el
+                elif tap_xy is not None:
+                    tapped_el = self._lookup_element_at_xy(before_meta, tap_xy)
+                    if tapped_el is not None:
+                        out["tapped_element"] = tapped_el
+                _attach_post(out, default_settle=0.12)
                 out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 return out
 
             if name == "phone_swipe":
+                norm_flag = a.get("normalized") if isinstance(a.get("normalized"), bool) else None
                 if bool(a.get("drag", False)):
-                    x1, y1, x2, y2 = float(a["x1"]), float(a["y1"]), float(a["x2"]), float(a["y2"])
-                    norm = a.get("normalized")
-                    if norm is None:
-                        norm = all(0.0 <= v <= 1.0 for v in (x1, y1, x2, y2))
+                    try:
+                        x1, y1, n1 = _normalize_grid_point(a["x1"], a["y1"], normalized_flag=norm_flag)
+                        x2, y2, n2 = _normalize_grid_point(a["x2"], a["y2"], normalized_flag=norm_flag)
+                    except (KeyError, ValueError) as coord_exc:
+                        err_out = {
+                            "ok": False,
+                            "error": "coordinates_out_of_range",
+                            "needs_frame_refresh": True,
+                            "message": str(coord_exc),
+                        }
+                        _attach_post(err_out, default_settle=0.0)
+                        err_out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                        return err_out
                     res = ctrl.drag_and_drop(
                         x1,
                         y1,
                         x2,
                         y2,
-                        normalized=bool(norm),
+                        normalized=bool(n1 and n2),
                         duration_ms=int(a.get("duration_ms") or 600),
                         confirm_token=eff_token,
                         cancel_token=cancel_token,
                     )
                 else:
-                    x1, y1, x2, y2 = a.get("x1"), a.get("y1"), a.get("x2"), a.get("y2")
-                    norm = a.get("normalized")
-                    if norm is None and None not in (x1, y1, x2, y2):
-                        norm = all(0.0 <= float(v) <= 1.0 for v in (x1, y1, x2, y2))
+                    rx1, ry1, rx2, ry2 = a.get("x1"), a.get("y1"), a.get("x2"), a.get("y2")
+                    sx1, sy1, sx2, sy2 = rx1, ry1, rx2, ry2
+                    use_norm = bool(norm_flag) if norm_flag is not None else False
+                    if None not in (rx1, ry1, rx2, ry2):
+                        try:
+                            sx1, sy1, n1 = _normalize_grid_point(rx1, ry1, normalized_flag=norm_flag)
+                            sx2, sy2, n2 = _normalize_grid_point(rx2, ry2, normalized_flag=norm_flag)
+                            use_norm = bool(n1 and n2)
+                        except ValueError as coord_exc:
+                            err_out = {
+                                "ok": False,
+                                "error": "coordinates_out_of_range",
+                                "needs_frame_refresh": True,
+                                "message": str(coord_exc),
+                            }
+                            _attach_post(err_out, default_settle=0.0)
+                            err_out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                            return err_out
                     res = ctrl.swipe(
                         direction=a.get("direction"),
-                        x1=x1,
-                        y1=y1,
-                        x2=x2,
-                        y2=y2,
-                        normalized=bool(norm) if norm is not None else False,
+                        x1=sx1,
+                        y1=sy1,
+                        x2=sx2,
+                        y2=sy2,
+                        normalized=use_norm,
                         distance_ratio=float(a.get("distance_ratio") or 0.55),
                         duration_ms=int(a.get("duration_ms") or 280),
                         confirm_token=eff_token,
@@ -1214,19 +1793,22 @@ class PhoneBridge:
                     )
                 out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
                 out.setdefault("ok", True)
+                _attach_post(out, default_settle=0.32)
                 out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 return out
 
             if name == "phone_type_text":
+                typed_text = str(a.get("text", ""))
+                want_submit = bool(a.get("submit", False))
                 res = ctrl.input_text(
-                    str(a.get("text", "")),
+                    typed_text,
                     ref=_coerce_optional_int(a.get("ref")),
                     locator_text=a.get("locator_text"),
                     desc=a.get("desc"),
                     res_id=a.get("res_id"),
                     strategy=str(a.get("strategy") or "auto"),
                     clear_first=bool(a.get("clear_first", False)),
-                    submit=bool(a.get("submit", False)),
+                    submit=want_submit,
                     clear_clipboard_after=bool(a.get("clear_clipboard_after", False)),
                     restore_clipboard=bool(a.get("restore_clipboard", False)),
                     confirm_token=eff_token,
@@ -1234,6 +1816,114 @@ class PhoneBridge:
                 )
                 out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
                 out.setdefault("ok", True)
+                out["typed"] = True
+
+                raw_post, post_summary = _attach_post(
+                    out,
+                    default_settle=(0.22 if want_submit else 0.14),
+                )
+
+                # Verify whether `submit=True` actually submitted (Enter does NOT submit comments/messages
+                # in Douyin/WeChat/Taobao!). Auto-tap a safe visible Send button strictly via ActionGuard,
+                # or honestly report `submitted=False` so Live NEVER lies or duplicate-types.
+                if (
+                    want_submit
+                    and typed_text.strip()
+                    and raw_post is not None
+                    and not raw_post.get("flag_secure")
+                    and not raw_post.get("has_password")
+                ):
+                    post_els = raw_post.get("elements") or ()
+                    orig_w = int(raw_post.get("orig_width") or raw_post.get("width") or 0)
+                    orig_h = int(raw_post.get("orig_height") or raw_post.get("height") or 0)
+                    post_epoch = _coerce_optional_int(raw_post.get("ui_epoch"))
+                    draft_remains = _input_still_holds_draft(post_els, typed_text)
+                    send_cands = _find_submit_buttons(post_els, orig_w, orig_h)
+                    if draft_remains:
+                        if send_cands:
+                            top_el, top_info = send_cands[0]
+                            tap_kw_send: dict[str, Any] = {"ref": int(top_el.ref)}
+                            if post_epoch is not None:
+                                tap_kw_send["expected_epoch"] = post_epoch
+                            try:
+                                send_tap_res = ctrl.tap(
+                                    confirm_token=eff_token,
+                                    cancel_token=cancel_token,
+                                    **tap_kw_send,
+                                )
+                            except Exception as send_exc:
+                                if is_guard_blocked_exception(send_exc):
+                                    # Replay ONLY the send-button tap on approval — NEVER re-type text!
+                                    pending = self.register_guard_block(
+                                        send_exc,
+                                        source="direct",
+                                        replay_kind="phone_tap",
+                                        replay_args=dict(tap_kw_send),
+                                    )
+                                    return {
+                                        "ok": False,
+                                        "typed": True,
+                                        "submitted": False,
+                                        "need_confirm": True,
+                                        "error": "confirmation_required",
+                                        "message": str(send_exc),
+                                        "confirmation": pending.to_public_dict(),
+                                    }
+                                if is_task_cancelled_exception(send_exc):
+                                    raise
+                                out["submitted"] = False
+                                out["needs_send_tap"] = True
+                                out["send_buttons"] = [info for _, info in send_cands[:4]]
+                                out["warning"] = (
+                                    "文字已输入但自动点击发送按钮失败，尚未发送！切勿重复调用 phone_type_text，"
+                                    "请根据 post_screen 点击发送按钮。"
+                                )
+                            else:
+                                tap_xy = _extract_tap_xy(send_tap_res)
+                                if tap_xy is not None:
+                                    out["tap_xy"] = list(tap_xy)
+                                out["send_button_tapped"] = top_info
+                                raw_post2, post_summary2 = _capture_post(
+                                    0.25 if post_settle_sec is None else max(0.0, float(post_settle_sec)),
+                                    ref_before=before_meta,
+                                )
+                                if raw_post2 is not None and post_summary2 is not None:
+                                    out["post_screen"] = post_summary2
+                                    out["_raw_vision_frame"] = raw_post2
+                                    if "screen_changed" in post_summary2:
+                                        out["screen_changed"] = post_summary2["screen_changed"]
+                                    if post_summary2.get("ui_epoch") is not None:
+                                        out["ui_epoch"] = post_summary2["ui_epoch"]
+                                    still_there = (
+                                        False
+                                        if (raw_post2.get("flag_secure") or raw_post2.get("has_password"))
+                                        else _input_still_holds_draft(raw_post2.get("elements") or (), typed_text)
+                                    )
+                                    out["submitted"] = not still_there
+                                    out["submit_method"] = "send_button"
+                                    if still_there:
+                                        out["needs_send_tap"] = True
+                                        out["warning"] = (
+                                            "已输入文字并点击发送按钮，但草稿仍留在输入框内，请先核对 post_screen，"
+                                            "切勿重复调用 phone_type_text。"
+                                        )
+                                else:
+                                    out["submitted"] = True
+                                    out["submit_method"] = "send_button"
+                        else:
+                            out["submitted"] = False
+                            out["needs_send_tap"] = True
+                            out["send_buttons"] = []
+                            out["warning"] = (
+                                "文字已输入但按回车未发送，且未识别到明确发送按钮！切勿重复调用 phone_type_text，"
+                                "请根据 post_screen 点击发送按钮或告知用户。"
+                            )
+                    else:
+                        out["submitted"] = True
+                        out["submit_method"] = "enter"
+                elif not want_submit:
+                    out["submitted"] = False
+
                 out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 return out
 
@@ -1256,6 +1946,7 @@ class PhoneBridge:
                     )
                 out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
                 out.setdefault("ok", True)
+                _attach_post(out, default_settle=0.12)
                 out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 return out
 
@@ -1288,6 +1979,7 @@ class PhoneBridge:
                     return {"ok": False, "error": "missing_target", "message": "Provide app, setting, or url."}
                 out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
                 out.setdefault("ok", True)
+                _attach_post(out, default_settle=0.45)
                 out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 return out
 
@@ -1377,6 +2069,7 @@ class PhoneBridge:
                         tap_xy = _extract_tap_xy(tap_res)
                         if tap_xy is not None:
                             out["tap_xy"] = list(tap_xy)
+                _attach_post(out, default_settle=0.15)
                 out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 return out
 
@@ -1397,13 +2090,15 @@ class PhoneBridge:
                     "confirmation": pending.to_public_dict(),
                 }
             if is_stale_or_missing_element_exception(exc):
-                return {
+                stale_out: dict[str, Any] = {
                     "ok": False,
                     "error": getattr(exc, "code", type(exc).__name__),
                     "needs_frame_refresh": True,
                     "message": str(exc),
-                    "hint": "Screen changed or element not found; a fresh frame is being pushed. Retry with visible text or updated #ref.",
+                    "hint": "Screen changed or element not found; inspect updated `post_screen.elements` and retry with exact `text` or `#ref`.",
                 }
+                _attach_post(stale_out, default_settle=0.0)
+                return stale_out
             if is_task_cancelled_exception(exc):
                 return {"ok": False, "error": "task_cancelled", "message": str(exc)}
             return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}
@@ -1415,6 +2110,10 @@ class PhoneBridge:
         *,
         confirm_token: str | None = None,
         cancel_token: Any | None = None,
+        capture_post_screen: bool = True,
+        post_settle_sec: float | None = None,
+        vision_max_width: int = 420,
+        vision_max_bytes: int = 53248,
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
             self.execute_direct_tool_sync,
@@ -1422,6 +2121,10 @@ class PhoneBridge:
             args,
             confirm_token=confirm_token,
             cancel_token=cancel_token,
+            capture_post_screen=capture_post_screen,
+            post_settle_sec=post_settle_sec,
+            vision_max_width=vision_max_width,
+            vision_max_bytes=vision_max_bytes,
         )
 
     def get_status_sync(
