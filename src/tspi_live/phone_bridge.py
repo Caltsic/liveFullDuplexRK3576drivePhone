@@ -568,8 +568,9 @@ def build_post_screen_summary(
     ui_epoch = raw_frame.get("ui_epoch")
     flag_secure = bool(raw_frame.get("flag_secure", False))
     has_password = bool(raw_frame.get("has_password", False))
+    locked = bool(raw_frame.get("locked", False))
     if flag_secure or has_password:
-        return {
+        redacted_out: dict[str, Any] = {
             "package": pkg,
             "activity": act,
             "ui_epoch": ui_epoch,
@@ -577,6 +578,9 @@ def build_post_screen_summary(
             "reason": "flag_secure" if flag_secure else "password_field",
             "elements": [],
         }
+        if locked:
+            redacted_out["locked"] = True
+        return redacted_out
 
     orig_w = int(raw_frame.get("orig_width") or raw_frame.get("width") or 0)
     orig_h = int(raw_frame.get("orig_height") or raw_frame.get("height") or 0)
@@ -610,6 +614,15 @@ def build_post_screen_summary(
         if screen_area > 0.0 and (bw * bh) / screen_area >= 0.65:
             if not (editable or focused):
                 continue
+        # Skip Android top status-bar chrome (carrier, NFC, silent, Wi-Fi, clock) so Top-22 slots
+        # go to real app controls instead of system status icons.
+        res_id_raw = str(getattr(el, "res_id", "") or "").lower()
+        is_status_bar = (
+            (orig_h > 0 and b <= int(orig_h * 0.045) and not (editable or focused))
+            or (res_id_raw.startswith("com.android.systemui:") and orig_h > 0 and b <= int(orig_h * 0.06))
+        )
+        if is_status_bar:
+            continue
         if not (has_label or editable or focused or clickable or long_click or checkable):
             continue
 
@@ -647,6 +660,8 @@ def build_post_screen_summary(
         "ime_visible": ime_visible,
         "elements": compact_els,
     }
+    if locked:
+        summary["locked"] = True
     if orig_w > 0 and orig_h > 0:
         summary["screen_size"] = [orig_w, orig_h]
     if focused_input is not None:
@@ -1279,12 +1294,20 @@ class PhoneBridge:
                     # Fail closed on privacy check failure
                     has_password = True
             if flag_secure or has_password:
+                with self._meta_lock:
+                    self._last_screen_meta = {
+                        "package": pkg,
+                        "activity": act,
+                        "ui_epoch": getattr(ctrl, "ui_epoch", None),
+                        "privacy_redacted": True,
+                    }
                 return {
                     "jpeg_bytes": b"",
                     "package": pkg,
                     "activity": act,
                     "flag_secure": flag_secure,
                     "has_password": has_password,
+                    "locked": bool(getattr(st, "locked", False)),
                     "ui_epoch": getattr(ctrl, "ui_epoch", None),
                     "capture_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 }
@@ -1297,12 +1320,20 @@ class PhoneBridge:
                 )
             except Exception as exc:
                 if _is_flag_secure_exception(exc):
+                    with self._meta_lock:
+                        self._last_screen_meta = {
+                            "package": pkg,
+                            "activity": act,
+                            "ui_epoch": getattr(ctrl, "ui_epoch", None),
+                            "privacy_redacted": True,
+                        }
                     return {
                         "jpeg_bytes": b"",
                         "package": pkg,
                         "activity": act,
                         "flag_secure": True,
                         "has_password": False,
+                        "locked": bool(getattr(st, "locked", False)),
                         "ui_epoch": getattr(ctrl, "ui_epoch", None),
                         "capture_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                     }
@@ -1328,13 +1359,24 @@ class PhoneBridge:
             return None
         pre_st = ctrl.state(cancel_token=cancel_token) if hasattr(ctrl, "state") else None
         if bool(getattr(pre_st, "flag_secure", False)):
+            pre_pkg = str(getattr(pre_st, "package", "") or "")
+            pre_act = str(getattr(pre_st, "activity", "") or "")
+            pre_epoch = getattr(ctrl, "ui_epoch", None)
+            with self._meta_lock:
+                self._last_screen_meta = {
+                    "package": pre_pkg,
+                    "activity": pre_act,
+                    "ui_epoch": pre_epoch,
+                    "privacy_redacted": True,
+                }
             return {
                 "jpeg_bytes": b"",
-                "package": str(getattr(pre_st, "package", "") or ""),
-                "activity": str(getattr(pre_st, "activity", "") or ""),
+                "package": pre_pkg,
+                "activity": pre_act,
                 "flag_secure": True,
                 "has_password": False,
-                "ui_epoch": getattr(ctrl, "ui_epoch", None),
+                "locked": bool(getattr(pre_st, "locked", False)),
+                "ui_epoch": pre_epoch,
                 "capture_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
         try:
@@ -1350,13 +1392,24 @@ class PhoneBridge:
             )
         except Exception as exc:
             if _is_flag_secure_exception(exc):
+                pre_pkg = str(getattr(pre_st, "package", "") or "")
+                pre_act = str(getattr(pre_st, "activity", "") or "")
+                pre_epoch = getattr(ctrl, "ui_epoch", None)
+                with self._meta_lock:
+                    self._last_screen_meta = {
+                        "package": pre_pkg,
+                        "activity": pre_act,
+                        "ui_epoch": pre_epoch,
+                        "privacy_redacted": True,
+                    }
                 return {
                     "jpeg_bytes": b"",
-                    "package": str(getattr(pre_st, "package", "") or ""),
-                    "activity": str(getattr(pre_st, "activity", "") or ""),
+                    "package": pre_pkg,
+                    "activity": pre_act,
                     "flag_secure": True,
                     "has_password": False,
-                    "ui_epoch": getattr(ctrl, "ui_epoch", None),
+                    "locked": bool(getattr(pre_st, "locked", False)),
+                    "ui_epoch": pre_epoch,
                     "capture_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 }
             raise
@@ -1393,6 +1446,7 @@ class PhoneBridge:
                 has_password = True
 
         ui_epoch = getattr(ui, "ui_epoch", None) if ui is not None else getattr(ctrl, "ui_epoch", None)
+        locked = bool(getattr(st, "locked", False))
         if flag_secure or has_password:
             with self._meta_lock:
                 self._last_screen_meta = {
@@ -1407,6 +1461,7 @@ class PhoneBridge:
                 "activity": act,
                 "flag_secure": flag_secure,
                 "has_password": has_password,
+                "locked": locked,
                 "ime_visible": ime_visible,
                 "ui_epoch": ui_epoch,
                 "capture_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -1442,6 +1497,7 @@ class PhoneBridge:
             "ui_epoch": ui_epoch,
             "ui_hash": ui_hash,
             "ime_visible": ime_visible,
+            "locked": locked,
             "focused_window": focused_window,
             "package": pkg,
             "activity": act,

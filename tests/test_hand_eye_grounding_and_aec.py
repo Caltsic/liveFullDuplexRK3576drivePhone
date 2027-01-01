@@ -237,6 +237,7 @@ def test_post_screen_summary_privacy_redaction_and_tapped_element() -> None:
         "has_password": False,
         "elements": (
             _MockUiElement(ref=1, bounds=(0, 0, 1000, 1950), clickable=True),  # >65% container -> skipped
+            _MockUiElement(ref=99, text="无服务丨中国电信", res_id="com.android.systemui:id/carrier", bounds=(20, 10, 240, 75)),  # status bar -> skipped
             _MockUiElement(ref=2, text="secret123", bounds=(100, 200, 900, 300), editable=True, password=True),  # password -> skipped
             _MockUiElement(ref=13, desc="用户头像", res_id="com.ss:id/iv_avatar", bounds=(50, 900, 150, 1000), clickable=True),
             _MockUiElement(ref=14, text="太优雅了", res_id="com.ss:id/comment_content", bounds=(180, 900, 800, 1000), long_clickable=True),
@@ -263,9 +264,9 @@ def test_post_screen_summary_privacy_redaction_and_tapped_element() -> None:
     assert summary["elements"][2]["box"] == [850, 900, 980, 960]
     assert "太优雅了" in summary["diff_summary"]["added_texts"]
 
-    # 2) Privacy fail-closed on FLAG_SECURE or password screen
-    sec = build_post_screen_summary({**raw, "flag_secure": True})
-    assert sec is not None and sec["privacy_redacted"] is True and sec["elements"] == []
+    # 2) Privacy fail-closed on FLAG_SECURE or password screen (preserving non-sensitive `locked` flag)
+    sec = build_post_screen_summary({**raw, "flag_secure": True, "locked": True})
+    assert sec is not None and sec["privacy_redacted"] is True and sec["elements"] == [] and sec["locked"] is True
     pwd = build_post_screen_summary({**raw, "has_password": True})
     assert pwd is not None and pwd["privacy_redacted"] is True and pwd["elements"] == []
 
