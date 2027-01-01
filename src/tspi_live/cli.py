@@ -21,7 +21,7 @@ from .audio_io import (
     generate_sine_pcm16,
     write_pcm16_to_wav,
 )
-from .bluetooth_audio import normalize_mac, probe_bluetooth_audio_sync
+from .bluetooth_audio import normalize_mac, probe_bluetooth_audio_sync, probe_pipewire_aec_sync
 from .config import AppConfig, AudioConfig, PACKAGE_VERSION, UIBusConfig
 from .events import UIEvent
 from .orchestrator import DualBrainOrchestrator
@@ -106,6 +106,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "audio_tools": audio_bins,
         "pw_cat_supports_raw": detect_pw_cat_supports_raw("pw-play"),
         "bluetooth_audio": probe_bluetooth_audio_sync(),
+        "pipewire_aec": probe_pipewire_aec_sync(
+            source_name=cfg.audio.aec_source_name,
+            sink_name=cfg.audio.aec_sink_name,
+        ),
     }
     print(_compact_json(report))
     ok = (
@@ -315,6 +319,8 @@ async def _run_daemon(args: argparse.Namespace) -> int:
         audio_cfg = replace(audio_cfg, jitter_buffer_ms=max(0, min(400, int(args.jitter_buffer_ms))))
     if args.persistent_playback is not None:
         audio_cfg = replace(audio_cfg, persistent_playback=bool(args.persistent_playback))
+    if args.enable_aec is not None:
+        audio_cfg = replace(audio_cfg, enable_aec=bool(args.enable_aec))
 
     bus_cfg = UIBusConfig(
         enabled=True,
@@ -354,6 +360,7 @@ async def _run_daemon(args: argparse.Namespace) -> int:
             "bt_audio_reconnected",
             "bt_audio_error",
             "audio_capture_restarting",
+            "echo_suspected",
             "session_resumed",
             "session_closed",
             "session_error",
@@ -423,6 +430,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--audio-quality", type=int, default=None, help="PipeWire resampler quality 0-15 (default 4)")
     p_run.add_argument("--jitter-buffer-ms", type=int, default=None, help="Speech-onset playback jitter buffer in ms (default 70)")
     p_run.add_argument("--no-persistent-playback", dest="persistent_playback", action="store_false", default=None, help="Disable keep-open playback stream")
+    p_run.add_argument("--no-aec", dest="enable_aec", action="store_false", default=None, help="Disable automatic PipeWire WebRTC AEC virtual node routing")
     p_run.add_argument("--ui-sock", default=None, help="Unix socket path for Local UI Event Bus")
     p_run.add_argument("--ui-ws-port", type=int, default=0, help="Optional localhost WebSocket port for UI clients")
     p_run.add_argument("--idle-timeout", type=float, default=60.0)

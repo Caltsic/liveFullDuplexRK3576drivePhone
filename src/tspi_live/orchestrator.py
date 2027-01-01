@@ -15,13 +15,14 @@ Connects:
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import contextlib
 import re
 import time
 from typing import Any, Callable
 
-from .audio_io import AudioIO, create_audio_io, pcm16_rms
-from .bluetooth_audio import BluetoothAudioDevice, BluetoothAudioManager
+from .audio_io import AudioIO, PipeWireAudioIO, create_audio_io, pcm16_rms
+from .bluetooth_audio import BluetoothAudioDevice, BluetoothAudioManager, discover_pipewire_aec_nodes
 from .config import AppConfig
 from .events import AssistantState, PendingConfirmation, ToolCallItem, UIEvent, VoiceEvent
 from .exceptions import ConfirmationError
@@ -40,8 +41,15 @@ DIRECT_HAND_EYE_TOOLS: frozenset[str] = frozenset(
         "phone_key",
         "phone_open_app",
         "phone_scroll_find",
+        "phone_read_screen",
     }
 )
+
+_ECHO_NORM_RE = re.compile(r"[\s，。！？!?.,;；:、\"'“”‘’（）()\[\]【】\-—~`]+")
+
+
+def _normalize_transcript_for_echo(text: str) -> str:
+    return _ECHO_NORM_RE.sub("", (text or "").strip().lower())
 
 _CLAUSE_SPLIT_RE = re.compile(r"[，。！？!?.,;；:\n]+")
 _NON_STOP_PREFIXES: tuple[str, ...] = (
@@ -68,23 +76,23 @@ _NON_STOP_PREFIXES: tuple[str, ...] = (
 
 LIVE_VOICE_SYSTEM_INSTRUCTION = (
     "你是运行在立创·泰山派 RK3576 上的全双工视觉语音手机助手，实时看着通过 USB 连接的安卓手机画面。\n"
-    "画面上可点击控件旁标有彩色数字编号(#ref)，点击后的下一帧会出现极淡的红色落点圆圈，若点偏了请立刻看画面自纠偏。\n"
+    "画面上可点击控件旁标有彩色数字编号(#ref)，每次直接操作都会同步推送最新画面，并在工具返回中附带结构化 `post_screen`（含当前 `package`、`ime_visible`、`screen_changed`、`diff_summary` 与按阅读顺序排列的 `elements` 清单，每项含 `ref/text/desc/role/id/box[0..1000]`）。\n"
     "请使用简洁、自然、口语化的中文回复（1-2句话，避免冗长列举或 Markdown 符号）。\n"
-    "主驾操作原则：\n"
-    "1) 85% 的日常看屏与操作由你亲自直接完成，边看边聊、边说边调：\n"
-    "   - 点击按钮/列表项：调用 `phone_tap`，有清晰可见文字时优先传 `text`（可同时带 `#ref`），纯图标无文字按钮传 `ref` 或归一化 `(x, y)`。\n"
-    "   - 滑屏/刷视频/翻页：调用 `phone_swipe(direction='down'|'up'|'left'|'right')`（`down` 向下浏览更多内容）。\n"
-    "   - 输入中文/英文并搜索：调用 `phone_type_text`。\n"
-    "   - 返回/回桌面/音量/静音：调用 `phone_key` 或 `phone_quick_action`。\n"
-    "   - 打开应用/系统设置/直达链接：调用 `phone_open_app`；长列表找某一项调用 `phone_scroll_find`。\n"
-    "   - 查电量/Wi-Fi/蓝牙/当前状态：调用 `phone_get_status(include_sysinfo=true)`。\n"
-    "   - 连续快速微调（如连滑多下、连续调音量）不需要每次播报时，可传 `silent=true`。\n"
-    "   - 实时口头纠偏（Live Steering）：用户边看边说「往回滑一点 / 再往下 / 别点那个点上面那个 / 停一下看看这个」时，立刻按当前最新画面执行微调并只用半句话确认。\n"
-    "2) 仅当需要后台无人值守的批量多页整理对比或复杂长表单流程时，调用 `delegate_deep_task` 交由后台专家异步执行，并简短告知用户正在处理。\n"
-    "3) 用户说「停下/别动/取消/不要操作了」时，立刻调用 `phone_interrupt` 急停。\n"
-    "4) 当任何操作触发安全防护返回 `need_confirm=true` 和 `confirm_token` 时，必须先口头向用户说明风险并征得明确同意，"
+    "严格手眼闭环原则：\n"
+    "1) **先看清再报喜**：绝不可在未核对 `post_screen`、`screen_changed` 或 `submitted` 前提前宣称“已发送/已删除/已完成”！不确定当前界面状态时，先调用 `phone_read_screen` 读取完整控件清单再操作。\n"
+    "2) **精准点击与 0-1000 坐标系**：\n"
+    "   - 点击按钮/列表项调用 `phone_tap`：有清晰文字优先传 `text`（可附 `ref`）；用 `ref` 时必须先对照 `post_screen.elements` 的 `text/desc/role/id`（绝不把头像 `avatar`/`icon` 当作评论正文点击！）。\n"
+    "   - 需要按位置点击或拖动时，坐标 `(x, y)` 严格使用 **`0..1000` 归一化网格**（0=左上，1000=右下，与 `box` 完全一致），严禁猜测物理像素坐标！\n"
+    "3) **防重复发评论与防误滑**：\n"
+    "   - 输入文字调用 `phone_type_text`；若 `submit=true` 返回 `submitted=false`，说明文字已输入但未发出去，**绝不可再次调用 `phone_type_text`**，应根据 `send_buttons` 或 `post_screen.elements` 点击发送按钮。\n"
+    "   - 滑屏调用 `phone_swipe(direction='down'|'up'|'left'|'right')`（`down` 向下浏览更多内容），先看返回的 `screen_changed` 和 `diff_summary` 再决定是否继续滑，避免盲目连滑。\n"
+    "   - 连续快速微调（如连滑/调音量）不需要每次播报时可传 `silent=true`；实时口头纠偏时按最新 `post_screen` 立刻微调并简短确认。\n"
+    "   - 返回/回桌面/音量调用 `phone_key` 或 `phone_quick_action`；打开应用/设置调用 `phone_open_app`；长列表查找调用 `phone_scroll_find`；查电量/状态调用 `phone_get_status(include_sysinfo=true)`。\n"
+    "4) **复杂纠偏果断委派专家**：当直接操作连续失败或偏离目标 2 次以上（如长按撤回评论、多层弹窗、多页整理对比、复杂表单），立刻调用 `delegate_deep_task` 交由后台专家精确完成，不要盲目反复试错。\n"
+    "5) 用户说「停下/别动/取消/不要操作了」时，立刻调用 `phone_interrupt` 急停。\n"
+    "6) 触发安全防护返回 `need_confirm=true` 和 `confirm_token` 时，必须先口头说明风险并征得明确同意，"
     "仅在用户明确同意后调用 `phone_confirm_action(decision='approve', confirm_token=...)`，拒绝则调用 `decision='deny'`，绝不可擅自确认。\n"
-    "5) 当用户明确道别或结束对话（如「拜拜/退下吧/结束了/再见/不用了」）时，调用 `end_voice_session`，收到工具响应后再说一句简短自然的道别语。"
+    "7) 用户明确道别（如「拜拜/退下吧/结束了/再见/不用了」）时，调用 `end_voice_session`，收到工具响应后再说一句简短自然的道别语。"
 )
 
 
@@ -105,19 +113,19 @@ def build_fast_brain_tool_declarations(
             {
                 "name": "phone_tap",
                 "description": (
-                    "Tap, double-tap, or long-press a UI element visible on the live phone screen. "
-                    "Prefer `text` (visible Chinese/English label) when readable; use `ref` (colored #ref badge) "
-                    "for icon-only targets; or normalized (x, y) in [0,1] as fallback. Guard-checked."
+                    "Tap, double-tap, or long-press a UI element on the phone screen and synchronously return updated `post_screen`. "
+                    "Prefer visible `text` when readable; cross-check `post_screen.elements` (`text/desc/role/id`) before passing `ref`; "
+                    "when using coordinates, `(x, y)` MUST be on the `0..1000` normalized grid (`0=left/top, 1000=right/bottom`, NEVER raw pixels). Guard-checked."
                 ),
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
                         "text": {"type": "STRING", "description": "Visible label text on the target button or list row."},
-                        "ref": {"type": "INTEGER", "description": "Colored #ref badge number shown on the live frame."},
-                        "x": {"type": "NUMBER", "description": "Optional normalized x coordinate in [0, 1]."},
-                        "y": {"type": "NUMBER", "description": "Optional normalized y coordinate in [0, 1]."},
+                        "ref": {"type": "INTEGER", "description": "Colored #ref badge number verified against post_screen.elements."},
+                        "x": {"type": "NUMBER", "description": "Normalized x coordinate in 0..1000 (0=left, 1000=right). NEVER raw pixels."},
+                        "y": {"type": "NUMBER", "description": "Normalized y coordinate in 0..1000 (0=top, 1000=bottom). NEVER raw pixels."},
                         "double_tap": {"type": "BOOLEAN", "description": "Double-tap (e.g. like video)."},
-                        "long_press_ms": {"type": "INTEGER", "description": "Optional long-press hold duration in ms."},
+                        "long_press_ms": {"type": "INTEGER", "description": "Optional long-press hold duration in ms (e.g. 700)."},
                         "silent": {"type": "BOOLEAN", "description": "Suppress follow-up speech for rapid steering taps."},
                     },
                 },
@@ -127,17 +135,18 @@ def build_fast_brain_tool_declarations(
             {
                 "name": "phone_swipe",
                 "description": (
-                    "Swipe/scroll the phone screen. direction='down' scrolls down to reveal lower content; "
-                    "'up' scrolls up; 'left'/'right' switch pages. Supports explicit normalized endpoints. Guard-checked."
+                    "Swipe/scroll the phone screen and synchronously return `screen_changed`, `diff_summary`, and `post_screen`. "
+                    "direction='down' scrolls down to reveal lower content; 'up' scrolls up; 'left'/'right' switch pages. "
+                    "Optional endpoints `(x1, y1, x2, y2)` use the `0..1000` normalized grid. Guard-checked."
                 ),
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
                         "direction": {"type": "STRING", "enum": ["down", "up", "left", "right"]},
-                        "x1": {"type": "NUMBER"},
-                        "y1": {"type": "NUMBER"},
-                        "x2": {"type": "NUMBER"},
-                        "y2": {"type": "NUMBER"},
+                        "x1": {"type": "NUMBER", "description": "Optional start x in 0..1000."},
+                        "y1": {"type": "NUMBER", "description": "Optional start y in 0..1000."},
+                        "x2": {"type": "NUMBER", "description": "Optional end x in 0..1000."},
+                        "y2": {"type": "NUMBER", "description": "Optional end y in 0..1000."},
                         "distance_ratio": {"type": "NUMBER", "description": "Swipe span ratio 0.15..0.85 (default 0.55)."},
                         "silent": {"type": "BOOLEAN", "description": "Suppress follow-up speech during rapid scrolling."},
                     },
@@ -147,7 +156,11 @@ def build_fast_brain_tool_declarations(
         _nb(
             {
                 "name": "phone_type_text",
-                "description": "Type Chinese, Unicode, Emoji, or ASCII text into the focused field or target input box. Guard-checked.",
+                "description": (
+                    "Type Chinese, Unicode, Emoji, or ASCII text into the focused field or target input box, then synchronously verify `post_screen`. "
+                    "When `submit=true`, verifies whether the draft actually submitted and auto-taps a safe visible Send button if Enter did not submit. "
+                    "If `submitted=false`, NEVER re-call `phone_type_text`; tap the send button in `send_buttons`/`post_screen.elements`. Guard-checked."
+                ),
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
@@ -155,10 +168,21 @@ def build_fast_brain_tool_declarations(
                         "ref": {"type": "INTEGER", "description": "Optional #ref of the input box to focus first."},
                         "locator_text": {"type": "STRING", "description": "Optional visible placeholder/label of the input box."},
                         "clear_first": {"type": "BOOLEAN"},
-                        "submit": {"type": "BOOLEAN", "description": "Press Enter/Search after typing."},
+                        "submit": {"type": "BOOLEAN", "description": "Submit/send after typing (auto-verifies and taps Send if needed)."},
                     },
                     "required": ["text"],
                 },
+            }
+        ),
+        _nb(
+            {
+                "name": "phone_read_screen",
+                "description": (
+                    "Read-only fresh perception: immediately pushes a crisp #ref SoM frame and returns structured `post_screen` "
+                    "(package, ime_visible, focused_input, and Top 26 elements with ref/text/desc/role/id/box[0..1000]). "
+                    "Call this whenever unsure what is on screen or to verify an action before speaking."
+                ),
+                "parameters": {"type": "OBJECT", "properties": {}},
             }
         ),
         _nb(
@@ -431,6 +455,16 @@ class DualBrainOrchestrator:
         self._pending_bg_notices: list[str] = []
         self._user_speaking_until: float = 0.0
 
+        # Software self-echo defense-in-depth & consecutive direct hand-eye failure escalation
+        self._recent_assistant_utterances: deque[tuple[float, str]] = deque(maxlen=64)
+        self._echo_input_chunks: list[tuple[float, str]] = []
+        self._last_assistant_speech_mono: float = 0.0
+        self._last_echo_mono: float = 0.0
+        self._last_genuine_user_mono: float = 0.0
+        self._last_direct_action_sig: tuple[float, str, str] | None = None
+        self._consecutive_direct_failures: int = 0
+        self._aec_active: bool = False
+
         # Observability counters (useful for diagnostics & automated verification)
         self.metrics: dict[str, Any] = {
             "sessions_started": 0,
@@ -444,6 +478,10 @@ class DualBrainOrchestrator:
             "bt_disconnects": 0,
             "bt_reconnects": 0,
             "audio_capture_restarts": 0,
+            "suspected_echo_count": 0,
+            "echo_suppressed_actions": 0,
+            "sync_vision_pushes": 0,
+            "aec_active": False,
             "farewell_completed": False,
             "last_close_reason": "",
             "input_transcripts": [],
@@ -591,6 +629,13 @@ class DualBrainOrchestrator:
                             self._active_direct_tokens.clear()
                             self._clear_pending_confirmation()
                             self._user_speaking_until = 0.0
+                            self._recent_assistant_utterances.clear()
+                            self._echo_input_chunks.clear()
+                            self._last_assistant_speech_mono = 0.0
+                            self._last_echo_mono = 0.0
+                            self._last_genuine_user_mono = 0.0
+                            self._last_direct_action_sig = None
+                            self._consecutive_direct_failures = 0
                             self.metrics["farewell_completed"] = False
 
                             self._active_sys_prompt = sys_prompt
@@ -669,36 +714,86 @@ class DualBrainOrchestrator:
                     with contextlib.suppress(Exception):
                         await self.audio.stop_playback()
 
-    async def _prepare_bluetooth_hfp_audio(self, *, start_monitor: bool = True) -> BluetoothAudioDevice | None:
-        """Auto-lock connected Bluetooth headset to HFP mSBC full-duplex (or revert to configured defaults)."""
-        if self.bt_audio is None:
-            return None
+    async def _detect_pipewire_aec_pair(self) -> tuple[str | None, str | None]:
+        """Return `(aec_source, aec_sink)` when PipeWire WebRTC AEC is enabled, healthy, and loop-free."""
+        if not self.config.audio.enable_aec or self.config.audio.backend != "pipewire":
+            return None, None
+        # Never split AEC across a manually pinned capture OR playback device (would drop AEC reference)
+        if self.config.audio.capture_device is not None or self.config.audio.playback_device is not None:
+            return None, None
         try:
-            dev = await self.bt_audio.ensure_hfp_duplex(set_default=True, reconnect_if_missing=True)
-        except Exception as exc:
-            await self._emit_ui("bt_audio_error", {"error": str(exc)})
-            return None
+            if self.bt_audio is not None:
+                info = await self.bt_audio.detect_aec_nodes(
+                    source_name=self.config.audio.aec_source_name,
+                    sink_name=self.config.audio.aec_sink_name,
+                )
+            elif isinstance(self.audio, PipeWireAudioIO):
+                info = await discover_pipewire_aec_nodes(
+                    source_name=self.config.audio.aec_source_name,
+                    sink_name=self.config.audio.aec_sink_name,
+                )
+            else:
+                return None, None
+        except Exception:
+            return None, None
+        if info.get("available") and info.get("source_name") and info.get("sink_name"):
+            return str(info["source_name"]), str(info["sink_name"])
+        return None, None
+
+    async def _prepare_bluetooth_hfp_audio(self, *, start_monitor: bool = True) -> BluetoothAudioDevice | None:
+        """Auto-lock connected Bluetooth headset to HFP mSBC full-duplex and prefer healthy PipeWire WebRTC AEC."""
+        dev: BluetoothAudioDevice | None = None
+        if self.bt_audio is not None:
+            try:
+                dev = await self.bt_audio.ensure_hfp_duplex(set_default=True, reconnect_if_missing=True)
+            except Exception as exc:
+                await self._emit_ui("bt_audio_error", {"error": str(exc)})
+                dev = None
+
+        was_aec = self._aec_active
+        aec_src, aec_sink = await self._detect_pipewire_aec_pair()
+        aec_active = bool(aec_src and aec_sink)
+        self._aec_active = aec_active
+        self.metrics["aec_active"] = aec_active
+
         if dev is not None and dev.is_hfp_duplex_ready:
             await self.audio.rebind_devices(
                 capture_device=(
                     self.config.audio.capture_device
                     if self.config.audio.capture_device is not None
-                    else dev.source_name
+                    else (aec_src or dev.source_name)
                 ),
                 playback_device=(
                     self.config.audio.playback_device
                     if self.config.audio.playback_device is not None
-                    else dev.sink_name
+                    else (aec_sink or dev.sink_name)
                 ),
             )
-            await self._emit_ui("bt_audio_ready", dev.as_dict())
-        else:
-            # Revert any previously bound BT node names back to configured defaults (Defect #7)
+            payload = dev.as_dict()
+            payload["aec_active"] = aec_active
+            if aec_active:
+                payload["aec_source"] = aec_src
+                payload["aec_sink"] = aec_sink
+            await self._emit_ui("bt_audio_ready", payload)
+        elif self.bt_audio is not None or aec_active or was_aec:
+            # Revert any previously bound BT node names back to configured defaults (or active PipeWire AEC)
             await self.audio.rebind_devices(
-                capture_device=self.config.audio.capture_device,
-                playback_device=self.config.audio.playback_device,
+                capture_device=(
+                    self.config.audio.capture_device
+                    if self.config.audio.capture_device is not None
+                    else aec_src
+                ),
+                playback_device=(
+                    self.config.audio.playback_device
+                    if self.config.audio.playback_device is not None
+                    else aec_sink
+                ),
             )
-        if start_monitor and (dev is not None or self.bt_audio.target_mac or self.bt_audio.name_hint):
+        if (
+            self.bt_audio is not None
+            and start_monitor
+            and (dev is not None or self.bt_audio.target_mac or self.bt_audio.name_hint)
+        ):
             self.bt_audio.start_monitor(
                 on_reconnected=self._on_bt_audio_reconnected,
                 on_disconnected=self._on_bt_audio_disconnected,
@@ -715,18 +810,24 @@ class DualBrainOrchestrator:
 
     async def _on_bt_audio_reconnected(self, dev: BluetoothAudioDevice) -> None:
         self.metrics["bt_reconnects"] += 1
-        await self._emit_ui("bt_audio_reconnected", dev.as_dict())
+        aec_src, aec_sink = await self._detect_pipewire_aec_pair()
+        aec_active = bool(aec_src and aec_sink)
+        self._aec_active = aec_active
+        self.metrics["aec_active"] = aec_active
+        payload = dev.as_dict()
+        payload["aec_active"] = aec_active
+        await self._emit_ui("bt_audio_reconnected", payload)
         if (self.is_session_active or self._reconnecting) and not self._ending_session and not self._stop_requested:
             await self.audio.rebind_devices(
                 capture_device=(
                     self.config.audio.capture_device
                     if self.config.audio.capture_device is not None
-                    else dev.source_name
+                    else (aec_src or dev.source_name)
                 ),
                 playback_device=(
                     self.config.audio.playback_device
                     if self.config.audio.playback_device is not None
-                    else dev.sink_name
+                    else (aec_sink or dev.sink_name)
                 ),
                 force_restart=True,
             )
@@ -868,6 +969,39 @@ class DualBrainOrchestrator:
             self._input_transcript_chunks.clear()
         return matched
 
+    def _is_likely_self_echo(self, user_text: str, now_mono: float, *, finished: bool = False) -> bool:
+        """Detect acoustic self-echo fragments (including streamed 1-3 char chunks) within the <1.0s echo window."""
+        cutoff_in = now_mono - 1.8
+        self._echo_input_chunks = [(ts, ch) for ts, ch in self._echo_input_chunks if ts >= cutoff_in]
+        norm_u = _normalize_transcript_for_echo(user_text)
+        if norm_u:
+            self._echo_input_chunks.append((now_mono, norm_u))
+            while len(self._echo_input_chunks) > 1 and sum(len(c) for _, c in self._echo_input_chunks) > 48:
+                self._echo_input_chunks.pop(0)
+        joined_in = "".join(c for _, c in self._echo_input_chunks)
+        self._last_echo_input_joined_len = len(joined_in)
+        if finished:
+            self._echo_input_chunks.clear()
+
+        # Real HFP earcup->mic acoustic echo arrives while speaking or within ~1.0s of playback end;
+        # never flag user replies arriving >1.0s later (e.g. answering an assistant question).
+        if not self._model_speaking and (now_mono - self._last_assistant_speech_mono) > 1.0:
+            return False
+        cutoff = now_mono - 2.2
+        recent_parts = [txt for ts, txt in self._recent_assistant_utterances if ts >= cutoff]
+        if not recent_parts:
+            return False
+        joined_assistant = "".join(recent_parts)
+
+        # Match single chunk OR accumulated rolling chunk buffer against recent assistant speech
+        if len(norm_u) >= 2 and any(norm_u == part for part in recent_parts):
+            return True
+        if len(norm_u) >= 4 and norm_u in joined_assistant:
+            return True
+        if len(joined_in) >= 2 and joined_in in joined_assistant:
+            return True
+        return False
+
     async def _handle_voice_event(self, transport: VoiceTransport, ev: VoiceEvent) -> None:
         if ev.kind == "usage":
             await self._emit_ui("usage", dict(ev.detail))
@@ -909,14 +1043,38 @@ class DualBrainOrchestrator:
 
         if ev.kind == "input_transcript":
             finished = bool(ev.detail.get("finished", False))
+            now_tr = time.monotonic()
+            norm_frag = _normalize_transcript_for_echo(ev.text)
+            in_echo_window = (
+                self._model_speaking
+                or (now_tr - self._last_assistant_speech_mono) <= 1.0
+                or (now_tr - self._last_echo_mono) <= 1.0
+            )
+            suspected_echo = self._is_likely_self_echo(ev.text, now_tr, finished=finished)
+            acc_len = getattr(self, "_last_echo_input_joined_len", len(norm_frag))
             self.metrics["input_transcripts"].append(ev.text)
-            self.vision.notify_user_speech()
-            self._user_speaking_until = 0.0 if finished else (time.monotonic() + 1.5)
-            await self._emit_ui("transcript", {"role": "user", "text": ev.text, "final": finished})
-            # Reactive L0 safety barge-in over rolling transcript chunks while phone work is active
-            is_stop = self._record_and_check_interrupt_transcript(ev.text, finished=finished)
-            if is_stop and (self._is_slow_brain_running() or self._direct_action_in_flight):
-                await self.interrupt_all(reason="asr_barge_in_stop")
+            if suspected_echo:
+                self._last_echo_mono = now_tr
+                self.metrics["suspected_echo_count"] += 1
+                await self._emit_ui("echo_suspected", {"text": ev.text, "final": finished})
+            else:
+                # Avoid letting an isolated 1-char streamed echo fragment disarm the duplicate-swipe echo gate
+                # while inside the active echo window; advance once accumulated non-echo text >=2 chars or outside window.
+                if norm_frag and (acc_len >= 2 or not in_echo_window):
+                    self._last_genuine_user_mono = now_tr
+                self.vision.notify_user_speech()
+            self._user_speaking_until = 0.0 if finished else (now_tr + 1.5)
+            await self._emit_ui(
+                "transcript",
+                {"role": "user", "text": ev.text, "final": finished, "suspected_echo": suspected_echo},
+            )
+            # Reactive L0 safety barge-in over rolling transcript chunks while phone work is active.
+            # Fail safe on explicit emergency stop words (NEVER block `<2 ms` user barge-in stop!).
+            allow_stop_check = (not suspected_echo) or self.phone.is_interrupt_utterance(ev.text)
+            if allow_stop_check:
+                is_stop = self._record_and_check_interrupt_transcript(ev.text, finished=finished)
+                if is_stop and (self._is_slow_brain_running() or self._direct_action_in_flight):
+                    await self.interrupt_all(reason="asr_barge_in_stop")
             if finished:
                 await self._flush_pending_bg_notices()
             return
@@ -924,6 +1082,7 @@ class DualBrainOrchestrator:
         if ev.kind == "audio":
             self._user_speaking_until = 0.0
             self._model_speaking = True
+            self._last_assistant_speech_mono = time.monotonic()
             self._set_vision_speaking(True)
             if self._awaiting_tool_followup:
                 self._saw_post_tool_content = True
@@ -938,6 +1097,11 @@ class DualBrainOrchestrator:
             return
 
         if ev.kind == "output_transcript":
+            now_out = time.monotonic()
+            self._last_assistant_speech_mono = now_out
+            norm_out = _normalize_transcript_for_echo(ev.text)
+            if norm_out:
+                self._recent_assistant_utterances.append((now_out, norm_out))
             if self._awaiting_tool_followup:
                 self._saw_post_tool_content = True
             self.metrics["output_transcripts"].append(ev.text)
@@ -977,6 +1141,7 @@ class DualBrainOrchestrator:
             self._turn_saw_audio = False
             self._user_speaking_until = 0.0
             self._input_transcript_chunks.clear()
+            self._echo_input_chunks.clear()
             await self.audio.mark_turn_complete()
             await self._emit_ui("turn_complete", {"ending_session": self._ending_session})
             if self._ending_session:
@@ -1281,30 +1446,80 @@ class DualBrainOrchestrator:
         *,
         call_id: str = "",
     ) -> tuple[dict[str, Any], str]:
-        """Execute a direct `NON_BLOCKING` Live hand-eye action through `ActionGuard` + async Push-on-Change."""
+        """Execute a direct `NON_BLOCKING` Live hand-eye action through `ActionGuard` + synchronous single-observe vision."""
         self.metrics["direct_tool_calls"] += 1
         raw_silent = args.get("silent")
         want_silent = bool(raw_silent) if raw_silent is not None else False
         explicit_loud = raw_silent is False
         spoke_already = bool(self._model_speaking or self._turn_saw_audio)
+
+        # Defense-in-depth echo-duplicate swipe suppression: if the exact same swipe direction arrives
+        # within 2.5s of swipe #1 start AND only suspected assistant self-echo (no genuine user speech)
+        # occurred after swipe #1 started, suppress the ghost duplicate without blocking user swipes.
+        now_act = time.monotonic()
+        if name == "phone_swipe":
+            dir_sig = str(args.get("direction") or "").strip().lower()
+            if dir_sig and self._last_direct_action_sig is not None:
+                prev_ts, prev_name, prev_sig = self._last_direct_action_sig
+                if (
+                    prev_name == "phone_swipe"
+                    and prev_sig == dir_sig
+                    and (now_act - prev_ts) <= 2.5
+                    and self._last_echo_mono > prev_ts
+                    and self._last_genuine_user_mono <= prev_ts
+                ):
+                    self.metrics["echo_suppressed_actions"] += 1
+                    return (
+                        {
+                            "ok": False,
+                            "error": "duplicate_echo_suppressed",
+                            "message": "Ignored suspected acoustic-echo duplicate swipe.",
+                        },
+                        "SILENT",
+                    )
+
         prev_state = self._state
         tok = self.phone.create_cancel_token(f"direct:{name}")
         tok_key = call_id or tok.task_id
-        # Hold vision action gate until after `_set_state()`, `stale_refresh`, and `notify_action_completed()`
-        # so yielding UIEventBus broadcasts cannot wake `_adaptive_loop` prematurely before cooldown is armed.
+        # Hold vision action gate until after `_set_state()`, synchronous `push_raw_frame()`, and cooldown
+        # so yielding UIEventBus broadcasts cannot wake `_adaptive_loop` prematurely for a duplicate dump.
         self._vision_begin_action()
         try:
             self._direct_actions_in_flight += 1
             self._active_direct_tokens[tok_key] = tok
             try:
-                await self._set_state(AssistantState.EXECUTING_PHONE, reason=f"direct:{name}")
-                res = await self.phone.execute_direct_tool(name, args, cancel_token=tok)
+                if name != "phone_read_screen":
+                    await self._set_state(AssistantState.EXECUTING_PHONE, reason=f"direct:{name}")
+                if name == "phone_read_screen":
+                    settle_sec: float | None = 0.0
+                elif name == "phone_swipe":
+                    settle_sec = self.config.vision.post_swipe_delay_sec
+                elif name == "phone_open_app":
+                    settle_sec = max(0.45, self.config.vision.post_swipe_delay_sec)
+                elif name == "phone_type_text" and bool(args.get("submit", False)):
+                    settle_sec = max(0.22, self.config.vision.post_action_delay_sec)
+                else:
+                    settle_sec = self.config.vision.post_action_delay_sec
+                res = await self.phone.execute_direct_tool(
+                    name,
+                    args,
+                    cancel_token=tok,
+                    capture_post_screen=True,
+                    post_settle_sec=settle_sec,
+                    vision_max_width=self.config.vision.max_width,
+                    vision_max_bytes=self.config.vision.max_jpeg_bytes,
+                    include_raw_frame=True,
+                )
             except Exception as exc:
-                await self._set_state(prev_state, reason="direct_error")
+                if name != "phone_read_screen":
+                    await self._set_state(prev_state, reason="direct_error")
                 return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, "WHEN_IDLE"
             finally:
                 self._active_direct_tokens.pop(tok_key, None)
                 self._direct_actions_in_flight = max(0, self._direct_actions_in_flight - 1)
+
+            # ALWAYS strip binary raw frame before any JSON serialization into `toolResponse`
+            raw_frame = res.pop("_raw_vision_frame", None)
 
             if res.get("need_confirm") and isinstance(res.get("confirmation"), dict):
                 self.vision.pause()
@@ -1317,42 +1532,107 @@ class DualBrainOrchestrator:
                 )
                 return res, "INTERRUPT"
 
-            await self._set_state(
-                AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
-                reason=f"direct_done:{name}",
+            # Preserve `SPEAKING` (or current state) on read-only `phone_read_screen` which never entered EXECUTING_PHONE
+            if name != "phone_read_screen":
+                await self._set_state(
+                    AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
+                    reason=f"direct_done:{name}",
+                )
+
+            raw_xy = res.get("tap_xy")
+            tap_xy = (
+                (int(raw_xy[0]), int(raw_xy[1]))
+                if isinstance(raw_xy, (list, tuple)) and len(raw_xy) == 2
+                else None
             )
 
-            # Auto-heal StaleElementError / ElementNotFoundError by pushing a fresh SoM frame immediately
+            # Push the already-captured raw frame synchronously BEFORE returning `toolResponse` so Live's
+            # visual eyes (JPEG + SoM + click-echo) and text eyes (`post_screen.elements`) stay 100% synced
+            # with ZERO duplicate ADB UI dump!
+            raw_suppressed = bool(
+                raw_frame is not None and (raw_frame.get("flag_secure") or raw_frame.get("has_password"))
+            )
+            pushed_sync = False
+            if raw_frame is not None and self.vision.is_running and not self.vision.is_paused:
+                push_raw_fn = getattr(self.vision, "push_raw_frame", None)
+                if callable(push_raw_fn):
+                    pushed_sync = bool(
+                        await push_raw_fn(
+                            raw_frame,
+                            annotate_som=True,
+                            click_echo_xy=tap_xy,
+                            reason=f"post_action:{name}",
+                            force=True,
+                        )
+                    )
+                    if pushed_sync:
+                        self.metrics["sync_vision_pushes"] += 1
+
+            # Auto-heal StaleElementError / ElementNotFoundError / coordinates_out_of_range
             if res.get("needs_frame_refresh"):
-                if self.vision.is_running:
+                if pushed_sync:
+                    res["refreshed_frame_pushed"] = True
+                elif raw_suppressed:
+                    res["refreshed_frame_pushed"] = False
+                elif self.vision.is_running:
                     pushed = await self.vision.push_now(force=True, annotate_som=True, reason=f"stale_refresh:{name}")
                     res["refreshed_frame_pushed"] = pushed
+                self._consecutive_direct_failures += 1
+                if self._consecutive_direct_failures >= 2:
+                    res["escalation_hint"] = (
+                        "连续多次直接操作未命中或越界，建议调用 delegate_deep_task 交给后台专家精确完成，"
+                        "或先对照最新 post_screen.elements 核对目标。"
+                    )
                 return res, "WHEN_IDLE"
 
             if res.get("ok"):
-                raw_xy = res.get("tap_xy")
-                tap_xy = (
-                    (int(raw_xy[0]), int(raw_xy[1]))
-                    if isinstance(raw_xy, (list, tuple)) and len(raw_xy) == 2
-                    else None
-                )
-                # Non-blocking async Push-on-Change (+120ms tap / +420ms swipe) — never delays toolResponse!
-                self.vision.notify_action_completed(name, tap_xy=tap_xy)
-                # Avoid duplicate confirmation speech / self-over-swiping on pure scroll/key gestures when
-                # model already spoke during this turn, while preserving speak-then-inspect for tap/type_text
-                # and honoring explicit `silent=False`.
+                if name != "phone_read_screen":
+                    sig_val = str(args.get("direction") or args.get("text") or args.get("ref") or "").strip().lower()
+                    # Stamp action start time (`now_act`) so echoes arriving DURING swipe #1 are caught!
+                    self._last_direct_action_sig = (now_act, name, sig_val)
+                    if not pushed_sync and not raw_suppressed:
+                        # Fallback for controllers/mocks without `observe()`: keep async Push-on-Change
+                        self.vision.notify_action_completed(name, tap_xy=tap_xy)
+
+                    if (bool(args.get("submit", False)) and res.get("submitted") is False) or res.get("needs_send_tap"):
+                        self._consecutive_direct_failures += 1
+                    elif res.get("screen_changed") is False and name in ("phone_tap", "phone_swipe"):
+                        self._consecutive_direct_failures += 1
+                    else:
+                        self._consecutive_direct_failures = 0
+
+                    if self._consecutive_direct_failures >= 2:
+                        res["escalation_hint"] = (
+                            "连续 2 次直接操作未达到预期效果，建议改用 delegate_deep_task 交给后台专家精确完成，"
+                            "或先调用 phone_read_screen 核对控件。"
+                        )
+
+                if name == "phone_read_screen":
+                    return res, "WHEN_IDLE"
+
+                # Avoid duplicate confirmation speech on pure scroll/key gestures when model already spoke
+                # AND the screen actually changed cleanly (never silence when stuck or escalating!).
                 auto_silent = (
                     not explicit_loud
                     and (spoke_already or self._model_speaking or self._turn_saw_audio)
                     and name in ("phone_swipe", "phone_key")
+                    and res.get("screen_changed") is not False
+                    and not res.get("escalation_hint")
                 )
                 return res, ("SILENT" if (want_silent or auto_silent) else "WHEN_IDLE")
 
+            if res.get("error") not in ("task_cancelled", "duplicate_echo_suppressed"):
+                self._consecutive_direct_failures += 1
+                if self._consecutive_direct_failures >= 2:
+                    res["escalation_hint"] = (
+                        "连续多次直接操作失败，建议改用 delegate_deep_task 交给后台专家精确完成。"
+                    )
             return res, "WHEN_IDLE"
         finally:
             self._vision_end_action()
 
     async def _start_slow_brain_task(self, *, goal: str, complexity: str, call_id: str) -> dict[str, Any]:
+        self._consecutive_direct_failures = 0
         # Cancel any previous slow-brain background task before launching the new one
         if self._is_slow_brain_running():
             self.phone.interrupt(reason=f"preempted_by:{goal[:24]}")
@@ -1725,73 +2005,106 @@ class DualBrainOrchestrator:
         await self._emit_ui("confirm_resolved", {"decision": "approve", "action_summary": pending.action_summary})
 
         if pending.source == "direct":
-            self._direct_actions_in_flight += 1
-            tok = self.phone.create_cancel_token(f"confirm:{pending.replay_kind}")
-            tok_key = call_id or tok.task_id
-            self._active_direct_tokens[tok_key] = tok
-            await self._set_state(AssistantState.EXECUTING_PHONE, reason=f"confirm_replay_direct:{pending.replay_kind}")
+            self._vision_begin_action()
             try:
-                res = await self.phone.execute_direct_tool(
-                    pending.replay_kind,
-                    pending.replay_args,
-                    confirm_token=pending.confirm_token,
-                    cancel_token=tok,
-                )
-            except Exception as exc:
+                self._direct_actions_in_flight += 1
+                tok = self.phone.create_cancel_token(f"confirm:{pending.replay_kind}")
+                tok_key = call_id or tok.task_id
+                self._active_direct_tokens[tok_key] = tok
+                await self._set_state(AssistantState.EXECUTING_PHONE, reason=f"confirm_replay_direct:{pending.replay_kind}")
+                try:
+                    res = await self.phone.execute_direct_tool(
+                        pending.replay_kind,
+                        pending.replay_args,
+                        confirm_token=pending.confirm_token,
+                        cancel_token=tok,
+                        capture_post_screen=True,
+                        vision_max_width=self.config.vision.max_width,
+                        vision_max_bytes=self.config.vision.max_jpeg_bytes,
+                        include_raw_frame=True,
+                    )
+                except Exception as exc:
+                    if not self._ending_session:
+                        self.vision.resume()
+                        if self.is_session_active:
+                            await self._set_state(
+                                AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
+                                reason="confirm_replay_direct_error",
+                            )
+                    return {
+                        "ok": False,
+                        "decision": "approved_error",
+                        "source": "direct",
+                        "error": getattr(exc, "code", type(exc).__name__),
+                        "message": str(exc),
+                    }
+                finally:
+                    self._active_direct_tokens.pop(tok_key, None)
+                    self._direct_actions_in_flight = max(0, self._direct_actions_in_flight - 1)
+
+                raw_frame = res.pop("_raw_vision_frame", None)
+
+                if res.get("need_confirm") and isinstance(res.get("confirmation"), dict):
+                    self.vision.pause()
+                    await self._set_state(AssistantState.NEED_CONFIRM, reason="confirm_replay_reblocked")
+                    await self._emit_ui("confirm_required", res["confirmation"])
+                    return {
+                        "ok": False,
+                        "need_confirm": True,
+                        "decision": "approved_reblocked",
+                        "source": "direct",
+                        "confirmation": res["confirmation"],
+                        "result": res,
+                    }
+
                 if not self._ending_session:
                     self.vision.resume()
-                    if self.is_session_active:
-                        await self._set_state(
-                            AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
-                            reason="confirm_replay_direct_error",
-                        )
-                return {
-                    "ok": False,
-                    "decision": "approved_error",
-                    "source": "direct",
-                    "error": getattr(exc, "code", type(exc).__name__),
-                    "message": str(exc),
-                }
-            finally:
-                self._active_direct_tokens.pop(tok_key, None)
-                self._direct_actions_in_flight = max(0, self._direct_actions_in_flight - 1)
-
-            if res.get("need_confirm") and isinstance(res.get("confirmation"), dict):
-                self.vision.pause()
-                await self._set_state(AssistantState.NEED_CONFIRM, reason="confirm_replay_reblocked")
-                await self._emit_ui("confirm_required", res["confirmation"])
-                return {
-                    "ok": False,
-                    "need_confirm": True,
-                    "decision": "approved_reblocked",
-                    "source": "direct",
-                    "confirmation": res["confirmation"],
-                    "result": res,
-                }
-
-            if not self._ending_session:
-                self.vision.resume()
-            if self.is_session_active and not self._ending_session:
-                await self._set_state(
-                    AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
-                    reason="confirm_direct_done",
-                )
-            if res.get("needs_frame_refresh") and self.vision.is_running and not self._ending_session:
-                pushed = await self.vision.push_now(
-                    force=True,
-                    annotate_som=True,
-                    reason=f"confirm_stale_refresh:{pending.replay_kind}",
-                )
-                res["refreshed_frame_pushed"] = pushed
-            if res.get("ok"):
+                if self.is_session_active and not self._ending_session:
+                    await self._set_state(
+                        AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
+                        reason="confirm_direct_done",
+                    )
                 raw_xy = res.get("tap_xy")
                 tap_xy = (
                     (int(raw_xy[0]), int(raw_xy[1]))
                     if isinstance(raw_xy, (list, tuple)) and len(raw_xy) == 2
                     else None
                 )
-                self.vision.notify_action_completed(pending.replay_kind, tap_xy=tap_xy)
-            return {"ok": bool(res.get("ok", False)), "decision": "approved", "source": "direct", "result": res}
+                raw_suppressed = bool(
+                    raw_frame is not None and (raw_frame.get("flag_secure") or raw_frame.get("has_password"))
+                )
+                pushed_sync = False
+                if raw_frame is not None and self.vision.is_running and not self.vision.is_paused and not self._ending_session:
+                    push_raw_fn = getattr(self.vision, "push_raw_frame", None)
+                    if callable(push_raw_fn):
+                        pushed_sync = bool(
+                            await push_raw_fn(
+                                raw_frame,
+                                annotate_som=True,
+                                click_echo_xy=tap_xy,
+                                reason=f"confirm_post_action:{pending.replay_kind}",
+                                force=True,
+                            )
+                        )
+                        if pushed_sync:
+                            self.metrics["sync_vision_pushes"] += 1
+                if res.get("needs_frame_refresh") and self.vision.is_running and not self._ending_session:
+                    if pushed_sync:
+                        res["refreshed_frame_pushed"] = True
+                    elif raw_suppressed:
+                        res["refreshed_frame_pushed"] = False
+                    else:
+                        pushed = await self.vision.push_now(
+                            force=True,
+                            annotate_som=True,
+                            reason=f"confirm_stale_refresh:{pending.replay_kind}",
+                        )
+                        res["refreshed_frame_pushed"] = pushed
+                if res.get("ok") and not pushed_sync and not raw_suppressed:
+                    self.vision.notify_action_completed(pending.replay_kind, tap_xy=tap_xy)
+                return {"ok": bool(res.get("ok", False)), "decision": "approved", "source": "direct", "result": res}
+            finally:
+                self._vision_end_action()
 
         if pending.source == "fastpath":
             self._direct_actions_in_flight += 1

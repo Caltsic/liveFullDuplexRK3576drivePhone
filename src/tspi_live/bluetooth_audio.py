@@ -23,6 +23,8 @@ DEFAULT_HFP_PROFILE_PREFERENCE: tuple[str, ...] = (
     "headset-head-unit",
     "headset-head-unit-cvsd",
 )
+DEFAULT_AEC_SOURCE_NAME = "tspi_aec_source"
+DEFAULT_AEC_SINK_NAME = "tspi_aec_sink"
 
 _MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?:[:_-][0-9A-Fa-f]{2}){5}$")
 _CARD_MAC_RE = re.compile(r"^bluez_card\.([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})$")
@@ -218,6 +220,127 @@ def parse_pw_dump_bluetooth_devices(pw_dump_objs: Sequence[dict[str, Any]]) -> l
     return devices
 
 
+def parse_pw_dump_aec_nodes(
+    pw_dump_objs: Sequence[dict[str, Any]],
+    *,
+    source_name: str = DEFAULT_AEC_SOURCE_NAME,
+    sink_name: str = DEFAULT_AEC_SINK_NAME,
+) -> dict[str, Any]:
+    """Detect healthy PipeWire WebRTC AEC virtual nodes (`source_name` / `sink_name`) in `pw-dump`.
+
+    Also inspects PipeWire default-metadata so we NEVER route into AEC nodes if a user manually set
+    `tspi_aec_sink` or `tspi_aec_source` as PipeWire's system default (which would create a feedback loop).
+    """
+    src_node: dict[str, Any] | None = None
+    sink_node: dict[str, Any] | None = None
+    default_sink: str = ""
+    default_source: str = ""
+    configured_sink: str = ""
+    configured_source: str = ""
+
+    for obj in pw_dump_objs:
+        otype = obj.get("type")
+        if otype == "PipeWire:Interface:Node":
+            info = obj.get("info")
+            if not isinstance(info, dict):
+                continue
+            props = info.get("props")
+            if not isinstance(props, dict):
+                continue
+            nname = str(props.get("node.name") or "")
+            mclass = str(props.get("media.class") or "")
+            state = str(info.get("state") or "")
+            if nname == source_name and mclass == "Audio/Source":
+                src_node = {"id": int(obj.get("id") or 0), "name": nname, "state": state}
+            elif nname == sink_name and mclass == "Audio/Sink":
+                sink_node = {"id": int(obj.get("id") or 0), "name": nname, "state": state}
+        elif otype == "PipeWire:Interface:Metadata":
+            meta_props = obj.get("props")
+            if isinstance(meta_props, dict):
+                mname = str(meta_props.get("metadata.name") or "")
+                if mname and mname != "default":
+                    continue
+            meta_list = obj.get("metadata")
+            if not isinstance(meta_list, list):
+                continue
+            for item in meta_list:
+                if not isinstance(item, dict):
+                    continue
+                k = str(item.get("key") or "")
+                if k not in (
+                    "default.audio.sink",
+                    "default.audio.source",
+                    "default.configured.audio.sink",
+                    "default.configured.audio.source",
+                ):
+                    continue
+                val = item.get("value")
+                name_val = ""
+                if isinstance(val, dict):
+                    name_val = str(val.get("name") or "")
+                elif isinstance(val, str):
+                    try:
+                        parsed = json.loads(val)
+                        if isinstance(parsed, dict):
+                            name_val = str(parsed.get("name") or "")
+                        elif isinstance(parsed, str):
+                            name_val = parsed.strip()
+                    except Exception:
+                        name_val = val.strip()
+                if k == "default.audio.sink" and name_val:
+                    default_sink = name_val
+                elif k == "default.audio.source" and name_val:
+                    default_source = name_val
+                elif k == "default.configured.audio.sink" and name_val:
+                    configured_sink = name_val
+                elif k == "default.configured.audio.source" and name_val:
+                    configured_source = name_val
+
+    eff_default_sink = default_sink or configured_sink
+    eff_default_source = default_source or configured_source
+    loop_warning = (
+        (default_sink == sink_name)
+        or (configured_sink == sink_name)
+        or (default_source == source_name)
+        or (configured_source == source_name)
+    )
+    src_ok = src_node is not None and str(src_node["state"]).lower() != "error"
+    sink_ok = sink_node is not None and str(sink_node["state"]).lower() != "error"
+    available = bool(src_ok and sink_ok and not loop_warning)
+    return {
+        "available": available,
+        "source_name": src_node["name"] if src_node else None,
+        "source_id": src_node["id"] if src_node else None,
+        "source_state": src_node["state"] if src_node else None,
+        "sink_name": sink_node["name"] if sink_node else None,
+        "sink_id": sink_node["id"] if sink_node else None,
+        "sink_state": sink_node["state"] if sink_node else None,
+        "default_sink": eff_default_sink or None,
+        "default_source": eff_default_source or None,
+        "loop_warning": loop_warning,
+    }
+
+
+async def discover_pipewire_aec_nodes(
+    *,
+    source_name: str = DEFAULT_AEC_SOURCE_NAME,
+    sink_name: str = DEFAULT_AEC_SINK_NAME,
+    cmd_runner: CmdRunner | None = None,
+) -> dict[str, Any]:
+    """Asynchronously query `pw-dump` for healthy PipeWire WebRTC AEC virtual nodes."""
+    runner = cmd_runner or _default_run_cmd
+    rc, out, _ = await runner(["pw-dump"], 5.0)
+    if rc != 0 or not out.strip():
+        return {"available": False, "source_name": None, "sink_name": None, "loop_warning": False}
+    try:
+        objs = json.loads(out)
+    except json.JSONDecodeError:
+        return {"available": False, "source_name": None, "sink_name": None, "loop_warning": False}
+    if not isinstance(objs, list):
+        return {"available": False, "source_name": None, "sink_name": None, "loop_warning": False}
+    return parse_pw_dump_aec_nodes(objs, source_name=source_name, sink_name=sink_name)
+
+
 CmdRunner = Callable[[Sequence[str], float], Awaitable[tuple[int, str, str]]]
 
 
@@ -323,6 +446,19 @@ class BluetoothAudioManager:
         if not isinstance(objs, list):
             return []
         return parse_pw_dump_bluetooth_devices(objs)
+
+    async def detect_aec_nodes(
+        self,
+        *,
+        source_name: str = DEFAULT_AEC_SOURCE_NAME,
+        sink_name: str = DEFAULT_AEC_SINK_NAME,
+    ) -> dict[str, Any]:
+        """Return PipeWire WebRTC AEC virtual node availability using this manager's command runner."""
+        return await discover_pipewire_aec_nodes(
+            source_name=source_name,
+            sink_name=sink_name,
+            cmd_runner=self._run,
+        )
 
     def _pick_device(
         self,
@@ -905,3 +1041,30 @@ def probe_bluetooth_audio_sync() -> dict[str, Any]:
         }
     except Exception as exc:
         return {"available": False, "reason": str(exc), "devices": []}
+
+
+def probe_pipewire_aec_sync(
+    *,
+    source_name: str = DEFAULT_AEC_SOURCE_NAME,
+    sink_name: str = DEFAULT_AEC_SINK_NAME,
+) -> dict[str, Any]:
+    """Synchronous read-only PipeWire WebRTC AEC probe for `tspi-live doctor`."""
+    if not shutil.which("pw-dump"):
+        return {"available": False, "reason": "pw_dump_missing"}
+    try:
+        cp = subprocess.run(
+            ["pw-dump"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            env=_build_posix_audio_env(),
+            check=False,
+        )
+        if cp.returncode != 0 or not cp.stdout.strip():
+            return {"available": False, "reason": "pw_dump_failed"}
+        objs = json.loads(cp.stdout)
+        if not isinstance(objs, list):
+            return {"available": False, "reason": "pw_dump_invalid"}
+        return parse_pw_dump_aec_nodes(objs, source_name=source_name, sink_name=sink_name)
+    except Exception as exc:
+        return {"available": False, "reason": str(exc)}
