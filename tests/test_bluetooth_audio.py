@@ -666,4 +666,125 @@ def test_bluetooth_pw_mon_r1_regressions_nested_ids_chatter_flapping_readline_er
         await mgr.stop_monitor()
         assert all(p.terminated for p in procs)
 
+        # 6) R2-CRITICAL (Python 3.11.2 wait_for cancel swallow): stop_monitor() mid-drain of 600+ ready
+        #    lines MUST exit immediately (<1.0s), reap proc, and fire ZERO post-stop callbacks!
+        post_stop_callbacks: list[str] = []
+        burst_procs: list[_ScriptedProc] = []
+
+        async def _spawn_burst() -> Any:
+            p = _ScriptedProc()
+            p.stdout.push_lines("".join(f"changed:\n\tid: 500\n\t\tprop.idx = \"{i}\"\n" for i in range(600)))
+            burst_procs.append(p)
+            return p
+
+        async def _burst_cmd(argv: Sequence[str], timeout_sec: float) -> tuple[int, str, str]:
+            if list(argv) == ["pw-dump"]:
+                return (0, "[]", "")
+            return (0, "", "")
+
+        mgr_burst = BluetoothAudioManager(
+            target_mac="20:AF:1B:4D:42:DC",
+            reconnect_interval_sec=0.2,
+            fallback_poll_interval_sec=30.0,
+            event_debounce_sec=0.05,
+            use_event_monitor=True,
+            cmd_runner=_burst_cmd,
+            pw_mon_factory=_spawn_burst,
+        )
+
+        async def _post_reconn(d: BluetoothAudioDevice) -> None:
+            post_stop_callbacks.append(f"reconn:{d.mac}")
+
+        async def _post_disc(mac: str) -> None:
+            post_stop_callbacks.append(f"disc:{mac}")
+
+        mgr_burst.start_monitor(on_reconnected=_post_reconn, on_disconnected=_post_disc)
+        await asyncio.sleep(0.01)
+        await asyncio.wait_for(mgr_burst.stop_monitor(), timeout=1.0)
+        assert mgr_burst.monitor_mode == "idle"
+        assert len(burst_procs) == 1 and burst_procs[0].terminated is True
+        await asyncio.sleep(0.25)
+        assert post_stop_callbacks == []
+
+        # 7) Real asyncio.StreamReader chunked read(8192) path: split lines across chunks + mid-drain stop
+        sr_reader = asyncio.StreamReader()
+        sr_reconn = asyncio.Event()
+        sr_state = {"connected": True, "hfp": True, "card_id": 91}
+
+        class _StreamReaderProc:
+            def __init__(self) -> None:
+                self.stdout = sr_reader
+                self.returncode: int | None = None
+                self.terminated = False
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self.returncode = 0
+                sr_reader.feed_eof()
+
+            def kill(self) -> None:
+                self.terminated = True
+                self.returncode = -9
+                sr_reader.feed_eof()
+
+            async def wait(self) -> int:
+                self.returncode = 0
+                return 0
+
+        sr_procs: list[_StreamReaderProc] = []
+
+        async def _spawn_sr() -> Any:
+            p = _StreamReaderProc()
+            sr_procs.append(p)
+            return p
+
+        async def _sr_cmd(argv: Sequence[str], timeout_sec: float) -> tuple[int, str, str]:
+            cmd = list(argv)
+            if cmd == ["pw-dump"]:
+                return (
+                    0,
+                    json.dumps(_sample_pw_dump(hfp_active=sr_state["hfp"], connected=sr_state["connected"], card_id=sr_state["card_id"])),
+                    "",
+                )
+            if cmd[:2] == ["wpctl", "set-profile"]:
+                sr_state["hfp"] = True
+                return (0, "", "")
+            if cmd[:2] == ["bluetoothctl", "connect"]:
+                sr_state["connected"] = True
+                sr_state["hfp"] = False
+                sr_state["card_id"] = 222
+                return (0, "Connection successful\n", "")
+            return (0, "", "")
+
+        mgr_sr = BluetoothAudioManager(
+            target_mac="20:AF:1B:4D:42:DC",
+            reconnect_interval_sec=0.3,
+            fallback_poll_interval_sec=30.0,
+            event_debounce_sec=0.05,
+            use_event_monitor=True,
+            cmd_runner=_sr_cmd,
+            pw_mon_factory=_spawn_sr,
+        )
+        assert await mgr_sr.ensure_hfp_duplex(set_default=False) is not None
+
+        async def _on_sr_reconn(d: BluetoothAudioDevice) -> None:
+            if d.card_id == 222:
+                sr_reconn.set()
+
+        mgr_sr.start_monitor(on_reconnected=_on_sr_reconn)
+        # Feed startup + split-mid-line removal across two chunks
+        sr_reader.feed_data(b"added:\n\tid: 91\n \t  id:1 (Spa:Enum:ParamId:PropInfo)\n\t\tdevice.name = \"bluez_card.20_AF_1B_4D_42_DC\"\n")
+        await asyncio.sleep(0.08)
+        sr_state["connected"] = False
+        sr_state["hfp"] = False
+        sr_reader.feed_data(b"remo")
+        await asyncio.sleep(0.01)
+        sr_reader.feed_data(b"ved:\n\tid: 91\n")
+        await asyncio.wait_for(sr_reconn.wait(), timeout=1.5)
+        # Flood 600 lines on StreamReader and stop immediately mid-drain
+        sr_reader.feed_data(b"".join(f"changed:\n\tid: 777\n\t\tk = \"{i}\"\n".encode() for i in range(600)))
+        await asyncio.wait_for(mgr_sr.stop_monitor(), timeout=1.0)
+        assert sr_procs[0].terminated is True
+        assert mgr_sr.monitor_mode == "idle"
+
     asyncio.run(_run())

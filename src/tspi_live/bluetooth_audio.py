@@ -7,6 +7,7 @@ running strictly as non-root user `lckfb`, with zero third-party pip dependencie
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 import re
 import shutil
@@ -298,6 +299,7 @@ class BluetoothAudioManager:
         self._last_device: BluetoothAudioDevice | None = None
         self._last_mac: str | None = self.target_mac
         self._monitor_task: asyncio.Task[None] | None = None
+        self._stop_requested: bool = False
         self._ensure_lock = asyncio.Lock()
         self.monitor_mode: str = "idle"
         self.monitor_checks_count: int = 0
@@ -485,6 +487,7 @@ class BluetoothAudioManager:
             return
         if self._monitor_task is not None and not self._monitor_task.done():
             return
+        self._stop_requested = False
         self._monitor_task = asyncio.create_task(
             self._monitor_loop(
                 on_reconnected=on_reconnected,
@@ -495,6 +498,7 @@ class BluetoothAudioManager:
         )
 
     async def stop_monitor(self) -> None:
+        self._stop_requested = True
         task = self._monitor_task
         self._monitor_task = None
         if task is not None and not task.done():
@@ -653,8 +657,10 @@ class BluetoothAudioManager:
                 return
 
             self.monitor_mode = "poll"
-            while True:
+            while not self._stop_requested:
                 await asyncio.sleep(self.reconnect_interval_sec)
+                if self._stop_requested:
+                    break
                 await self._monitor_check_once(
                     state=state,
                     tracked_ids=tracked_ids,
@@ -679,7 +685,8 @@ class BluetoothAudioManager:
         """Event-driven PipeWire monitor (`pw-mon -N`) with bounded debounce & low-freq health fallback."""
         healthy = self._last_device is not None and self._last_device.is_hfp_duplex_ready
         max_debounce_ceiling = max(1.0, self.event_debounce_sec * 4.0)
-        while True:
+        max_line_buf_bytes = 262144
+        while not self._stop_requested:
             proc: Any | None = None
             try:
                 proc = await self._spawn_pw_mon()
@@ -693,10 +700,17 @@ class BluetoothAudioManager:
                     except Exception:
                         pass
 
+            if self._stop_requested:
+                if proc is not None:
+                    await _terminate_process(proc)
+                break
+
             if proc is None or getattr(proc, "stdout", None) is None:
                 # Fallback to periodic polling if `pw-mon` is unavailable on host
                 self.monitor_mode = "poll"
                 await asyncio.sleep(self.reconnect_interval_sec)
+                if self._stop_requested:
+                    break
                 healthy = await self._monitor_check_once(
                     state=state,
                     tracked_ids=tracked_ids,
@@ -708,6 +722,12 @@ class BluetoothAudioManager:
 
             self.monitor_mode = "event"
             stdout = proc.stdout
+            use_chunk_read = isinstance(stdout, asyncio.StreamReader)
+            pending_lines: deque[bytes] = deque()
+            line_buf = bytearray()
+            eof_seen = False
+            read_task: asyncio.Task[bytes] | None = None
+
             started_mono = time.monotonic()
             # Suppress the initial full-graph dump printed by `pw-mon -N` on startup (harvest IDs only)
             settle_until = started_mono + min(0.25, self.event_debounce_sec)
@@ -729,7 +749,7 @@ class BluetoothAudioManager:
                 )
 
             try:
-                while True:
+                while not self._stop_requested:
                     now = time.monotonic()
                     if (pending_check_at is not None and now >= pending_check_at) or now >= next_fallback_at:
                         pending_check_at = None
@@ -746,32 +766,62 @@ class BluetoothAudioManager:
                         )
                         continue
 
-                    deadline = pending_check_at if pending_check_at is not None else next_fallback_at
-                    wait_sec = max(0.005, deadline - now)
+                    if not pending_lines:
+                        if eof_seen:
+                            break
+                        deadline = pending_check_at if pending_check_at is not None else next_fallback_at
+                        wait_sec = max(0.005, deadline - now)
+                        if read_task is None:
+                            coro = stdout.read(8192) if use_chunk_read else stdout.readline()
+                            read_task = asyncio.create_task(coro)
+                        # Use asyncio.wait() rather than asyncio.wait_for() so CPython 3.11.2 NEVER
+                        # swallows CancelledError when a buffered pw-mon line is immediately ready!
+                        done, _ = await asyncio.wait({read_task}, timeout=wait_sec)
+                        if read_task not in done:
+                            continue
+                        finished = read_task
+                        read_task = None
+                        try:
+                            raw_data = finished.result()
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            if on_error is not None:
+                                try:
+                                    await on_error(exc)
+                                except Exception:
+                                    pass
+                            break
 
-                    try:
-                        raw_line = await asyncio.wait_for(stdout.readline(), timeout=wait_sec)
-                    except asyncio.TimeoutError:
-                        continue
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        if on_error is not None:
-                            try:
-                                await on_error(exc)
-                            except Exception:
-                                pass
-                        break
+                        if not raw_data:
+                            eof_seen = True
+                            if use_chunk_read and line_buf:
+                                pending_lines.append(bytes(line_buf))
+                                line_buf.clear()
+                            else:
+                                break
+                        elif use_chunk_read:
+                            line_buf.extend(raw_data)
+                            start = 0
+                            while True:
+                                nl = line_buf.find(b"\n", start)
+                                if nl < 0:
+                                    break
+                                pending_lines.append(bytes(line_buf[start : nl + 1]))
+                                start = nl + 1
+                            if start > 0:
+                                del line_buf[:start]
+                            if len(line_buf) > max_line_buf_bytes:
+                                line_buf.clear()
+                            if not pending_lines:
+                                continue
+                        else:
+                            pending_lines.append(
+                                raw_data if isinstance(raw_data, (bytes, bytearray)) else str(raw_data).encode("utf-8")
+                            )
 
-                    if not raw_line:
-                        # `pw-mon` exited (e.g. PipeWire restarted) -> check & respawn
-                        break
-
-                    line = (
-                        raw_line.decode("utf-8", errors="replace")
-                        if isinstance(raw_line, (bytes, bytearray))
-                        else str(raw_line)
-                    )
+                    raw_line = pending_lines.popleft()
+                    line = raw_line.decode("utf-8", errors="replace")
                     top_token = line.rstrip("\r\n")
                     if top_token in ("added:", "changed:", "removed:"):
                         block_kind = top_token[:-1]
@@ -800,7 +850,14 @@ class BluetoothAudioManager:
                         if now_ev >= settle_until:
                             _arm_pending(now_ev)
             finally:
+                if read_task is not None:
+                    if not read_task.done():
+                        read_task.cancel()
+                    await asyncio.gather(read_task, return_exceptions=True)
                 await _terminate_process(proc)
+
+            if self._stop_requested:
+                break
 
             # `pw-mon` stream ended; run immediate check and short backoff before respawning
             healthy = await self._monitor_check_once(
@@ -810,6 +867,8 @@ class BluetoothAudioManager:
                 on_disconnected=on_disconnected,
                 on_error=on_error,
             )
+            if self._stop_requested:
+                break
             await asyncio.sleep(min(0.5, self.reconnect_interval_sec))
 
 
