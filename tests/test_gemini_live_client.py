@@ -208,8 +208,16 @@ def test_build_live_setup_payload_explicit_audio_modality() -> None:
     assert p4["setup"]["generationConfig"]["mediaResolution"] == "MEDIA_RESOLUTION_MEDIUM"
     assert p4["setup"]["sessionResumption"] == {"handle": "h_123"}
     assert p4["setup"]["tools"][0]["functionDeclarations"][0]["behavior"] == "NON_BLOCKING"
+    assert p4["setup"]["realtimeInputConfig"]["automaticActivityDetection"] == {
+        "disabled": False,
+        "prefixPaddingMs": 120,
+        "silenceDurationMs": 320,
+        "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+        "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+    }
+    assert p4["setup"]["realtimeInputConfig"]["activityHandling"] == "START_OF_ACTIVITY_INTERRUPTS"
 
-    # Compat mode strips NON_BLOCKING without mutating caller's tool dict
+    # Compat mode strips NON_BLOCKING & realtimeInputConfig without mutating caller's tool dict
     p4_compat = build_live_setup_payload(
         cfg4,
         tool_declarations=tools,
@@ -218,11 +226,13 @@ def test_build_live_setup_payload_explicit_audio_modality() -> None:
         include_media_resolution=False,
         include_resumption=False,
         include_compression=False,
+        include_realtime_input_config=False,
     )
     assert "behavior" not in p4_compat["setup"]["tools"][0]["functionDeclarations"][0]
     assert tools[0]["behavior"] == "NON_BLOCKING"
     assert "thinkingConfig" not in p4_compat["setup"]["generationConfig"]
     assert "sessionResumption" not in p4_compat["setup"]
+    assert "realtimeInputConfig" not in p4_compat["setup"]
 
 
 def test_gemini_live_client_video_scheduling_resumption_and_1007_compat() -> None:
@@ -304,12 +314,15 @@ def test_gemini_live_client_video_scheduling_resumption_and_1007_compat() -> Non
 
             # Should have downgraded cleanly on 1007 to compat mode (still on primary model!)
             assert len(received_setups) == 2
+            assert "realtimeInputConfig" in received_setups[0]["setup"]
+            assert "realtimeInputConfig" not in received_setups[1]["setup"]
             assert client.compat_downgraded is True
             assert client.non_blocking_supported is False
             assert "behavior" not in received_setups[1]["setup"]["tools"][0]["functionDeclarations"][0]
 
-            # Send video frame + tool response (scheduling MUST be stripped in compat mode)
-            await client.send_video_jpeg(b"\xff\xd8FAKEJPG\xff\xd9")
+            # Send large (>4KB) video frame (off-loop builder path) + tool response (scheduling stripped)
+            fake_jpg = b"\xff\xd8" + (b"FAKEJPG_" * 600) + b"\xff\xd9"
+            await client.send_video_jpeg(fake_jpg)
             await client.send_tool_responses(
                 [{"id": "c1", "name": "phone_tap", "response": {"ok": True}, "scheduling": "SILENT"}]
             )
@@ -322,7 +335,7 @@ def test_gemini_live_client_video_scheduling_resumption_and_1007_compat() -> Non
             assert "session_resumption_update" in ev_kinds
             assert client.latest_resumption_handle == "tok_resume_abc"
             assert received_msgs[0]["realtimeInput"]["video"]["mimeType"] == "image/jpeg"
-            assert base64.b64decode(received_msgs[0]["realtimeInput"]["video"]["data"]) == b"\xff\xd8FAKEJPG\xff\xd9"
+            assert base64.b64decode(received_msgs[0]["realtimeInput"]["video"]["data"]) == fake_jpg
             assert "scheduling" not in received_msgs[1]["toolResponse"]["functionResponses"][0]
             await client.close()
         finally:

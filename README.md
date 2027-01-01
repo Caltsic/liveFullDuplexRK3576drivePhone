@@ -71,7 +71,11 @@ tspi-live wav-test --input-wav /tmp/query_16k.wav --output-wav /tmp/reply_24k.wa
 # 4. Direct persistent-HTTP Helium slow-brain test (v0.3.0 primitives)
 tspi-live slow-brain "打开设置并收集首页可见的主要设置项"
 
-# 5. Persistent Skydive assistant daemon (Live Vision + PipeWire BT HFP mSBC + Local UI Event Bus)
+# 5. Optional one-time RK3576 Tier-0 audio/PipeWire tuning (16/24/48 kHz native clock, A72 affinity, BT no-suspend)
+./scripts/tune_rk3576_audio.sh --apply          # User-level (no sudo)
+./scripts/tune_rk3576_audio.sh --apply-system   # Also enables PipeWire RT group & TCP slow-start fix
+
+# 6. Persistent Skydive assistant daemon (Live Vision + PipeWire BT HFP mSBC + Local UI Event Bus)
 tspi-live run --vision --auto-wake
 # Optional: pin specific Bluetooth headset MAC (auto-locks HFP mSBC + auto-reconnect)
 tspi-live run --bt-mac 20:AF:1B:4D:42:DC --vision --auto-wake

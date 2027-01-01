@@ -1842,13 +1842,30 @@ def test_orchestrator_pr2_r1_regressions_aclosing_lock_free_bt_prep_and_device_r
         await asyncio.sleep(0.06)
         assert qa_actions["begin"] >= 1 and qa_actions["end"] >= 1
 
-        # turn_complete clears vision speaking gate
+        # turn_complete clears vision speaking gate AND notifies audio.mark_turn_complete()
+        # (while suppressed 0-audio sub-turn turn_complete after tool_call does NOT!)
+        turn_complete_marks = {"n": 0}
+        orig_mark = orch_qos.audio.mark_turn_complete
+
+        async def _spy_mark_turn_complete() -> None:
+            turn_complete_marks["n"] += 1
+            await orig_mark()
+
+        orch_qos.audio.mark_turn_complete = _spy_mark_turn_complete  # type: ignore[method-assign]
         tr_qos.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x02" * 40))
         await asyncio.sleep(0.03)
         assert streamer_qos._model_speaking is True
         tr_qos.push_event(VoiceEvent(kind="turn_complete"))
         await asyncio.sleep(0.03)
         assert streamer_qos._model_speaking is False
+        assert turn_complete_marks["n"] == 1
+        # Suppressed sub-turn turn_complete (0 audio after tool_call) MUST NOT call mark_turn_complete()
+        orch_qos._awaiting_tool_followup = True
+        orch_qos._saw_post_tool_content = False
+        orch_qos._model_speaking = False
+        tr_qos.push_event(VoiceEvent(kind="turn_complete"))
+        await asyncio.sleep(0.03)
+        assert turn_complete_marks["n"] == 1
         await orch_qos.shutdown()
 
         # PR3-R2-M1: With a yielding UIEventBus client connected, _vision_end_action() MUST run AFTER

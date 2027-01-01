@@ -91,7 +91,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
     audio_bins = {
         b: shutil.which(b) is not None
-        for b in ("pw-record", "pw-play", "pw-dump", "arecord", "aplay", "wpctl", "bluetoothctl")
+        for b in ("pw-record", "pw-play", "pw-dump", "pw-mon", "stdbuf", "arecord", "aplay", "wpctl", "bluetoothctl")
     }
     report = {
         "version": PACKAGE_VERSION,
@@ -307,6 +307,8 @@ async def _run_daemon(args: argparse.Namespace) -> int:
         audio_cfg = replace(audio_cfg, bt_auto_hfp=bool(args.bt_auto_hfp))
     if args.latency_ms is not None:
         audio_cfg = replace(audio_cfg, latency_ms=max(10, min(200, int(args.latency_ms))))
+    if args.frame_ms is not None:
+        audio_cfg = replace(audio_cfg, frame_ms=max(10, min(60, int(args.frame_ms))))
     if args.audio_quality is not None:
         audio_cfg = replace(audio_cfg, resample_quality=max(0, min(15, int(args.audio_quality))))
     if args.jitter_buffer_ms is not None:
@@ -416,9 +418,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--bt-mac", default=None, help="Pin specific Bluetooth headset MAC (e.g. 20:AF:1B:4D:42:DC)")
     p_run.add_argument("--bt-name", default=None, help="Substring filter for Bluetooth headset name")
     p_run.add_argument("--no-bt-auto-hfp", dest="bt_auto_hfp", action="store_false", default=None, help="Disable auto-switching BT headset to HFP mSBC")
-    p_run.add_argument("--latency-ms", type=int, default=None, help="PipeWire audio stream latency in ms (default 80)")
-    p_run.add_argument("--audio-quality", type=int, default=None, help="PipeWire resampler quality 0-15 (default 10)")
-    p_run.add_argument("--jitter-buffer-ms", type=int, default=None, help="Speech-onset playback jitter buffer in ms (default 120)")
+    p_run.add_argument("--latency-ms", type=int, default=None, help="PipeWire audio stream latency in ms (default 50)")
+    p_run.add_argument("--frame-ms", type=int, default=None, help="Audio capture/pacing frame duration in ms, 10-60 (default 40)")
+    p_run.add_argument("--audio-quality", type=int, default=None, help="PipeWire resampler quality 0-15 (default 4)")
+    p_run.add_argument("--jitter-buffer-ms", type=int, default=None, help="Speech-onset playback jitter buffer in ms (default 70)")
     p_run.add_argument("--no-persistent-playback", dest="persistent_playback", action="store_false", default=None, help="Disable keep-open playback stream")
     p_run.add_argument("--ui-sock", default=None, help="Unix socket path for Local UI Event Bus")
     p_run.add_argument("--ui-ws-port", type=int, default=0, help="Optional localhost WebSocket port for UI clients")

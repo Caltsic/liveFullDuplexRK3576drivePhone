@@ -378,3 +378,125 @@ def test_bluetooth_audio_r1_regressions_cvsd_upgrade_monitor_resilience_autopick
         assert d_sony is not None and "Sony" in d_sony.description and d_sony.mac == "33:33:33:33:33:33"
 
     asyncio.run(_run())
+
+
+def test_bluetooth_event_driven_pw_mon_zero_idle_polling_and_tracked_removal() -> None:
+    """PR #4 Tier 1: event-driven `pw-mon -N` monitor avoids idle `pw-dump` polling, coalesces bursts, and detects `removed: id:`."""
+    import json
+
+    async def _run() -> None:
+        state = {"connected": True, "hfp": True, "card_id": 91, "pw_dump_calls": 0}
+        disconnected_macs: list[str] = []
+        reconnected_devs: list[BluetoothAudioDevice] = []
+        reconnected_evt = asyncio.Event()
+
+        class _FakeMonStdout:
+            def __init__(self) -> None:
+                self._q: asyncio.Queue[bytes] = asyncio.Queue()
+
+            def push_lines(self, text: str) -> None:
+                for ln in text.splitlines(keepends=True):
+                    self._q.put_nowait(ln.encode("utf-8"))
+
+            def push_eof(self) -> None:
+                self._q.put_nowait(b"")
+
+            async def readline(self) -> bytes:
+                return await self._q.get()
+
+        class _FakeMonProc:
+            def __init__(self) -> None:
+                self.stdout = _FakeMonStdout()
+                self.returncode: int | None = None
+                self.terminated = False
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self.returncode = 0
+                self.stdout.push_eof()
+
+            def kill(self) -> None:
+                self.terminated = True
+                self.returncode = -9
+                self.stdout.push_eof()
+
+            async def wait(self) -> int:
+                self.returncode = 0
+                return 0
+
+        mon_procs: list[_FakeMonProc] = []
+
+        async def _spawn_fake_mon() -> Any:
+            p = _FakeMonProc()
+            # Initial startup graph dump (should be harvested for IDs without triggering immediate pw-dump!)
+            p.stdout.push_lines(
+                "added:\n"
+                "\tid: 91\n"
+                "\ttype: PipeWire:Interface:Device (version 3)\n"
+                '\t\tdevice.name = "bluez_card.20_AF_1B_4D_42_DC"\n'
+                "added:\n"
+                "\tid: 96\n"
+                "\ttype: PipeWire:Interface:Node (version 3)\n"
+                '\t\tnode.name = "bluez_output.20_AF_1B_4D_42_DC.1"\n'
+            )
+            mon_procs.append(p)
+            return p
+
+        async def _fake_run(argv: Sequence[str], timeout_sec: float) -> tuple[int, str, str]:
+            cmd = list(argv)
+            if cmd == ["pw-dump"]:
+                state["pw_dump_calls"] += 1
+                return (0, json.dumps(_sample_pw_dump(hfp_active=state["hfp"], connected=state["connected"], card_id=state["card_id"])), "")
+            if cmd[:2] == ["wpctl", "set-profile"]:
+                state["hfp"] = True
+                return (0, "", "")
+            if cmd[:2] == ["wpctl", "set-default"]:
+                return (0, "", "")
+            if cmd[:2] == ["bluetoothctl", "connect"]:
+                state["connected"] = True
+                state["hfp"] = False
+                state["card_id"] = 108
+                return (0, "Connection successful\n", "")
+            return (0, "", "")
+
+        mgr = BluetoothAudioManager(
+            target_mac="20:AF:1B:4D:42:DC",
+            reconnect_interval_sec=0.4,
+            fallback_poll_interval_sec=30.0,
+            event_debounce_sec=0.05,
+            use_event_monitor=True,
+            cmd_runner=_fake_run,
+            pw_mon_factory=_spawn_fake_mon,
+        )
+        # Seed initial connected headset
+        dev = await mgr.ensure_hfp_duplex(set_default=False)
+        assert dev is not None and dev.is_hfp_duplex_ready
+        dumps_after_init = state["pw_dump_calls"]
+
+        async def _on_disc(mac: str) -> None:
+            disconnected_macs.append(mac)
+
+        async def _on_reconn(d: BluetoothAudioDevice) -> None:
+            reconnected_devs.append(d)
+            reconnected_evt.set()
+
+        mgr.start_monitor(on_reconnected=_on_reconn, on_disconnected=_on_disc)
+        # Idle for 0.35s while connected -> ZERO pw-dump polling storms!
+        await asyncio.sleep(0.35)
+        assert mgr.monitor_mode == "event"
+        assert state["pw_dump_calls"] == dumps_after_init
+        assert len(mon_procs) == 1
+
+        # Push a burst of `removed:` lines referencing ONLY tracked sink id 96 (no "bluez" substring!)
+        state["connected"] = False
+        state["hfp"] = False
+        mon_procs[0].stdout.push_lines("removed:\n\tid: 96\nremoved:\n\tid: 95\nremoved:\n\tid: 91\n")
+
+        await asyncio.wait_for(reconnected_evt.wait(), timeout=2.0)
+        await mgr.stop_monitor()
+
+        assert disconnected_macs == ["20:AF:1B:4D:42:DC"]
+        assert len(reconnected_devs) == 1 and reconnected_devs[0].card_id == 108
+        assert mon_procs[0].terminated is True
+
+    asyncio.run(_run())

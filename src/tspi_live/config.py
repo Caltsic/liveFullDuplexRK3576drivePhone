@@ -138,6 +138,12 @@ class LiveConfig:
     enable_context_compression: bool = True
     enable_input_transcription: bool = True
     enable_output_transcription: bool = True
+    enable_server_vad_tuning: bool = True
+    vad_start_sensitivity: str | None = "START_SENSITIVITY_HIGH"
+    vad_end_sensitivity: str | None = "END_SENSITIVITY_HIGH"
+    vad_prefix_padding_ms: int = 120
+    vad_silence_duration_ms: int = 320
+    vad_activity_handling: str | None = "START_OF_ACTIVITY_INTERRUPTS"
     connect_timeout_sec: float = 15.0
     setup_timeout_sec: float = 15.0
     ping_interval_sec: float = 20.0
@@ -168,6 +174,12 @@ class LiveConfig:
             "enable_context_compression": self.enable_context_compression,
             "enable_input_transcription": self.enable_input_transcription,
             "enable_output_transcription": self.enable_output_transcription,
+            "enable_server_vad_tuning": self.enable_server_vad_tuning,
+            "vad_start_sensitivity": self.vad_start_sensitivity,
+            "vad_end_sensitivity": self.vad_end_sensitivity,
+            "vad_prefix_padding_ms": self.vad_prefix_padding_ms,
+            "vad_silence_duration_ms": self.vad_silence_duration_ms,
+            "vad_activity_handling": self.vad_activity_handling,
             "idle_timeout_sec": self.idle_timeout_sec,
             "farewell_timeout_sec": self.farewell_timeout_sec,
         }
@@ -193,6 +205,16 @@ class LiveConfig:
 
         raw_mods = _get("TSPI_LIVE_MODALITIES", "AUDIO")
         mods = tuple(m.strip().upper() for m in raw_mods.split(",") if m.strip()) or ("AUDIO",)
+
+        def _int(key: str, default: int, lo: int, hi: int) -> int:
+            raw = _get(key, "")
+            if not raw:
+                return default
+            try:
+                v = int(raw)
+            except ValueError:
+                return default
+            return max(lo, min(hi, v))
 
         def _float(key: str, default: float, lo: float, hi: float) -> float:
             raw = _get(key, "")
@@ -221,6 +243,18 @@ class LiveConfig:
             enable_non_blocking_tools=_parse_bool_env(_get("TSPI_LIVE_NON_BLOCKING_TOOLS", ""), True),
             enable_session_resumption=_parse_bool_env(_get("TSPI_LIVE_SESSION_RESUMPTION", ""), True),
             enable_context_compression=_parse_bool_env(_get("TSPI_LIVE_CONTEXT_COMPRESSION", ""), True),
+            enable_server_vad_tuning=_parse_bool_env(_get("TSPI_LIVE_VAD_TUNING", ""), True),
+            vad_start_sensitivity=_parse_optional_enum(
+                _get("TSPI_LIVE_VAD_START_SENSITIVITY", ""), "START_SENSITIVITY_HIGH"
+            ),
+            vad_end_sensitivity=_parse_optional_enum(
+                _get("TSPI_LIVE_VAD_END_SENSITIVITY", ""), "END_SENSITIVITY_HIGH"
+            ),
+            vad_prefix_padding_ms=_int("TSPI_LIVE_VAD_PREFIX_PADDING_MS", 120, 0, 1000),
+            vad_silence_duration_ms=_int("TSPI_LIVE_VAD_SILENCE_DURATION_MS", 320, 100, 2000),
+            vad_activity_handling=_parse_optional_enum(
+                _get("TSPI_LIVE_VAD_ACTIVITY_HANDLING", ""), "START_OF_ACTIVITY_INTERRUPTS"
+            ),
             idle_timeout_sec=_float("TSPI_LIVE_IDLE_TIMEOUT_SEC", 60.0, 5.0, 600.0),
             farewell_timeout_sec=_float("TSPI_LIVE_FAREWELL_TIMEOUT_SEC", 12.0, 2.0, 60.0),
         )
@@ -319,9 +353,10 @@ class AudioConfig:
     capture_device: str | None = None
     playback_device: str | None = None
     max_playback_queue_chunks: int = 256
-    latency_ms: int = 80
-    resample_quality: int = 10
-    jitter_buffer_ms: int = 120
+    latency_ms: int = 50
+    resample_quality: int = 4
+    jitter_buffer_ms: int = 70
+    speech_end_hold_ms: int = 260
     persistent_playback: bool = True
     keepalive_interval_sec: float = 0.04
     bt_auto_hfp: bool = True
@@ -329,6 +364,7 @@ class AudioConfig:
     bt_name_hint: str | None = None
     bt_auto_reconnect: bool = True
     bt_reconnect_interval_sec: float = 3.0
+    bt_fallback_poll_sec: float = 30.0
 
     @property
     def input_frame_bytes(self) -> int:
@@ -345,11 +381,13 @@ class AudioConfig:
             "latency_ms": self.latency_ms,
             "resample_quality": self.resample_quality,
             "jitter_buffer_ms": self.jitter_buffer_ms,
+            "speech_end_hold_ms": self.speech_end_hold_ms,
             "persistent_playback": self.persistent_playback,
             "bt_auto_hfp": self.bt_auto_hfp,
             "bt_device_mac": self.bt_device_mac,
             "bt_name_hint": self.bt_name_hint,
             "bt_auto_reconnect": self.bt_auto_reconnect,
+            "bt_fallback_poll_sec": self.bt_fallback_poll_sec,
         }
 
     @classmethod
@@ -402,11 +440,13 @@ class AudioConfig:
             norm_bt_mac = ":".join(p.upper() for p in re.split(r"[:_-]", raw_bt_mac))
         return cls(
             backend=backend,
+            frame_ms=_int("TSPI_AUDIO_FRAME_MS", DEFAULT_FRAME_MS, 10, 60),
             capture_device=_get("TSPI_AUDIO_CAPTURE_DEVICE", "") or None,
             playback_device=_get("TSPI_AUDIO_PLAYBACK_DEVICE", "") or None,
-            latency_ms=_int("TSPI_AUDIO_LATENCY_MS", 80, 10, 200),
-            resample_quality=_int("TSPI_AUDIO_RESAMPLE_QUALITY", 10, 0, 15),
-            jitter_buffer_ms=_int("TSPI_AUDIO_JITTER_BUFFER_MS", 120, 0, 400),
+            latency_ms=_int("TSPI_AUDIO_LATENCY_MS", 50, 10, 200),
+            resample_quality=_int("TSPI_AUDIO_RESAMPLE_QUALITY", 4, 0, 15),
+            jitter_buffer_ms=_int("TSPI_AUDIO_JITTER_BUFFER_MS", 70, 0, 400),
+            speech_end_hold_ms=_int("TSPI_AUDIO_SPEECH_END_HOLD_MS", 260, 0, 1500),
             persistent_playback=_parse_bool_env(_get("TSPI_AUDIO_PERSISTENT_PLAYBACK", ""), True),
             keepalive_interval_sec=_float("TSPI_AUDIO_KEEPALIVE_SEC", 0.04, 0.02, 1.0),
             bt_auto_hfp=_parse_bool_env(_get("TSPI_BT_AUTO_HFP", ""), True),
@@ -414,6 +454,7 @@ class AudioConfig:
             bt_name_hint=_get("TSPI_BT_NAME", "") or None,
             bt_auto_reconnect=_parse_bool_env(_get("TSPI_BT_AUTO_RECONNECT", ""), True),
             bt_reconnect_interval_sec=_float("TSPI_BT_RECONNECT_INTERVAL_SEC", 3.0, 0.5, 30.0),
+            bt_fallback_poll_sec=_float("TSPI_BT_FALLBACK_POLL_SEC", 30.0, 5.0, 120.0),
         )
 
 
