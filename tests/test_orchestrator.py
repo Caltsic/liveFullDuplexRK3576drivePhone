@@ -1740,4 +1740,47 @@ def test_orchestrator_pr2_r1_regressions_aclosing_lock_free_bt_prep_and_device_r
         assert spawned_e2e["n"] == 1
         await orch_e2e.shutdown()
 
+        # QoS: Successful phone_swipe while model already spoke returns SILENT (no duplicate chatter!),
+        # and model audio start/turn_complete toggles vision.set_model_speaking cleanly!
+        tr_qos = FakeVoiceTransport()
+        vsrc_qos = _FakeVideoSource()
+        vcfg_qos = VisionConfig(enabled=True, idle_fps=0.0, active_fps=2.0, pause_active_while_speaking=True)
+        streamer_qos = PhoneScreenStreamer(VideoSourceMux(vsrc_qos), vcfg_qos)
+        orch_qos = DualBrainOrchestrator(
+            AppConfig(
+                live=LiveConfig(token="fake", idle_timeout_sec=60.0),
+                slow_brain=SlowBrainConfig(api_key="fake"),
+                audio=AudioConfig(backend="null", bt_auto_hfp=False),
+                vision=vcfg_qos,
+                ui_bus=UIBusConfig(enabled=False),
+            ),
+            transport_factory=lambda: tr_qos,
+            audio_io=NullAudioIO(),
+            vision_streamer=streamer_qos,
+            phone_bridge=PhoneBridge(controller=FakePhoneCtrl(), fastpath=FakeFastPath()),
+        )
+        await orch_qos.start()
+        await orch_qos.open_session(start_capture=False, start_vision=True)
+        # Model begins speaking -> vision speaking gate activates
+        tr_qos.push_event(VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x02" * 40))
+        await asyncio.sleep(0.03)
+        assert streamer_qos._model_speaking is True
+        # Gesture called while speaking -> scheduling MUST be SILENT!
+        tr_qos.push_event(
+            VoiceEvent(
+                kind="tool_call",
+                tool_calls=(ToolCallItem(call_id="c_swipe_silent", name="phone_swipe", args={"direction": "down"}),),
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert len(tr_qos.sent_tool_responses) >= 1
+        resp_item = tr_qos.sent_tool_responses[-1][0]
+        assert resp_item["id"] == "c_swipe_silent"
+        assert resp_item.get("scheduling") == "SILENT"
+        # turn_complete clears vision speaking gate
+        tr_qos.push_event(VoiceEvent(kind="turn_complete"))
+        await asyncio.sleep(0.03)
+        assert streamer_qos._model_speaking is False
+        await orch_qos.shutdown()
+
     asyncio.run(_run())

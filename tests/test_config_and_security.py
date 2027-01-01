@@ -134,6 +134,9 @@ def test_cli_run_vision_flag_preserves_env_default() -> None:
     assert ns2.bt_auto_hfp is False
     assert ns2.latency_ms == 60
     assert ns2.persistent_playback is False
+    ns3 = p.parse_args(["run", "--audio-quality", "12", "--jitter-buffer-ms", "150"])
+    assert ns3.audio_quality == 12
+    assert ns3.jitter_buffer_ms == 150
 
 
 def test_audio_config_loads_from_live_env_file(tmp_path: Path) -> None:
@@ -142,10 +145,17 @@ def test_audio_config_loads_from_live_env_file(tmp_path: Path) -> None:
         "TSPI_LIVE_TOKEN=tok-audio-env\n"
         "TSPI_AUDIO_BACKEND=alsa\n"
         "TSPI_AUDIO_LATENCY_MS=60\n"
+        "TSPI_AUDIO_RESAMPLE_QUALITY=12\n"
+        "TSPI_AUDIO_JITTER_BUFFER_MS=160\n"
         "TSPI_AUDIO_PERSISTENT_PLAYBACK=0\n"
         "TSPI_BT_AUTO_HFP=false\n"
         "TSPI_BT_MAC=20:AF:1B:4D:42:DC\n"
-        "TSPI_BT_NAME=Arctis Nova 3P\n",
+        "TSPI_BT_NAME=Arctis Nova 3P\n"
+        "TSPI_VISION_MAX_WIDTH=380\n"
+        "TSPI_VISION_JPEG_QUALITY=50\n"
+        "TSPI_VISION_MAX_BYTES=28000\n"
+        "TSPI_VISION_POST_ACTION_COOLDOWN_SEC=1.5\n"
+        "TSPI_VISION_PAUSE_WHILE_SPEAKING=0\n",
         encoding="utf-8",
     )
     slow_env = tmp_path / "slow.env"
@@ -154,10 +164,17 @@ def test_audio_config_loads_from_live_env_file(tmp_path: Path) -> None:
     cfg = AppConfig.from_env(live_env_file=live_env, slow_env_file=slow_env, environ={})
     assert cfg.audio.backend == "alsa"
     assert cfg.audio.latency_ms == 60
+    assert cfg.audio.resample_quality == 12
+    assert cfg.audio.jitter_buffer_ms == 160
     assert cfg.audio.persistent_playback is False
     assert cfg.audio.bt_auto_hfp is False
     assert cfg.audio.bt_device_mac == "20:AF:1B:4D:42:DC"
     assert cfg.audio.bt_name_hint == "Arctis Nova 3P"
+    assert cfg.vision.max_width == 380
+    assert cfg.vision.jpeg_quality == 50
+    assert cfg.vision.max_jpeg_bytes == 28000
+    assert cfg.vision.post_action_cooldown_sec == 1.5
+    assert cfg.vision.pause_active_while_speaking is False
 
     # #9: Malformed TSPI_BT_MAC MUST raise ValueError instead of silently dropping MAC filter
     bad_env = tmp_path / "bad_bt.env"

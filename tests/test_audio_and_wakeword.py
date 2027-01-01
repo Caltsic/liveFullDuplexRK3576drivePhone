@@ -124,6 +124,9 @@ def test_fade_helpers_pipewire_argv_and_persistent_pop_free_barge_in(monkeypatch
     assert "--raw" not in cap_argv_old and "--raw" not in play_argv_old
     assert "--media-role" in cap_argv_old and "Communication" in cap_argv_old
     assert "--latency" in play_argv_old and "40ms" in play_argv_old
+    assert "--quality" in cap_argv_old and "--quality" in play_argv_old
+    assert cap_argv_old[cap_argv_old.index("--quality") + 1] == "10"
+    assert play_argv_old[play_argv_old.index("--quality") + 1] == "10"
     assert "--target" in cap_argv_old and "bluez_input.x" in cap_argv_old
 
     monkeypatch.setattr(aio_mod, "detect_pw_cat_supports_raw", lambda binary="pw-play": True)
@@ -519,5 +522,83 @@ def test_audio_r1_regressions_lock_overlap_rebind_reset_pacing_alignment_and_raw
         assert io_cap._capture_proc is None
         assert yielded_frames == []
         await io_cap.close()
+
+        # QoS: Speech-onset jitter pre-buffer accumulates chunks before first speech write,
+        # absorbs WAN jitter without premature mid-speech fade-out/silence, and stays instant on barge-in!
+        jb_writes: list[bytes] = []
+
+        class _JbStdin:
+            def write(self, data: bytes) -> None:
+                jb_writes.append(bytes(data))
+
+            async def drain(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+            async def wait_closed(self) -> None:
+                return None
+
+        class _JbProc:
+            def __init__(self) -> None:
+                self.stdin = _JbStdin()
+                self.returncode: int | None = None
+
+            def terminate(self) -> None:
+                self.returncode = 0
+
+            def kill(self) -> None:
+                self.returncode = -9
+
+            async def wait(self) -> int:
+                self.returncode = 0
+                return 0
+
+        io_jb = PipeWireAudioIO(
+            AudioConfig(
+                backend="pipewire",
+                latency_ms=80,
+                frame_ms=40,
+                jitter_buffer_ms=120,
+                resample_quality=12,
+                persistent_playback=True,
+            )
+        )
+        assert "--quality" in io_jb._playback_argv()
+        assert io_jb._playback_argv()[io_jb._playback_argv().index("--quality") + 1] == "12"
+
+        async def _spawn_jb() -> Any:
+            p = _JbProc()
+            io_jb._play_proc = p  # type: ignore[assignment]
+            return p
+
+        monkeypatch.setattr(io_jb, "_spawn_play_proc", _spawn_jb)
+        await io_jb.warm_up_playback()
+        await asyncio.sleep(0.05)
+        jb_writes.clear()
+
+        # Send 3 x 40ms chunks spaced 25ms apart -> pre-buffer waits for 120ms before first non-zero write
+        c40 = generate_sine_pcm16(freq_hz=440.0, duration_sec=0.04, sample_rate=24000, amplitude=0.25)
+        await io_jb.play_chunk(c40)
+        await asyncio.sleep(0.025)
+        # First chunk alone (40ms < 120ms) should still be pre-buffering (0 non-zero speech writes yet!)
+        assert not any(any(w) for w in jb_writes)
+        await io_jb.play_chunk(c40)
+        await asyncio.sleep(0.025)
+        await io_jb.play_chunk(c40)
+        assert await io_jb.drain_playback(timeout_sec=2.0) is True
+        non_zero_bytes = sum(len(w) for w in jb_writes if any(w))
+        assert non_zero_bytes >= len(c40) * 3
+
+        # Barge-in during jitter pre-buffer MUST discard buffered chunk immediately without playing it!
+        await asyncio.sleep(0.18)  # let burst return to idle keepalive
+        jb_writes.clear()
+        await io_jb.play_chunk(c40)
+        await asyncio.sleep(0.015)
+        await io_jb.flush_playback(terminate=False)
+        await asyncio.sleep(0.04)
+        assert not any(any(w) for w in jb_writes)
+        await io_jb.close()
 
     asyncio.run(_run())

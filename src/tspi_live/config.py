@@ -319,7 +319,9 @@ class AudioConfig:
     capture_device: str | None = None
     playback_device: str | None = None
     max_playback_queue_chunks: int = 256
-    latency_ms: int = 40
+    latency_ms: int = 80
+    resample_quality: int = 10
+    jitter_buffer_ms: int = 120
     persistent_playback: bool = True
     keepalive_interval_sec: float = 0.04
     bt_auto_hfp: bool = True
@@ -341,6 +343,8 @@ class AudioConfig:
             "capture_device": self.capture_device,
             "playback_device": self.playback_device,
             "latency_ms": self.latency_ms,
+            "resample_quality": self.resample_quality,
+            "jitter_buffer_ms": self.jitter_buffer_ms,
             "persistent_playback": self.persistent_playback,
             "bt_auto_hfp": self.bt_auto_hfp,
             "bt_device_mac": self.bt_device_mac,
@@ -400,7 +404,9 @@ class AudioConfig:
             backend=backend,
             capture_device=_get("TSPI_AUDIO_CAPTURE_DEVICE", "") or None,
             playback_device=_get("TSPI_AUDIO_PLAYBACK_DEVICE", "") or None,
-            latency_ms=_int("TSPI_AUDIO_LATENCY_MS", 40, 10, 200),
+            latency_ms=_int("TSPI_AUDIO_LATENCY_MS", 80, 10, 200),
+            resample_quality=_int("TSPI_AUDIO_RESAMPLE_QUALITY", 10, 0, 15),
+            jitter_buffer_ms=_int("TSPI_AUDIO_JITTER_BUFFER_MS", 120, 0, 400),
             persistent_playback=_parse_bool_env(_get("TSPI_AUDIO_PERSISTENT_PLAYBACK", ""), True),
             keepalive_interval_sec=_float("TSPI_AUDIO_KEEPALIVE_SEC", 0.04, 0.02, 1.0),
             bt_auto_hfp=_parse_bool_env(_get("TSPI_BT_AUTO_HFP", ""), True),
@@ -429,14 +435,16 @@ class VisionConfig:
     """Event-driven adaptive Live Vision Stream configuration (0 FPS idle -> 1-2 FPS active)."""
 
     enabled: bool = True
-    max_width: int = 540
-    jpeg_quality: int = 72
-    max_jpeg_bytes: int = 98304
+    max_width: int = 420
+    jpeg_quality: int = 56
+    max_jpeg_bytes: int = 40960
     idle_fps: float = 0.0
-    active_fps: float = 1.5
+    active_fps: float = 0.8
     active_burst_sec: float = 4.0
     post_action_delay_sec: float = 0.12
     post_swipe_delay_sec: float = 0.42
+    post_action_cooldown_sec: float = 1.2
+    pause_active_while_speaking: bool = True
     enable_som_overlay: bool = True
     enable_click_echo: bool = True
     som_font_size: int = 16
@@ -455,6 +463,8 @@ class VisionConfig:
             "active_burst_sec": self.active_burst_sec,
             "post_action_delay_sec": self.post_action_delay_sec,
             "post_swipe_delay_sec": self.post_swipe_delay_sec,
+            "post_action_cooldown_sec": self.post_action_cooldown_sec,
+            "pause_active_while_speaking": self.pause_active_while_speaking,
             "enable_som_overlay": self.enable_som_overlay,
             "enable_click_echo": self.enable_click_echo,
             "som_font_size": self.som_font_size,
@@ -480,6 +490,16 @@ class VisionConfig:
                 return val.strip()
             return file_vals.get(key, default).strip()
 
+        def _int(key: str, default: int, lo: int, hi: int) -> int:
+            raw = _get(key, "")
+            if not raw:
+                return default
+            try:
+                v = int(raw)
+            except ValueError:
+                return default
+            return max(lo, min(hi, v))
+
         def _float(key: str, default: float, lo: float, hi: float) -> float:
             raw = _get(key, "")
             if not raw:
@@ -492,11 +512,16 @@ class VisionConfig:
 
         return cls(
             enabled=_parse_bool_env(_get("TSPI_VISION_ENABLED", ""), True),
-            active_fps=_float("TSPI_VISION_ACTIVE_FPS", 1.5, 0.2, 4.0),
+            max_width=_int("TSPI_VISION_MAX_WIDTH", 420, 240, 1080),
+            jpeg_quality=_int("TSPI_VISION_JPEG_QUALITY", 56, 25, 95),
+            max_jpeg_bytes=_int("TSPI_VISION_MAX_BYTES", 40960, 8192, 262144),
+            active_fps=_float("TSPI_VISION_ACTIVE_FPS", 0.8, 0.2, 4.0),
             idle_fps=_float("TSPI_VISION_IDLE_FPS", 0.0, 0.0, 1.0),
             active_burst_sec=_float("TSPI_VISION_ACTIVE_BURST_SEC", 4.0, 0.5, 30.0),
             post_action_delay_sec=_float("TSPI_VISION_POST_ACTION_DELAY_SEC", 0.12, 0.02, 2.0),
             post_swipe_delay_sec=_float("TSPI_VISION_POST_SWIPE_DELAY_SEC", 0.42, 0.05, 2.5),
+            post_action_cooldown_sec=_float("TSPI_VISION_POST_ACTION_COOLDOWN_SEC", 1.2, 0.0, 5.0),
+            pause_active_while_speaking=_parse_bool_env(_get("TSPI_VISION_PAUSE_WHILE_SPEAKING", ""), True),
             enable_som_overlay=_parse_bool_env(_get("TSPI_VISION_SOM", ""), True),
             enable_click_echo=_parse_bool_env(_get("TSPI_VISION_CLICK_ECHO", ""), True),
         )
