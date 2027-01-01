@@ -217,7 +217,7 @@ def render_som_and_click_echo(
         return raw_jpeg_bytes, round((time.perf_counter() - t0) * 1000.0, 2), False
 
     out_bytes = b""
-    qualities = [q for q in (jpeg_quality, 48, 38, 30, 24) if q <= jpeg_quality] or [jpeg_quality]
+    qualities = [q for q in (jpeg_quality, 46, 36) if q <= jpeg_quality] or [jpeg_quality]
     for q in qualities:
         buf = io.BytesIO()
         im.save(buf, format="JPEG", quality=q, subsampling=2, optimize=True)

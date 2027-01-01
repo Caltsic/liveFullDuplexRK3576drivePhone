@@ -437,7 +437,7 @@ class VisionConfig:
     enabled: bool = True
     max_width: int = 420
     jpeg_quality: int = 56
-    max_jpeg_bytes: int = 40960
+    max_jpeg_bytes: int = 53248
     idle_fps: float = 0.0
     active_fps: float = 0.8
     active_burst_sec: float = 4.0
@@ -514,7 +514,7 @@ class VisionConfig:
             enabled=_parse_bool_env(_get("TSPI_VISION_ENABLED", ""), True),
             max_width=_int("TSPI_VISION_MAX_WIDTH", 420, 240, 1080),
             jpeg_quality=_int("TSPI_VISION_JPEG_QUALITY", 56, 25, 95),
-            max_jpeg_bytes=_int("TSPI_VISION_MAX_BYTES", 40960, 8192, 262144),
+            max_jpeg_bytes=_int("TSPI_VISION_MAX_BYTES", 53248, 8192, 262144),
             active_fps=_float("TSPI_VISION_ACTIVE_FPS", 0.8, 0.2, 4.0),
             idle_fps=_float("TSPI_VISION_IDLE_FPS", 0.0, 0.0, 1.0),
             active_burst_sec=_float("TSPI_VISION_ACTIVE_BURST_SEC", 4.0, 0.5, 30.0),
