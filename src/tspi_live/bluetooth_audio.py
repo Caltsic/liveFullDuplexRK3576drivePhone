@@ -26,7 +26,8 @@ DEFAULT_HFP_PROFILE_PREFERENCE: tuple[str, ...] = (
 _MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?:[:_-][0-9A-Fa-f]{2}){5}$")
 _CARD_MAC_RE = re.compile(r"^bluez_card\.([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})$")
 _NODE_MAC_RE = re.compile(r"^bluez_(?:output|input)\.([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})(?:\.|$)")
-_PW_MON_ID_RE = re.compile(r"^\s*id:\s*(\d+)\b")
+# Strictly match top-level PipeWire object ID lines (`\tid: <N>`), NOT nested SPA param lines (` \t  id:3 (...)`)
+_PW_MON_ID_RE = re.compile(r"^\tid:\s*(\d+)\s*$")
 _PW_MON_BLUEZ_MARKERS = ("bluez_card.", "bluez_output.", "bluez_input.", "api.bluez5.")
 
 
@@ -516,13 +517,16 @@ class BluetoothAudioManager:
             env=_build_posix_audio_env(),
         )
 
-    def _seed_tracked_ids(self, tracked_ids: set[int]) -> None:
-        dev = self._last_device
+    @staticmethod
+    def _add_device_ids(tracked_ids: set[int], dev: BluetoothAudioDevice | None) -> None:
         if dev is None:
             return
         for obj_id in (dev.card_id, dev.sink_id, dev.source_id):
             if obj_id is not None and obj_id > 0:
                 tracked_ids.add(obj_id)
+
+    def _seed_tracked_ids(self, tracked_ids: set[int]) -> None:
+        self._add_device_ids(tracked_ids, self._last_device)
 
     async def _monitor_check_once(
         self,
@@ -541,10 +545,11 @@ class BluetoothAudioManager:
                 return True
 
             devices = await self.discover_devices()
+            # Replace tracked IDs with live BlueZ object IDs so PipeWire global ID recycling
+            # to unrelated streams (e.g. pw-record/pw-play) never causes spurious pw-dump checks.
+            tracked_ids.clear()
             for d in devices:
-                for oid in (d.card_id, d.sink_id, d.source_id):
-                    if oid is not None and oid > 0:
-                        tracked_ids.add(oid)
+                self._add_device_ids(tracked_ids, d)
             cur = self._pick_device(devices, target_mac=watch_mac, name_hint=self.name_hint)
             if cur is not None:
                 target_prof = select_hfp_profile(
@@ -569,7 +574,7 @@ class BluetoothAudioManager:
                     self._last_device = cur
                     if cur.mac:
                         self._last_mac = cur.mac
-                    self._seed_tracked_ids(tracked_ids)
+                    self._add_device_ids(tracked_ids, cur)
                     node_identity_changed = prev is None or (
                         prev.card_id != cur.card_id
                         or prev.sink_id != cur.sink_id
@@ -597,7 +602,9 @@ class BluetoothAudioManager:
                 reconnect_if_missing=True,
             )
             if recovered is not None and recovered.is_hfp_duplex_ready:
-                self._seed_tracked_ids(tracked_ids)
+                # Prune pre-recovery stale IDs and track the newly established BlueZ object IDs
+                tracked_ids.clear()
+                self._add_device_ids(tracked_ids, recovered)
                 rec_target = select_hfp_profile(
                     recovered.available_profiles,
                     preferred_profiles=self.preferred_profiles,
@@ -669,17 +676,22 @@ class BluetoothAudioManager:
         on_disconnected: Callable[[str], Awaitable[None]] | None,
         on_error: Callable[[Exception], Awaitable[None]] | None = None,
     ) -> None:
-        """Event-driven PipeWire monitor (`pw-mon -N`) with debounce & low-freq health fallback (0% idle CPU)."""
-        consecutive_spawn_failures = 0
+        """Event-driven PipeWire monitor (`pw-mon -N`) with bounded debounce & low-freq health fallback."""
         healthy = self._last_device is not None and self._last_device.is_hfp_duplex_ready
+        max_debounce_ceiling = max(1.0, self.event_debounce_sec * 4.0)
         while True:
             proc: Any | None = None
             try:
                 proc = await self._spawn_pw_mon()
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
                 proc = None
+                if on_error is not None:
+                    try:
+                        await on_error(exc)
+                    except Exception:
+                        pass
 
             if proc is None or getattr(proc, "stdout", None) is None:
                 # Fallback to periodic polling if `pw-mon` is unavailable on host
@@ -692,12 +704,8 @@ class BluetoothAudioManager:
                     on_disconnected=on_disconnected,
                     on_error=on_error,
                 )
-                consecutive_spawn_failures += 1
-                if consecutive_spawn_failures >= 5:
-                    consecutive_spawn_failures = 5
                 continue
 
-            consecutive_spawn_failures = 0
             self.monitor_mode = "event"
             stdout = proc.stdout
             started_mono = time.monotonic()
@@ -706,46 +714,54 @@ class BluetoothAudioManager:
             block_kind = ""
             block_id: int | None = None
             pending_check_at: float | None = None
+            pending_since_mono: float | None = None
             next_fallback_at = started_mono + (
                 self.fallback_poll_interval_sec if healthy else self.reconnect_interval_sec
             )
 
+            def _arm_pending(now_ev: float) -> None:
+                nonlocal pending_check_at, pending_since_mono
+                if pending_since_mono is None:
+                    pending_since_mono = now_ev
+                pending_check_at = min(
+                    now_ev + self.event_debounce_sec,
+                    pending_since_mono + max_debounce_ceiling,
+                )
+
             try:
                 while True:
                     now = time.monotonic()
-                    if pending_check_at is not None:
-                        wait_sec = max(0.005, pending_check_at - now)
-                    else:
-                        wait_sec = max(0.05, next_fallback_at - now)
+                    if (pending_check_at is not None and now >= pending_check_at) or now >= next_fallback_at:
+                        pending_check_at = None
+                        pending_since_mono = None
+                        healthy = await self._monitor_check_once(
+                            state=state,
+                            tracked_ids=tracked_ids,
+                            on_reconnected=on_reconnected,
+                            on_disconnected=on_disconnected,
+                            on_error=on_error,
+                        )
+                        next_fallback_at = time.monotonic() + (
+                            self.fallback_poll_interval_sec if healthy else self.reconnect_interval_sec
+                        )
+                        continue
+
+                    deadline = pending_check_at if pending_check_at is not None else next_fallback_at
+                    wait_sec = max(0.005, deadline - now)
 
                     try:
                         raw_line = await asyncio.wait_for(stdout.readline(), timeout=wait_sec)
                     except asyncio.TimeoutError:
-                        now_t = time.monotonic()
-                        if pending_check_at is not None and now_t >= pending_check_at:
-                            pending_check_at = None
-                            healthy = await self._monitor_check_once(
-                                state=state,
-                                tracked_ids=tracked_ids,
-                                on_reconnected=on_reconnected,
-                                on_disconnected=on_disconnected,
-                                on_error=on_error,
-                            )
-                            next_fallback_at = time.monotonic() + (
-                                self.fallback_poll_interval_sec if healthy else self.reconnect_interval_sec
-                            )
-                        elif now_t >= next_fallback_at:
-                            healthy = await self._monitor_check_once(
-                                state=state,
-                                tracked_ids=tracked_ids,
-                                on_reconnected=on_reconnected,
-                                on_disconnected=on_disconnected,
-                                on_error=on_error,
-                            )
-                            next_fallback_at = time.monotonic() + (
-                                self.fallback_poll_interval_sec if healthy else self.reconnect_interval_sec
-                            )
                         continue
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        if on_error is not None:
+                            try:
+                                await on_error(exc)
+                            except Exception:
+                                pass
+                        break
 
                     if not raw_line:
                         # `pw-mon` exited (e.g. PipeWire restarted) -> check & respawn
@@ -756,28 +772,33 @@ class BluetoothAudioManager:
                         if isinstance(raw_line, (bytes, bytearray))
                         else str(raw_line)
                     )
-                    stripped = line.strip()
-                    if stripped in ("added:", "changed:", "removed:"):
-                        block_kind = stripped[:-1]
+                    top_token = line.rstrip("\r\n")
+                    if top_token in ("added:", "changed:", "removed:"):
+                        block_kind = top_token[:-1]
                         block_id = None
                         continue
 
-                    id_match = _PW_MON_ID_RE.match(line)
-                    if id_match:
-                        block_id = int(id_match.group(1))
-                        if (
-                            block_kind in ("removed", "changed")
-                            and block_id in tracked_ids
-                            and time.monotonic() >= settle_until
-                        ):
-                            pending_check_at = time.monotonic() + self.event_debounce_sec
-                        continue
+                    if block_id is None:
+                        id_match = _PW_MON_ID_RE.match(line)
+                        if id_match:
+                            block_id = int(id_match.group(1))
+                            if block_kind == "removed" and block_id in tracked_ids:
+                                tracked_ids.discard(block_id)
+                                now_ev = time.monotonic()
+                                if now_ev >= settle_until:
+                                    _arm_pending(now_ev)
+                            elif block_kind == "changed" and block_id in tracked_ids:
+                                now_ev = time.monotonic()
+                                if now_ev >= settle_until:
+                                    _arm_pending(now_ev)
+                            continue
 
                     if any(marker in line for marker in _PW_MON_BLUEZ_MARKERS):
                         if block_id is not None and block_id > 0:
                             tracked_ids.add(block_id)
-                        if time.monotonic() >= settle_until:
-                            pending_check_at = time.monotonic() + self.event_debounce_sec
+                        now_ev = time.monotonic()
+                        if now_ev >= settle_until:
+                            _arm_pending(now_ev)
             finally:
                 await _terminate_process(proc)
 

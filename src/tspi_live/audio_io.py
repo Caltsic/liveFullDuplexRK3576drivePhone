@@ -84,7 +84,7 @@ def _get_soxr_lib() -> Any:
             fn.restype = ctypes.c_char_p
             _SOXR_LIB = lib
             return lib
-        except OSError:
+        except (OSError, AttributeError):
             continue
     _SOXR_LIB = None
     return None

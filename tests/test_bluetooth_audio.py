@@ -500,3 +500,170 @@ def test_bluetooth_event_driven_pw_mon_zero_idle_polling_and_tracked_removal() -
         assert mon_procs[0].terminated is True
 
     asyncio.run(_run())
+
+
+def test_bluetooth_pw_mon_r1_regressions_nested_ids_chatter_flapping_readline_err_and_id_recycling() -> None:
+    """PR #4 R1 regressions: nested SPA param id lines, chatter deadline starvation, bounded flapping debounce, readline error recovery, and stale ID pruning."""
+    import json
+
+    async def _run() -> None:
+        class _ScriptedStdout:
+            def __init__(self) -> None:
+                self._q: asyncio.Queue[bytes | Exception] = asyncio.Queue()
+
+            def push_lines(self, text: str) -> None:
+                for ln in text.splitlines(keepends=True):
+                    self._q.put_nowait(ln.encode("utf-8"))
+
+            def push_error(self, exc: Exception) -> None:
+                self._q.put_nowait(exc)
+
+            def push_eof(self) -> None:
+                self._q.put_nowait(b"")
+
+            async def readline(self) -> bytes:
+                item = await self._q.get()
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        class _ScriptedProc:
+            def __init__(self) -> None:
+                self.stdout = _ScriptedStdout()
+                self.returncode: int | None = None
+                self.terminated = False
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self.returncode = 0
+                self.stdout.push_eof()
+
+            def kill(self) -> None:
+                self.terminated = True
+                self.returncode = -9
+                self.stdout.push_eof()
+
+            async def wait(self) -> int:
+                self.returncode = 0
+                return 0
+
+        # 1) Nested SPA param `id:1`/`id:3` lines MUST NOT clobber `block_id` or pollute `tracked_ids`,
+        #    and recycled old BlueZ IDs (96/95/91 -> reused by pw-record) MUST trigger 0 pw-dump calls!
+        state = {"connected": True, "hfp": True, "card_id": 91, "pw_dump_calls": 0}
+        procs: list[_ScriptedProc] = []
+        reconn_evt = asyncio.Event()
+        errors: list[Exception] = []
+
+        async def _spawn_mon() -> Any:
+            p = _ScriptedProc()
+            # Startup dump containing REAL PipeWire 0.3.65 nested SPA param id lines BEFORE & AFTER bluez marker!
+            p.stdout.push_lines(
+                "added:\n"
+                "\tid: 91\n"
+                "\ttype: PipeWire:Interface:Device (version 3)\n"
+                " \t  id:1 (Spa:Enum:ParamId:PropInfo)\n"
+                " \t  id:3 (Spa:Enum:ParamId:EnumFormat)\n"
+                '\t\tdevice.name = "bluez_card.20_AF_1B_4D_42_DC"\n'
+                "added:\n"
+                "\tid: 96\n"
+                "\ttype: PipeWire:Interface:Node (version 3)\n"
+                " \t  id:3 (Spa:Enum:ParamId:EnumFormat)\n"
+                '\t\tnode.name = "bluez_output.20_AF_1B_4D_42_DC.1"\n'
+            )
+            procs.append(p)
+            return p
+
+        async def _run_cmd(argv: Sequence[str], timeout_sec: float) -> tuple[int, str, str]:
+            cmd = list(argv)
+            if cmd == ["pw-dump"]:
+                state["pw_dump_calls"] += 1
+                return (
+                    0,
+                    json.dumps(_sample_pw_dump(hfp_active=state["hfp"], connected=state["connected"], card_id=state["card_id"])),
+                    "",
+                )
+            if cmd[:2] == ["wpctl", "set-profile"]:
+                state["hfp"] = True
+                return (0, "", "")
+            if cmd[:2] == ["wpctl", "set-default"]:
+                return (0, "", "")
+            if cmd[:2] == ["bluetoothctl", "connect"]:
+                state["connected"] = True
+                state["hfp"] = False
+                state["card_id"] = 200
+                return (0, "Connection successful\n", "")
+            return (0, "", "")
+
+        mgr = BluetoothAudioManager(
+            target_mac="20:AF:1B:4D:42:DC",
+            reconnect_interval_sec=0.4,
+            fallback_poll_interval_sec=30.0,
+            event_debounce_sec=0.05,
+            use_event_monitor=True,
+            cmd_runner=_run_cmd,
+            pw_mon_factory=_spawn_mon,
+        )
+        assert await mgr.ensure_hfp_duplex(set_default=False) is not None
+
+        async def _on_r(d: BluetoothAudioDevice) -> None:
+            if d.card_id == 200:
+                reconn_evt.set()
+
+        async def _on_e(exc: Exception) -> None:
+            errors.append(exc)
+
+        mgr.start_monitor(on_reconnected=_on_r, on_error=_on_e)
+        await asyncio.sleep(0.12)
+        base_dumps = state["pw_dump_calls"]
+
+        # Unrelated PipeWire `changed:` with top-level id 1 & 3 (previously polluted by nested SPA param ids!)
+        procs[0].stdout.push_lines(
+            "changed:\n\tid: 1\n \t  id:3 (Spa:Enum:ParamId:EnumFormat)\n"
+            "changed:\n\tid: 3\n\t\tnode.name = \"alsa_output.dummy\"\n"
+        )
+        await asyncio.sleep(0.15)
+        assert state["pw_dump_calls"] == base_dumps, "Nested SPA param id polluted tracked_ids!"
+
+        # 2) Chatter starvation guard: arm a BlueZ disconnect while unrelated PipeWire chatter streams every 1ms!
+        state["connected"] = False
+        state["hfp"] = False
+        procs[0].stdout.push_lines("removed:\n\tid: 91\n")
+
+        async def _spam_chatter(proc_ref: _ScriptedProc) -> None:
+            for i in range(180):
+                proc_ref.stdout.push_lines(f"changed:\n\tid: 500\n\t\tprop.seq = \"{i}\"\n")
+                await asyncio.sleep(0.002)
+
+        chatter_task = asyncio.create_task(_spam_chatter(procs[0]))
+        await asyncio.wait_for(reconn_evt.wait(), timeout=1.5)
+        await chatter_task
+
+        # 3) Recycled old ID (91 was pruned after reconnect to card 200!): `changed:`/`removed:` on id 91 -> 0 pw-dump!
+        await asyncio.sleep(0.10)
+        dumps_after_reconn = state["pw_dump_calls"]
+        procs[0].stdout.push_lines("changed:\n\tid: 91\n\t\tnode.name = \"pw-record\"\nremoved:\n\tid: 91\n")
+        await asyncio.sleep(0.15)
+        assert state["pw_dump_calls"] == dumps_after_reconn, "Stale recycled BlueZ ID triggered spurious pw-dump!"
+
+        # 4) readline() raising ValueError (e.g. >64KiB line) MUST NOT kill monitor; calls on_error & respawns pw-mon!
+        procs[0].stdout.push_error(ValueError("Separator is found, but chunk is longer than limit"))
+        await asyncio.sleep(0.65)
+        assert len(errors) >= 1 and isinstance(errors[0], ValueError)
+        assert procs[0].terminated is True
+        assert len(procs) >= 2, "Event monitor did not respawn pw-mon after readline() error!"
+        assert mgr.monitor_mode == "event"
+
+        # 5) Rapid BlueZ flapping (< event_debounce_sec apart) MUST hit max debounce ceiling and still execute check!
+        dumps_before_flap = state["pw_dump_calls"]
+        t_flap_end = asyncio.get_running_loop().time() + 1.25
+        while asyncio.get_running_loop().time() < t_flap_end:
+            procs[-1].stdout.push_lines("changed:\n\tid: 200\n")
+            await asyncio.sleep(0.02)
+            if state["pw_dump_calls"] > dumps_before_flap:
+                break
+        assert state["pw_dump_calls"] > dumps_before_flap, "Rapid BlueZ flapping starved debounced check indefinitely!"
+
+        await mgr.stop_monitor()
+        assert all(p.terminated for p in procs)
+
+    asyncio.run(_run())

@@ -24,6 +24,14 @@ if [[ -z "${XDG_RUNTIME_DIR:-}" && -d "/run/user/$(id -u)" ]]; then
     export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 fi
 
+require_non_root() {
+    if [[ "$(id -u)" -eq 0 ]]; then
+        echo "[tspi-audio] ERROR: Do not run this script as root or via 'sudo'." >&2
+        echo "             Run as the target non-root user (e.g. lckfb); '--apply-system' invokes sudo internally." >&2
+        exit 1
+    fi
+}
+
 restart_user_audio() {
     if command -v systemctl >/dev/null 2>&1; then
         echo "[tspi-audio] Reloading user systemd & restarting pipewire + wireplumber..."
@@ -97,7 +105,8 @@ EOF
 }
 
 apply_system_tuning() {
-    local target_user="${SUDO_USER:-$USER}"
+    local target_user
+    target_user="$(id -un)"
     if ! id -nG "$target_user" | tr ' ' '\n' | grep -qx "pipewire"; then
         echo "[tspi-audio] Adding $target_user to 'pipewire' group for RT scheduling (limits.d/95-pipewire.conf)..."
         sudo usermod -aG pipewire "$target_user"
@@ -175,20 +184,24 @@ revert_user_configs() {
 MODE="${1:---apply}"
 case "$MODE" in
     --apply)
+        require_non_root
         write_user_configs
         restart_user_audio
         print_status
         ;;
     --apply-system)
+        require_non_root
         write_user_configs
         apply_system_tuning
         restart_user_audio
         print_status
         ;;
     --status)
+        require_non_root
         print_status
         ;;
     --revert)
+        require_non_root
         revert_user_configs
         print_status
         ;;

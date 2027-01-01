@@ -659,6 +659,15 @@ def test_tier1_dsp_stdbuf_frame_aggregator_and_mid_sentence_jitter_decoupling(mo
     n_fade_bytes = int(round(16000 * 0.003)) * 2
     assert faded[n_fade_bytes:] == tone[n_fade_bytes:]
 
+    # _get_soxr_lib() MUST gracefully handle AttributeError (CDLL missing soxr_oneshot) and fall back cleanly
+    with monkeypatch.context() as mp:
+        mp.setattr(aio_mod, "_SOXR_LIB", aio_mod._UNSET)
+        mp.setattr(aio_mod.os, "name", "posix")
+        mp.setattr(aio_mod.ctypes, "CDLL", lambda name: object())
+        assert aio_mod._get_soxr_lib() is None
+        out_fb = resample_pcm16_mono(tone, 16000, 24000)
+        assert len(out_fb) > len(tone) and len(out_fb) % 2 == 0
+
     async def _run() -> None:
         # 2) Even when stdbuf is installed, missing pw-record MUST still raise AudioIOError!
         monkeypatch.setattr(aio_mod, "detect_pw_cat_supports_raw", lambda binary="pw-play": False)
