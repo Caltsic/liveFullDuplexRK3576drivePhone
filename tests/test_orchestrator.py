@@ -1572,4 +1572,172 @@ def test_orchestrator_pr2_r1_regressions_aclosing_lock_free_bt_prep_and_device_r
         assert orch4.state == AssistantState.SLEEP_KWS
         await orch4.shutdown()
 
+        # R2v2-#3a: Failed open_session rollback MUST restore _session_closed_evt so wait_session_closed() returns!
+        assert await asyncio.wait_for(orch3.wait_session_closed(timeout_sec=0.5), timeout=0.6) is True
+
+        # R2v2-#3b: Cancellation mid-warm_up_playback() MUST still call stop_playback()!
+        warm_entered = asyncio.Event()
+        warm_stopped = {"n": 0}
+
+        class _SlowWarmAudioIO(NullAudioIO):
+            async def warm_up_playback(self) -> None:
+                warm_entered.set()
+                await asyncio.sleep(5.0)
+
+            async def stop_playback(self) -> None:
+                warm_stopped["n"] += 1
+
+        orch_w = DualBrainOrchestrator(
+            AppConfig(
+                live=LiveConfig(token="fake", idle_timeout_sec=60.0),
+                slow_brain=SlowBrainConfig(api_key="fake"),
+                audio=AudioConfig(backend="null", bt_auto_hfp=False),
+                vision=VisionConfig(enabled=False),
+                ui_bus=UIBusConfig(enabled=False),
+            ),
+            transport_factory=lambda: FakeVoiceTransport(),
+            audio_io=_SlowWarmAudioIO(),
+            phone_bridge=PhoneBridge(controller=FakePhoneCtrl(), fastpath=FakeFastPath()),
+        )
+        await orch_w.start()
+        t_ow = asyncio.create_task(orch_w.open_session(start_capture=True, start_vision=False))
+        await asyncio.wait_for(warm_entered.wait(), timeout=1.0)
+        t_ow.cancel()
+        try:
+            await t_ow
+        except asyncio.CancelledError:
+            pass
+        assert warm_stopped["n"] >= 1
+        await orch_w.shutdown()
+
+        # R2v2-#2: Concurrent open_session() calls serialize on _open_lock (1 connect, no second rebind!)
+        conc_connects = {"n": 0}
+        conc_rebinds: list[tuple[Any, Any]] = []
+        c_enter = asyncio.Event()
+        c_release = asyncio.Event()
+
+        class _TrackRebindAudio(NullAudioIO):
+            async def rebind_devices(
+                self,
+                *,
+                capture_device: str | None = None,
+                playback_device: str | None = None,
+                force_restart: bool = False,
+            ) -> None:
+                conc_rebinds.append((capture_device, playback_device))
+
+        class _SlowConcTransport(FakeVoiceTransport):
+            async def connect(self, **kwargs: Any) -> None:
+                conc_connects["n"] += 1
+                c_enter.set()
+                await c_release.wait()
+                await super().connect(**kwargs)
+
+        orch_conc = DualBrainOrchestrator(
+            AppConfig(
+                live=LiveConfig(token="fake", idle_timeout_sec=60.0),
+                slow_brain=SlowBrainConfig(api_key="fake"),
+                audio=AudioConfig(backend="pipewire", bt_auto_hfp=True),
+                vision=VisionConfig(enabled=False),
+                ui_bus=UIBusConfig(enabled=False),
+            ),
+            transport_factory=lambda: _SlowConcTransport(),
+            audio_io=_TrackRebindAudio(),
+            bt_audio=BluetoothAudioManager(cmd_runner=_empty_bt),
+            phone_bridge=PhoneBridge(controller=FakePhoneCtrl(), fastpath=FakeFastPath()),
+        )
+        await orch_conc.start()
+        t_a = asyncio.create_task(orch_conc.open_session(start_capture=True, start_vision=False))
+        await asyncio.wait_for(c_enter.wait(), timeout=1.0)
+        t_b = asyncio.create_task(orch_conc.open_session(start_capture=True, start_vision=False))
+        await asyncio.sleep(0.03)
+        c_release.set()
+        await asyncio.gather(t_a, t_b)
+        assert conc_connects["n"] == 1
+        assert len(conc_rebinds) == 1
+        await orch_conc.shutdown()
+
+        # R2v2-#1 E2E: close_session() cancelling BT monitor mid-flush_playback(terminate=True) MUST NOT deadlock!
+        from tspi_live.audio_io import PipeWireAudioIO
+
+        rebind_entered = asyncio.Event()
+        spawned_e2e = {"n": 0}
+
+        class _E2EStdin:
+            def write(self, data: bytes) -> None:
+                return None
+
+            async def drain(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+            async def wait_closed(self) -> None:
+                return None
+
+        class _E2EProc:
+            def __init__(self) -> None:
+                self.stdin = _E2EStdin()
+                self.returncode: int | None = None
+
+            def terminate(self) -> None:
+                return None
+
+            def kill(self) -> None:
+                self.returncode = -9
+
+            async def wait(self) -> int:
+                rebind_entered.set()
+                await asyncio.sleep(0.12)
+                self.returncode = 0
+                return 0
+
+        pw_e2e = PipeWireAudioIO(AudioConfig(backend="pipewire", persistent_playback=True))
+
+        async def _spawn_e2e() -> Any:
+            spawned_e2e["n"] += 1
+            p = _E2EProc()
+            pw_e2e._play_proc = p  # type: ignore[assignment]
+            return p
+
+        pw_e2e._spawn_play_proc = _spawn_e2e  # type: ignore[method-assign]
+
+        async def _cmd_e2e(argv: Sequence[str], timeout_sec: float) -> tuple[int, str, str]:
+            return (0, "[]", "")
+
+        bt_e2e = BluetoothAudioManager(target_mac="20:AF:1B:4D:42:DC", reconnect_interval_sec=0.05, cmd_runner=_cmd_e2e)
+        orch_e2e = DualBrainOrchestrator(
+            AppConfig(
+                live=LiveConfig(token="fake", idle_timeout_sec=60.0),
+                slow_brain=SlowBrainConfig(api_key="fake"),
+                audio=AudioConfig(backend="pipewire", bt_auto_hfp=True, bt_device_mac="20:AF:1B:4D:42:DC"),
+                vision=VisionConfig(enabled=False),
+                ui_bus=UIBusConfig(enabled=False),
+            ),
+            transport_factory=lambda: FakeVoiceTransport(),
+            audio_io=pw_e2e,
+            bt_audio=bt_e2e,
+            phone_bridge=PhoneBridge(controller=FakePhoneCtrl(), fastpath=FakeFastPath()),
+        )
+        await orch_e2e.start()
+        await orch_e2e.open_session(start_capture=False, start_vision=False)
+        await pw_e2e.warm_up_playback()
+        await asyncio.sleep(0.03)
+        assert spawned_e2e["n"] == 1
+
+        # Simulate monitor task mid-_on_bt_audio_reconnected -> rebind_devices(force_restart=True) -> flush_playback(terminate=True)
+        async def _mon_rebind_loop() -> None:
+            while True:
+                await orch_e2e._on_bt_audio_reconnected(fake_dev)
+                await asyncio.sleep(1.0)
+
+        bt_e2e._monitor_task = asyncio.create_task(_mon_rebind_loop())
+        await asyncio.wait_for(rebind_entered.wait(), timeout=1.0)
+        # close_session() MUST stop_monitor without deadlocking & without warm_up_playback spawning a 2nd pw-play!
+        await asyncio.wait_for(orch_e2e.close_session(reason="e2e_cancel_test"), timeout=1.5)
+        assert orch_e2e._session_lock.locked() is False
+        assert spawned_e2e["n"] == 1
+        await orch_e2e.shutdown()
+
     asyncio.run(_run())

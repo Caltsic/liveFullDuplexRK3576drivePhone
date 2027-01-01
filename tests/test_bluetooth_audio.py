@@ -288,4 +288,93 @@ def test_bluetooth_audio_r1_regressions_cvsd_upgrade_monitor_resilience_autopick
         assert len(errors) >= 1
         assert [d.card_id for d in reconnected[:2]] == [91, 105]
 
+        # R2v2-#4a: Monitor seeing headset on 8kHz CVSD when mSBC is available MUST upgrade to mSBC!
+        cvsd_state = {"profile": "headset-head-unit-cvsd", "codec": "cvsd", "set_profile_calls": 0}
+        upgraded_events: list[BluetoothAudioDevice] = []
+        got_msbc = asyncio.Event()
+
+        def _dual_codec_dump(profile: str, codec: str) -> str:
+            tok = "20_AF_1B_4D_42_DC"
+            return json.dumps(
+                [
+                    {
+                        "id": 91,
+                        "type": "PipeWire:Interface:Device",
+                        "info": {
+                            "props": {"device.name": f"bluez_card.{tok}", "device.description": "Nova 3P", "api.bluez5.address": "20:AF:1B:4D:42:DC"},
+                            "params": {
+                                "Profile": [{"index": 261 if codec == "msbc" else 260, "name": profile}],
+                                "EnumProfile": [
+                                    {"index": 260, "name": "headset-head-unit-cvsd", "available": "yes"},
+                                    {"index": 261, "name": "headset-head-unit-msbc", "available": "yes"},
+                                ],
+                            },
+                        },
+                    },
+                    {"id": 96, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": f"bluez_output.{tok}.1", "media.class": "Audio/Sink", "device.id": 91, "api.bluez5.codec": codec}}},
+                    {"id": 97, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": f"bluez_input.{tok}.0", "media.class": "Audio/Source", "device.id": 91, "api.bluez5.codec": codec}}},
+                ]
+            )
+
+        async def _cmd_upgrade(argv: Sequence[str], timeout_sec: float) -> tuple[int, str, str]:
+            args = list(argv)
+            if args == ["pw-dump"]:
+                return (0, _dual_codec_dump(cvsd_state["profile"], cvsd_state["codec"]), "")
+            if args[:2] == ["wpctl", "set-profile"] and args[-1] == "261":
+                cvsd_state["set_profile_calls"] += 1
+                cvsd_state["profile"] = "headset-head-unit-msbc"
+                cvsd_state["codec"] = "msbc"
+                return (0, "", "")
+            return (0, "", "")
+
+        mgr_up = BluetoothAudioManager(target_mac="20:AF:1B:4D:42:DC", reconnect_interval_sec=0.15, cmd_runner=_cmd_upgrade)
+
+        async def _on_up(dev: BluetoothAudioDevice) -> None:
+            upgraded_events.append(dev)
+            if dev.active_profile == "headset-head-unit-msbc":
+                got_msbc.set()
+
+        mgr_up.start_monitor(on_reconnected=_on_up)
+        await asyncio.wait_for(got_msbc.wait(), timeout=2.0)
+        await mgr_up.stop_monitor()
+        assert cvsd_state["set_profile_calls"] == 1
+        assert upgraded_events[-1].active_profile == "headset-head-unit-msbc"
+        assert upgraded_events[-1].sink_codec == "msbc"
+
+        # R2v2-#4b: Mid-switch disconnect (post-switch pw-dump returns []) MUST return None (no ghost CVSD device!)
+        ghost_calls = {"dump": 0, "set_default": 0}
+
+        async def _cmd_ghost(argv: Sequence[str], timeout_sec: float) -> tuple[int, str, str]:
+            args = list(argv)
+            if args == ["pw-dump"]:
+                ghost_calls["dump"] += 1
+                if ghost_calls["dump"] == 1:
+                    return (0, _dual_codec_dump("headset-head-unit-cvsd", "cvsd"), "")
+                return (0, "[]", "")
+            if args[:2] == ["wpctl", "set-default"]:
+                ghost_calls["set_default"] += 1
+            return (0, "", "")
+
+        mgr_ghost = BluetoothAudioManager(target_mac="20:AF:1B:4D:42:DC", cmd_runner=_cmd_ghost)
+        res_ghost = await mgr_ghost.ensure_hfp_duplex(set_default=True, reconnect_if_missing=False, profile_wait_sec=0.45)
+        assert res_ghost is None
+        assert ghost_calls["set_default"] == 0
+
+        # R2v2-#4c: Unpinned manager with cached _last_mac MUST still honor explicit name_hint="Sony"!
+        two_headsets = json.dumps(
+            json.loads(_single_bt_dump("20:AF:1B:4D:42:DC", "Nova 3P", 91, 96, 97))
+            + json.loads(_single_bt_dump("33:33:33:33:33:33", "Sony WH-1000XM5", 120, 121, 122))
+        )
+
+        async def _cmd_two(argv: Sequence[str], timeout_sec: float) -> tuple[int, str, str]:
+            if list(argv) == ["pw-dump"]:
+                return (0, two_headsets, "")
+            return (0, "", "")
+
+        mgr_hint = BluetoothAudioManager(cmd_runner=_cmd_two)
+        d_first = await mgr_hint.ensure_hfp_duplex(set_default=False)
+        assert d_first is not None and "Nova" in d_first.description
+        d_sony = await mgr_hint.ensure_hfp_duplex(name_hint="Sony", set_default=False)
+        assert d_sony is not None and "Sony" in d_sony.description and d_sony.mac == "33:33:33:33:33:33"
+
     asyncio.run(_run())

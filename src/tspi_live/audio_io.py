@@ -438,6 +438,7 @@ class _SubprocessAudioIO(AudioIO):
         self._active_playback_device: str | None = config.playback_device
         self._closed = False
         self._generation = 0
+        self._capture_gen = 0
 
     @property
     def is_live_stream(self) -> bool:
@@ -496,6 +497,7 @@ class _SubprocessAudioIO(AudioIO):
 
     async def stop_capture(self) -> None:
         """Terminate and reap any active capture subprocess synchronously."""
+        self._capture_gen += 1
         cap = self._capture_proc
         self._capture_proc = None
         await _terminate_process(cap)
@@ -515,6 +517,7 @@ class _SubprocessAudioIO(AudioIO):
     async def capture_frames(self) -> AsyncIterator[bytes]:
         if self._closed:
             return
+        cap_gen = self._capture_gen
         argv = self._capture_argv()
         if not shutil.which(argv[0]):
             raise AudioIOError(f"Audio capture binary not found: {argv[0]}")
@@ -525,11 +528,14 @@ class _SubprocessAudioIO(AudioIO):
             stderr=subprocess.DEVNULL,
             env=_build_posix_audio_env(),
         )
+        if self._closed or cap_gen != self._capture_gen:
+            await _terminate_process(proc)
+            return
         self._capture_proc = proc
         frame_bytes = max(320, self.config.input_frame_bytes)
         try:
             assert proc.stdout is not None
-            while not self._closed:
+            while not self._closed and cap_gen == self._capture_gen:
                 chunk = await proc.stdout.read(frame_bytes)
                 if not chunk:
                     break
@@ -810,13 +816,14 @@ class _SubprocessAudioIO(AudioIO):
             task = self._play_task
             self._play_task = None
 
-            if task is not None and not task.done():
-                task.cancel()
-                try:
-                    await task
-                except BaseException:
-                    pass
-            await _terminate_process(proc)
+            try:
+                if task is not None and not task.done():
+                    task.cancel()
+                    # Use gather(return_exceptions=True) so inner task cancellation is absorbed
+                    # while outer caller cancellation still propagates (no teardown deadlock!).
+                    await asyncio.gather(task, return_exceptions=True)
+            finally:
+                await _terminate_process(proc)
             return dropped
 
     async def stop_playback(self) -> None:
@@ -824,12 +831,13 @@ class _SubprocessAudioIO(AudioIO):
         await self.flush_playback(terminate=True)
 
     async def drain_playback(self, timeout_sec: float = 10.0) -> bool:
-        if self._play_task is None or self._play_task.done():
-            return True
         deadline = time.monotonic() + max(0.05, timeout_sec)
         try:
-            rem1 = max(0.01, deadline - time.monotonic())
-            await asyncio.wait_for(self._play_queue.put(None), timeout=rem1)
+            async with self._play_lock:
+                if self._play_task is None or self._play_task.done():
+                    return True
+                rem1 = max(0.01, deadline - time.monotonic())
+                await asyncio.wait_for(self._play_queue.put(None), timeout=rem1)
             rem2 = max(0.01, deadline - time.monotonic())
             await asyncio.wait_for(self._play_queue.join(), timeout=rem2)
             return True
@@ -838,6 +846,7 @@ class _SubprocessAudioIO(AudioIO):
 
     async def close(self) -> None:
         self._closed = True
+        self._capture_gen += 1
         await self.flush_playback(terminate=True)
         cap = self._capture_proc
         self._capture_proc = None
