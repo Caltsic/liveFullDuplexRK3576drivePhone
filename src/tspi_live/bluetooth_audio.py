@@ -283,6 +283,8 @@ def parse_pw_dump_aec_nodes(
                         parsed = json.loads(val)
                         if isinstance(parsed, dict):
                             name_val = str(parsed.get("name") or "")
+                        elif isinstance(parsed, str):
+                            name_val = parsed.strip()
                     except Exception:
                         name_val = val.strip()
                 if k == "default.audio.sink" and name_val:

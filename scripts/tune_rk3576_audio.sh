@@ -287,7 +287,12 @@ for o in objs:
                 elif isinstance(v, str):
                     try:
                         parsed = json.loads(v)
-                        defaults[k] = str(parsed.get("name") or "") if isinstance(parsed, dict) else v.strip()
+                        if isinstance(parsed, dict):
+                            defaults[k] = str(parsed.get("name") or "")
+                        elif isinstance(parsed, str):
+                            defaults[k] = parsed.strip()
+                        else:
+                            defaults[k] = v.strip()
                     except Exception:
                         defaults[k] = v.strip()
 if len(found) == 2:

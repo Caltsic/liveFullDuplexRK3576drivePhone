@@ -725,21 +725,27 @@ class PhoneScreenStreamer:
 
             active_src = self.mux.get_active_source()
             process_fn = getattr(active_src, "process_raw_frame", None)
-            if callable(process_fn):
-                frame = await process_fn(
-                    raw,
-                    annotate_som=annotate_som,
-                    click_echo_xy=click_echo_xy,
-                    fast_screenshot_only=False,
-                )
-            else:
-                helper = PhoneScreenSource(None, self.config)
-                frame = await helper.process_raw_frame(
-                    raw,
-                    annotate_som=annotate_som,
-                    click_echo_xy=click_echo_xy,
-                    fast_screenshot_only=False,
-                )
+            try:
+                if callable(process_fn):
+                    frame = await process_fn(
+                        raw,
+                        annotate_som=annotate_som,
+                        click_echo_xy=click_echo_xy,
+                        fast_screenshot_only=False,
+                    )
+                else:
+                    helper = PhoneScreenSource(None, self.config)
+                    frame = await helper.process_raw_frame(
+                        raw,
+                        annotate_som=annotate_som,
+                        click_echo_xy=click_echo_xy,
+                        fast_screenshot_only=False,
+                    )
+            except Exception as exc:
+                self._last_poll_mono = time.monotonic()
+                self.metrics["frames_errors"] += 1
+                await self._emit("vision_error", {"reason": reason, "error": str(exc)})
+                return False
 
             if frame is None:
                 return False

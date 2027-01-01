@@ -995,3 +995,289 @@ def test_pr5_stage1_regressions_h4_m1_m2_m3_m5() -> None:
         assert streamer._post_action_cooldown_until > time.monotonic()
 
     asyncio.run(_run())
+
+
+def test_pr5_stage2_regressions_h1_h2_h3_m1_m2_l1_l2() -> None:
+    """Regressions for Stage-2 Reviewer 2 findings H1, H2, H3, M1, M2, L1, L2."""
+    # L2a: parse_pw_dump_aec_nodes handles JSON-encoded string values like '"tspi_aec_sink"'
+    str_meta_dump = [
+        {"id": 33, "type": "PipeWire:Interface:Node", "info": {"state": "suspended", "props": {"node.name": DEFAULT_AEC_SOURCE_NAME, "media.class": "Audio/Source"}}},
+        {"id": 34, "type": "PipeWire:Interface:Node", "info": {"state": "suspended", "props": {"node.name": DEFAULT_AEC_SINK_NAME, "media.class": "Audio/Sink"}}},
+        {"id": 50, "type": "PipeWire:Interface:Metadata", "props": {"metadata.name": "default"}, "metadata": [
+            {"key": "default.audio.sink", "value": json.dumps(DEFAULT_AEC_SINK_NAME)},
+        ]},
+    ]
+    str_info = parse_pw_dump_aec_nodes(str_meta_dump)
+    assert str_info["available"] is False and str_info["loop_warning"] is True
+
+    # H3a: _find_submit_buttons rejects zero-area bounds, far-away top-bar "搜索", and far-away bottom-tab "发布"
+    # on a single-line comment bar; allows top-right "发布" on a multi-line compose area.
+    comment_bar = _MockUiElement(ref=10, text="太优雅了", cls="android.widget.EditText", bounds=(40, 2480, 1020, 2600), editable=True, focused=True)
+    els_far = (
+        comment_bar,
+        _MockUiElement(ref=11, text="搜索", bounds=(1050, 180, 1220, 280), clickable=True),  # far top-bar search -> reject!
+        _MockUiElement(ref=12, text="发布", bounds=(500, 1400, 760, 1500), clickable=True),  # far mid/tab button -> reject!
+        _MockUiElement(ref=13, text="发送", bounds=(0, 0, 0, 0), clickable=True),  # zero-area -> reject!
+        _MockUiElement(ref=14, text="提交", bounds=(900, 400, 1180, 500), clickable=True),  # far submit -> reject!
+    )
+    assert _find_submit_buttons(els_far, 1264, 2780, draft_el=comment_bar) == []
+
+    # Multi-line compose area (height >= 20% screen) DOES allow right-aligned toolbar "发布"
+    compose_box = _MockUiElement(ref=20, text="长文内容", cls="android.widget.EditText", bounds=(40, 400, 1220, 1400), editable=True, focused=True)
+    top_right_pub = _MockUiElement(ref=21, text="发布", bounds=(1020, 160, 1220, 260), clickable=True)
+    assert [el.ref for el, _ in _find_submit_buttons((compose_box, top_right_pub), 1264, 2780, draft_el=compose_box)] == [21]
+
+    # H3b: Non-submitting Enter that merely dismisses IME/focus while leaving draft in non-search EditText
+    # MUST NOT false-positive submitted=True!
+    ctrl_h3b = _RichPhoneCtrl()
+    ctrl_h3b.cur_elements = (
+        _MockUiElement(ref=10, text="", cls="android.widget.EditText", bounds=(40, 2480, 1020, 2600), editable=True, focused=True),
+    )
+    ctrl_h3b.cur_hash = "pre_type"
+    bridge_h3b = PhoneBridge(controller=ctrl_h3b, fastpath=_NoopFastPath())
+    bridge_h3b.capture_vision_frame_sync()
+    ctrl_h3b.on_input = lambda t, kw: (
+        setattr(ctrl_h3b, "cur_state", _MockState(ime_visible=False))
+        or setattr(
+            ctrl_h3b,
+            "cur_elements",
+            (_MockUiElement(ref=10, text="太优雅了", cls="android.widget.EditText", bounds=(40, 2480, 1020, 2600), editable=True, focused=False),),
+        )
+        or setattr(ctrl_h3b, "cur_hash", "post_type_unsent")
+        or {"ok": True, "submitted": True}
+    )
+    res_h3b = bridge_h3b.execute_direct_tool_sync("phone_type_text", {"text": "太优雅了", "submit": True}, post_settle_sec=0.0)
+    assert res_h3b["submitted"] is False and res_h3b["needs_send_tap"] is True
+
+    # H3c: Step-2 Send tap that merely dismisses IME/focus while leaving draft MUST NOT false-positive submitted=True
+    ctrl_h3c = _RichPhoneCtrl()
+    ctrl_h3c.cur_elements = (
+        _MockUiElement(ref=10, text="", cls="android.widget.EditText", bounds=(40, 2480, 1020, 2600), editable=True, focused=True),
+    )
+    ctrl_h3c.cur_hash = "pre_type_c"
+    bridge_h3c = PhoneBridge(controller=ctrl_h3c, fastpath=_NoopFastPath())
+    bridge_h3c.capture_vision_frame_sync()
+    send_btn_c = _MockUiElement(ref=15, text="发送", bounds=(1050, 2480, 1230, 2600), clickable=True)
+    ctrl_h3c.on_input = lambda t, kw: (
+        setattr(ctrl_h3c, "cur_state", _MockState(ime_visible=True))
+        or setattr(
+            ctrl_h3c,
+            "cur_elements",
+            (_MockUiElement(ref=10, text="太优雅了", cls="android.widget.EditText", bounds=(40, 2480, 1020, 2600), editable=True, focused=True), send_btn_c),
+        )
+        or setattr(ctrl_h3c, "cur_hash", "post_type_c")
+        or {"ok": True, "submitted": True}
+    )
+    ctrl_h3c.on_tap = lambda kw: (
+        setattr(ctrl_h3c, "cur_state", _MockState(ime_visible=False))
+        or setattr(
+            ctrl_h3c,
+            "cur_elements",
+            (_MockUiElement(ref=10, text="太优雅了", cls="android.widget.EditText", bounds=(40, 2480, 1020, 2600), editable=True, focused=False), send_btn_c),
+        )
+        or setattr(ctrl_h3c, "cur_hash", "post_tap_still_unsent_c")
+        or {"ok": True, "point": [1140, 2540], "ref": 15}
+    )
+    res_h3c = bridge_h3c.execute_direct_tool_sync("phone_type_text", {"text": "太优雅了", "submit": True}, post_settle_sec=0.0)
+    assert res_h3c["submitted"] is False and res_h3c["needs_send_tap"] is True
+
+    # M2: TaskCancelledError during stale-element post-observe returns task_cancelled instead of escaping
+    class _CancelOnStaleCtrl(_RichPhoneCtrl):
+        def tap(self, **kwargs: Any) -> dict[str, Any]:
+            class _Stale(RuntimeError):
+                code = "stale_element"
+
+            raise _Stale("stale ref #7")
+
+        def observe(self, **kwargs: Any) -> _MockObs:
+            class _Cancelled(RuntimeError):
+                code = "task_cancelled"
+
+            raise _Cancelled("barge_in")
+
+    bridge_m2 = PhoneBridge(controller=_CancelOnStaleCtrl(), fastpath=_NoopFastPath())
+    res_m2 = bridge_m2.execute_direct_tool_sync("phone_tap", {"ref": 7}, post_settle_sec=0.0)
+    assert res_m2["ok"] is False and res_m2["error"] == "task_cancelled"
+    # L2b: PhoneBridge.close() clears cached screen meta
+    bridge_h3c.close()
+    assert bridge_h3c._get_cached_screen_meta() is None
+
+    async def _run() -> None:
+        # H1: Privacy-suppressed post-action raw_frame MUST NOT fall through to notify_action_completed() or push_now()
+        class _TrackTransport:
+            non_blocking_supported = True
+
+            def __init__(self) -> None:
+                self._connected = True
+                self._queue: asyncio.Queue[VoiceEvent | None] = asyncio.Queue()
+                self.sent_tool_responses: list[list[dict[str, Any]]] = []
+                self.sent_frames: list[bytes] = []
+
+            @property
+            def is_connected(self) -> bool:
+                return self._connected
+
+            @property
+            def active_model(self) -> str:
+                return "models/gemini-4-live"
+
+            async def connect(self, **kwargs: Any) -> None:
+                self._connected = True
+
+            async def send_audio_pcm16(self, pcm_16k: bytes) -> None:
+                return None
+
+            async def send_audio_stream_end(self) -> None:
+                return None
+
+            async def send_video_jpeg(self, jpeg_bytes: bytes, *, mime_type: str = "image/jpeg") -> None:
+                self.sent_frames.append(jpeg_bytes)
+
+            async def send_text_turn(self, text: str, *, end_of_turn: bool = True) -> None:
+                return None
+
+            async def send_tool_responses(self, responses: list[dict[str, Any]]) -> None:
+                self.sent_tool_responses.append(responses)
+
+            def push_event(self, ev: VoiceEvent) -> None:
+                self._queue.put_nowait(ev)
+
+            async def events(self):
+                while True:
+                    ev = await self._queue.get()
+                    if ev is None:
+                        break
+                    yield ev
+
+            async def close(self) -> None:
+                self._connected = False
+                self._queue.put_nowait(None)
+
+        ctrl_h1 = _RichPhoneCtrl()
+        ctrl_h1.cur_elements = (_MockUiElement(ref=1, text="去支付", bounds=(100, 400, 400, 500), clickable=True),)
+        ctrl_h1.on_tap = lambda kw: (
+            setattr(ctrl_h1, "cur_state", _MockState(package="com.bank", flag_secure=True))
+            or {"ok": True, "point": [250, 450], "ref": 1}
+        )
+        tr_h1 = _TrackTransport()
+        bridge_h1 = PhoneBridge(controller=ctrl_h1, fastpath=_NoopFastPath())
+        vcfg_h1 = VisionConfig(enabled=True, idle_fps=0.0, post_action_delay_sec=0.01, post_action_cooldown_sec=1.0)
+        streamer_h1 = PhoneScreenStreamer(VideoSourceMux(PhoneScreenSource(bridge_h1, vcfg_h1)), vcfg_h1)
+        cfg_h1 = AppConfig(
+            live=LiveConfig(token="fake", idle_timeout_sec=60.0),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="null"),
+            vision=vcfg_h1,
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        orch_h1 = DualBrainOrchestrator(cfg_h1, transport_factory=lambda: tr_h1, audio_io=NullAudioIO(), phone_bridge=bridge_h1, vision_streamer=streamer_h1)
+        await orch_h1.start()
+        await orch_h1.open_session(start_capture=False, start_vision=True)
+        obs_after_start = ctrl_h1.observe_calls
+        streamer_h1._active_until = 0.0
+
+        tr_h1.push_event(VoiceEvent(kind="tool_call", tool_calls=(ToolCallItem(call_id="c_sec", name="phone_tap", args={"text": "去支付"}),)))
+        await asyncio.sleep(0.12)
+        # Pre-state `flag_secure=True` short-circuits observe() completely (0 extra observe calls),
+        # and orchestrator MUST NOT fall through to notify_action_completed() or push_now()!
+        assert ctrl_h1.observe_calls == obs_after_start
+        assert streamer_h1.metrics["frames_suppressed"] == 1
+        assert streamer_h1._active_until == 0.0  # active burst NOT extended on sensitive screen!
+        assert len(tr_h1.sent_tool_responses) == 1
+
+        # Also test `has_password=True` (runs observe() once inside tool, ZERO duplicate observe afterwards!)
+        ctrl_h1.on_tap = lambda kw: (
+            setattr(ctrl_h1, "cur_state", _MockState(package="com.login", flag_secure=False))
+            or setattr(ctrl_h1, "cur_elements", (_MockUiElement(ref=2, text="", bounds=(100, 400, 900, 500), editable=True, password=True),))
+            or {"ok": True, "point": [250, 450], "ref": 1}
+        )
+        tr_h1.push_event(VoiceEvent(kind="tool_call", tool_calls=(ToolCallItem(call_id="c_pwd", name="phone_tap", args={"text": "密码登录"}),)))
+        await asyncio.sleep(0.12)
+        assert ctrl_h1.observe_calls == obs_after_start + 1
+        assert streamer_h1.metrics["frames_suppressed"] == 2
+        assert streamer_h1._active_until == 0.0
+        assert len(tr_h1.sent_tool_responses) == 2
+
+        # H2: Exception inside process_raw_frame MUST be caught in push_raw_frame so tool_response still delivers!
+        class _BoomSource(PhoneScreenSource):
+            async def process_raw_frame(self, raw: Any, **kwargs: Any) -> Any:
+                raise RuntimeError("pillow_encode_boom")
+
+        ctrl_h2 = _RichPhoneCtrl()
+        ctrl_h2.cur_elements = (_MockUiElement(ref=1, text="继续", bounds=(100, 400, 400, 500), clickable=True),)
+        tr_h2 = _TrackTransport()
+        bridge_h2 = PhoneBridge(controller=ctrl_h2, fastpath=_NoopFastPath())
+        streamer_h2 = PhoneScreenStreamer(VideoSourceMux(_BoomSource(bridge_h2, vcfg_h1)), vcfg_h1)
+        orch_h2 = DualBrainOrchestrator(cfg_h1, transport_factory=lambda: tr_h2, audio_io=NullAudioIO(), phone_bridge=bridge_h2, vision_streamer=streamer_h2)
+        await orch_h2.start()
+        await orch_h2.open_session(start_capture=False, start_vision=True)
+        tr_h2.push_event(VoiceEvent(kind="tool_call", tool_calls=(ToolCallItem(call_id="c_boom", name="phone_tap", args={"text": "继续"}),)))
+        await asyncio.sleep(0.10)
+        assert len(tr_h2.sent_tool_responses) == 1
+        assert tr_h2.sent_tool_responses[0][0]["response"]["ok"] is True
+        assert streamer_h2.metrics["frames_errors"] >= 1
+
+        # M1: Streamed 1-char echo chunks ("马" + "上") detected as echo and trailing 1-char chunk does NOT disarm gate,
+        # while genuine 1-char-streamed user utterance ("再" + "往") DOES disarm gate!
+        class _DummyTr:
+            is_connected = True
+
+        ctrl_m1 = _RichPhoneCtrl()
+        orch_m1 = DualBrainOrchestrator(
+            AppConfig(live=LiveConfig(token="fake"), slow_brain=SlowBrainConfig(api_key="fake"), audio=AudioConfig(backend="null"), vision=VisionConfig(enabled=False, post_swipe_delay_sec=0.0), ui_bus=UIBusConfig(enabled=False)),
+            audio_io=NullAudioIO(),
+            phone_bridge=PhoneBridge(controller=ctrl_m1, fastpath=_NoopFastPath()),
+        )
+        r_sw1, _ = await orch_m1._dispatch_direct_hand_eye_tool("phone_swipe", {"direction": "down"}, call_id="m1_1")
+        assert r_sw1["ok"] is True
+        await orch_m1._handle_voice_event(_DummyTr(), VoiceEvent(kind="output_transcript", text="马", detail={"finished": False}))
+        await orch_m1._handle_voice_event(_DummyTr(), VoiceEvent(kind="output_transcript", text="上。", detail={"finished": True}))
+        await orch_m1._handle_voice_event(_DummyTr(), VoiceEvent(kind="input_transcript", text="马", detail={"finished": False}))
+        await orch_m1._handle_voice_event(_DummyTr(), VoiceEvent(kind="input_transcript", text="上", detail={"finished": True}))
+        await orch_m1._handle_voice_event(_DummyTr(), VoiceEvent(kind="input_transcript", text="啊", detail={"finished": True}))  # isolated 1-char trailing fragment
+        assert orch_m1.metrics["suspected_echo_count"] == 1
+        r_sw2, sched_m1 = await orch_m1._dispatch_direct_hand_eye_tool("phone_swipe", {"direction": "down"}, call_id="m1_2")
+        assert r_sw2["error"] == "duplicate_echo_suppressed" and sched_m1 == "SILENT"
+        # Genuine user streamed as two 1-char chunks ("再", "往") disarms echo gate cleanly
+        await orch_m1._handle_voice_event(_DummyTr(), VoiceEvent(kind="input_transcript", text="再", detail={"finished": False}))
+        await orch_m1._handle_voice_event(_DummyTr(), VoiceEvent(kind="input_transcript", text="往", detail={"finished": True}))
+        r_sw3, _ = await orch_m1._dispatch_direct_hand_eye_tool("phone_swipe", {"direction": "down"}, call_id="m1_3")
+        assert r_sw3["ok"] is True
+
+        # L1: When ensure_hfp_duplex() raises, _prepare_bluetooth_hfp_audio still falls through to AEC + rebind!
+        healthy_dump = json.dumps([
+            {"id": 33, "type": "PipeWire:Interface:Node", "info": {"state": "suspended", "props": {"node.name": DEFAULT_AEC_SOURCE_NAME, "media.class": "Audio/Source"}}},
+            {"id": 34, "type": "PipeWire:Interface:Node", "info": {"state": "suspended", "props": {"node.name": DEFAULT_AEC_SINK_NAME, "media.class": "Audio/Sink"}}},
+        ])
+
+        class _ErrBT(BluetoothAudioManager):
+            async def ensure_hfp_duplex(self, **kwargs: Any) -> Any:
+                raise RuntimeError("bt_probe_failed")
+
+        async def _dump_l1(argv: Any, timeout: float) -> tuple[int, str, str]:
+            return (0, healthy_dump, "")
+
+        class _TrackRebind(NullAudioIO):
+            def __init__(self) -> None:
+                super().__init__(AudioConfig(backend="pipewire", enable_aec=True))
+                self.rebinds: list[tuple[Any, Any]] = []
+
+            async def rebind_devices(self, *, capture_device=None, playback_device=None, force_restart=False) -> None:
+                self.rebinds.append((capture_device, playback_device))
+
+        au_l1 = _TrackRebind()
+        orch_l1 = DualBrainOrchestrator(
+            AppConfig(live=LiveConfig(token="fake"), slow_brain=SlowBrainConfig(api_key="fake"), audio=AudioConfig(backend="pipewire", enable_aec=True), vision=VisionConfig(enabled=False), ui_bus=UIBusConfig(enabled=False)),
+            audio_io=au_l1,
+            bt_audio=_ErrBT(cmd_runner=_dump_l1, use_event_monitor=False),
+            phone_bridge=PhoneBridge(controller=_RichPhoneCtrl(), fastpath=_NoopFastPath()),
+        )
+        dev_l1 = await orch_l1._prepare_bluetooth_hfp_audio(start_monitor=False)
+        assert dev_l1 is None
+        assert au_l1.rebinds[-1] == (DEFAULT_AEC_SOURCE_NAME, DEFAULT_AEC_SINK_NAME)
+        assert orch_l1.metrics["aec_active"] is True
+
+        await orch_h1.shutdown()
+        await orch_h2.shutdown()
+
+    asyncio.run(_run())

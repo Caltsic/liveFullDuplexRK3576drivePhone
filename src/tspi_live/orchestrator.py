@@ -457,6 +457,7 @@ class DualBrainOrchestrator:
 
         # Software self-echo defense-in-depth & consecutive direct hand-eye failure escalation
         self._recent_assistant_utterances: deque[tuple[float, str]] = deque(maxlen=64)
+        self._echo_input_chunks: list[tuple[float, str]] = []
         self._last_assistant_speech_mono: float = 0.0
         self._last_echo_mono: float = 0.0
         self._last_genuine_user_mono: float = 0.0
@@ -629,6 +630,7 @@ class DualBrainOrchestrator:
                             self._clear_pending_confirmation()
                             self._user_speaking_until = 0.0
                             self._recent_assistant_utterances.clear()
+                            self._echo_input_chunks.clear()
                             self._last_assistant_speech_mono = 0.0
                             self._last_echo_mono = 0.0
                             self._last_genuine_user_mono = 0.0
@@ -746,7 +748,7 @@ class DualBrainOrchestrator:
                 dev = await self.bt_audio.ensure_hfp_duplex(set_default=True, reconnect_if_missing=True)
             except Exception as exc:
                 await self._emit_ui("bt_audio_error", {"error": str(exc)})
-                return None
+                dev = None
 
         was_aec = self._aec_active
         aec_src, aec_sink = await self._detect_pipewire_aec_pair()
@@ -967,11 +969,20 @@ class DualBrainOrchestrator:
             self._input_transcript_chunks.clear()
         return matched
 
-    def _is_likely_self_echo(self, user_text: str, now_mono: float) -> bool:
-        """Detect acoustic self-echo fragments repeating assistant speech within the <1.0s echo window."""
+    def _is_likely_self_echo(self, user_text: str, now_mono: float, *, finished: bool = False) -> bool:
+        """Detect acoustic self-echo fragments (including streamed 1-3 char chunks) within the <1.0s echo window."""
+        cutoff_in = now_mono - 1.8
+        self._echo_input_chunks = [(ts, ch) for ts, ch in self._echo_input_chunks if ts >= cutoff_in]
         norm_u = _normalize_transcript_for_echo(user_text)
-        if len(norm_u) < 2:
-            return False
+        if norm_u:
+            self._echo_input_chunks.append((now_mono, norm_u))
+            while len(self._echo_input_chunks) > 1 and sum(len(c) for _, c in self._echo_input_chunks) > 48:
+                self._echo_input_chunks.pop(0)
+        joined_in = "".join(c for _, c in self._echo_input_chunks)
+        self._last_echo_input_joined_len = len(joined_in)
+        if finished:
+            self._echo_input_chunks.clear()
+
         # Real HFP earcup->mic acoustic echo arrives while speaking or within ~1.0s of playback end;
         # never flag user replies arriving >1.0s later (e.g. answering an assistant question).
         if not self._model_speaking and (now_mono - self._last_assistant_speech_mono) > 1.0:
@@ -980,12 +991,15 @@ class DualBrainOrchestrator:
         recent_parts = [txt for ts, txt in self._recent_assistant_utterances if ts >= cutoff]
         if not recent_parts:
             return False
-        # Exact match on a short spoken assistant phrase (e.g. "马上", "划走") or >=4-char contiguous overlap
-        if any(norm_u == part for part in recent_parts):
+        joined_assistant = "".join(recent_parts)
+
+        # Match single chunk OR accumulated rolling chunk buffer against recent assistant speech
+        if len(norm_u) >= 2 and any(norm_u == part for part in recent_parts):
             return True
-        if len(norm_u) >= 4:
-            joined_assistant = "".join(recent_parts)
-            return norm_u in joined_assistant
+        if len(norm_u) >= 4 and norm_u in joined_assistant:
+            return True
+        if len(joined_in) >= 2 and joined_in in joined_assistant:
+            return True
         return False
 
     async def _handle_voice_event(self, transport: VoiceTransport, ev: VoiceEvent) -> None:
@@ -1030,14 +1044,23 @@ class DualBrainOrchestrator:
         if ev.kind == "input_transcript":
             finished = bool(ev.detail.get("finished", False))
             now_tr = time.monotonic()
-            suspected_echo = self._is_likely_self_echo(ev.text, now_tr)
+            norm_frag = _normalize_transcript_for_echo(ev.text)
+            in_echo_window = (
+                self._model_speaking
+                or (now_tr - self._last_assistant_speech_mono) <= 1.0
+                or (now_tr - self._last_echo_mono) <= 1.0
+            )
+            suspected_echo = self._is_likely_self_echo(ev.text, now_tr, finished=finished)
+            acc_len = getattr(self, "_last_echo_input_joined_len", len(norm_frag))
             self.metrics["input_transcripts"].append(ev.text)
             if suspected_echo:
                 self._last_echo_mono = now_tr
                 self.metrics["suspected_echo_count"] += 1
                 await self._emit_ui("echo_suspected", {"text": ev.text, "final": finished})
             else:
-                if _normalize_transcript_for_echo(ev.text):
+                # Avoid letting an isolated 1-char streamed echo fragment disarm the duplicate-swipe echo gate
+                # while inside the active echo window; advance once accumulated non-echo text >=2 chars or outside window.
+                if norm_frag and (acc_len >= 2 or not in_echo_window):
                     self._last_genuine_user_mono = now_tr
                 self.vision.notify_user_speech()
             self._user_speaking_until = 0.0 if finished else (now_tr + 1.5)
@@ -1118,6 +1141,7 @@ class DualBrainOrchestrator:
             self._turn_saw_audio = False
             self._user_speaking_until = 0.0
             self._input_transcript_chunks.clear()
+            self._echo_input_chunks.clear()
             await self.audio.mark_turn_complete()
             await self._emit_ui("turn_complete", {"ending_session": self._ending_session})
             if self._ending_session:
@@ -1525,6 +1549,9 @@ class DualBrainOrchestrator:
             # Push the already-captured raw frame synchronously BEFORE returning `toolResponse` so Live's
             # visual eyes (JPEG + SoM + click-echo) and text eyes (`post_screen.elements`) stay 100% synced
             # with ZERO duplicate ADB UI dump!
+            raw_suppressed = bool(
+                raw_frame is not None and (raw_frame.get("flag_secure") or raw_frame.get("has_password"))
+            )
             pushed_sync = False
             if raw_frame is not None and self.vision.is_running and not self.vision.is_paused:
                 push_raw_fn = getattr(self.vision, "push_raw_frame", None)
@@ -1545,6 +1572,8 @@ class DualBrainOrchestrator:
             if res.get("needs_frame_refresh"):
                 if pushed_sync:
                     res["refreshed_frame_pushed"] = True
+                elif raw_suppressed:
+                    res["refreshed_frame_pushed"] = False
                 elif self.vision.is_running:
                     pushed = await self.vision.push_now(force=True, annotate_som=True, reason=f"stale_refresh:{name}")
                     res["refreshed_frame_pushed"] = pushed
@@ -1561,7 +1590,7 @@ class DualBrainOrchestrator:
                     sig_val = str(args.get("direction") or args.get("text") or args.get("ref") or "").strip().lower()
                     # Stamp action start time (`now_act`) so echoes arriving DURING swipe #1 are caught!
                     self._last_direct_action_sig = (now_act, name, sig_val)
-                    if not pushed_sync:
+                    if not pushed_sync and not raw_suppressed:
                         # Fallback for controllers/mocks without `observe()`: keep async Push-on-Change
                         self.vision.notify_action_completed(name, tap_xy=tap_xy)
 
@@ -2041,6 +2070,9 @@ class DualBrainOrchestrator:
                     if isinstance(raw_xy, (list, tuple)) and len(raw_xy) == 2
                     else None
                 )
+                raw_suppressed = bool(
+                    raw_frame is not None and (raw_frame.get("flag_secure") or raw_frame.get("has_password"))
+                )
                 pushed_sync = False
                 if raw_frame is not None and self.vision.is_running and not self.vision.is_paused and not self._ending_session:
                     push_raw_fn = getattr(self.vision, "push_raw_frame", None)
@@ -2059,6 +2091,8 @@ class DualBrainOrchestrator:
                 if res.get("needs_frame_refresh") and self.vision.is_running and not self._ending_session:
                     if pushed_sync:
                         res["refreshed_frame_pushed"] = True
+                    elif raw_suppressed:
+                        res["refreshed_frame_pushed"] = False
                     else:
                         pushed = await self.vision.push_now(
                             force=True,
@@ -2066,7 +2100,7 @@ class DualBrainOrchestrator:
                             reason=f"confirm_stale_refresh:{pending.replay_kind}",
                         )
                         res["refreshed_frame_pushed"] = pushed
-                if res.get("ok") and not pushed_sync:
+                if res.get("ok") and not pushed_sync and not raw_suppressed:
                     self.vision.notify_action_completed(pending.replay_kind, tap_xy=tap_xy)
                 return {"ok": bool(res.get("ok", False)), "decision": "approved", "source": "direct", "result": res}
             finally:

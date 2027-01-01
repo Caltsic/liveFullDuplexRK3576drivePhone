@@ -770,6 +770,14 @@ def build_post_screen_summary(
     return summary
 
 
+def _is_search_input_widget(el: Any | None) -> bool:
+    if el is None:
+        return False
+    rid = str(getattr(el, "res_id", "") or "").lower()
+    desc = str(getattr(el, "desc", "") or "").lower()
+    return ("search" in rid) or ("search" in desc) or ("搜索" in desc)
+
+
 def _find_submit_buttons(
     elements: Any,
     orig_w: int,
@@ -777,12 +785,18 @@ def _find_submit_buttons(
     *,
     draft_el: Any | None = None,
 ) -> list[tuple[Any, dict[str, Any]]]:
-    """Identify safe, enabled, clickable send/publish/search buttons (strictly excluding sensitive/unrelated controls)."""
+    """Identify safe, enabled, clickable, spatially-aligned send/publish/search buttons."""
     draft_cy: int | None = None
+    draft_bh: int = 0
     if draft_el is not None:
         db = getattr(draft_el, "bounds", None)
         if db and len(db) == 4:
-            draft_cy = (int(db[1]) + int(db[3])) // 2
+            dl, dt, dr, db_y = (int(db[0]), int(db[1]), int(db[2]), int(db[3]))
+            if dr > dl and db_y > dt:
+                draft_cy = (dt + db_y) // 2
+                draft_bh = db_y - dt
+    draft_is_search = _is_search_input_widget(draft_el)
+    draft_is_single_line = bool(draft_cy is not None and orig_h > 0 and draft_bh < int(orig_h * 0.20))
 
     cands: list[tuple[tuple[int, int, int, int], Any, dict[str, Any]]] = []
     for el in elements or ():
@@ -794,6 +808,16 @@ def _find_submit_buttons(
             continue
         if _is_status_bar_element(el, orig_h):
             continue
+        bounds = getattr(el, "bounds", None)
+        if not bounds or len(bounds) != 4:
+            continue
+        try:
+            l, t, r, b = (int(bounds[0]), int(bounds[1]), int(bounds[2]), int(bounds[3]))
+        except (TypeError, ValueError):
+            continue
+        if r <= l or b <= t:
+            continue
+
         txt = str(getattr(el, "text", "") or "").strip()
         desc = str(getattr(el, "desc", "") or "").strip()
         sid = _short_res_id(str(getattr(el, "res_id", "") or ""))
@@ -809,7 +833,8 @@ def _find_submit_buttons(
         t_low = txt.lower()
         d_low = desc.lower()
         s_low = sid.lower()
-        exact_hit = (t_low in _SUBMIT_LABEL_EXACT) or (d_low in _SUBMIT_LABEL_EXACT)
+        exact_label = t_low if t_low in _SUBMIT_LABEL_EXACT else (d_low if d_low in _SUBMIT_LABEL_EXACT else "")
+        exact_hit = bool(exact_label)
         # Restrict res_id heuristic strictly to unlabeled icon-only clickable controls (or those also matching exact label)
         # so labeled buttons like `btn_submit_order` ("提交订单") NEVER match loosely on res_id!
         unlabeled = not txt and not desc
@@ -817,17 +842,28 @@ def _find_submit_buttons(
         if not (exact_hit or id_hit):
             continue
 
-        bounds = getattr(el, "bounds", None)
-        cx = ((int(bounds[0]) + int(bounds[2])) // 2) if bounds and len(bounds) == 4 else 0
-        cy = ((int(bounds[1]) + int(bounds[3])) // 2) if bounds and len(bounds) == 4 else 0
+        cx = (l + r) // 2
+        cy = (t + b) // 2
         near_draft = 1
-        if draft_cy is not None and bounds and len(bounds) == 4:
+        if draft_cy is not None:
             max_dy = max(180, int(orig_h * 0.14)) if orig_h > 0 else 220
             if abs(cy - draft_cy) <= max_dy:
                 near_draft = 0
-            elif id_hit and not exact_hit:
-                # For icon-only res_id guesses, require spatial alignment with the draft input bar
-                continue
+            else:
+                # Enforce spatial alignment so unrelated top-bar "搜索" / bottom-tab "发布" are never auto-tapped!
+                if id_hit and not exact_hit:
+                    continue
+                if exact_label in ("搜索", "search"):
+                    max_search_dy = max(240, int(orig_h * 0.18)) if orig_h > 0 else 260
+                    if not (draft_is_search and abs(cy - draft_cy) <= max_search_dy):
+                        continue
+                elif exact_label in ("提交", "submit"):
+                    continue
+                elif exact_label in ("发送", "发布", "发表", "send", "post"):
+                    # Single-line chat/comment bars have Send right beside the bar; only multi-line
+                    # compose editors place a top-right toolbar "发布"/"发送" button outside `near_draft`.
+                    if draft_is_single_line or not (orig_w > 0 and cx >= int(orig_w * 0.65)):
+                        continue
 
         rec = _format_compact_element(el, orig_w, orig_h)
         if rec is None:
@@ -2003,17 +2039,48 @@ class PhoneBridge:
                     default_settle=(0.22 if want_submit else 0.14),
                 )
 
+                def _meta_from_raw_frame(raw_f: dict[str, Any]) -> dict[str, Any]:
+                    r_els = raw_f.get("elements") or ()
+                    r_h = int(raw_f.get("orig_height") or raw_f.get("height") or 0)
+                    return {
+                        "package": str(raw_f.get("package") or ""),
+                        "activity": str(raw_f.get("activity") or ""),
+                        "ui_epoch": raw_f.get("ui_epoch"),
+                        "ui_hash": str(raw_f.get("ui_hash") or ""),
+                        "ime_visible": bool(raw_f.get("ime_visible", False)),
+                        "visible_texts": _extract_visible_texts(r_els, orig_h=r_h),
+                        "privacy_redacted": bool(raw_f.get("flag_secure") or raw_f.get("has_password")),
+                    }
+
                 def _draft_looks_submitted(
                     draft_widget: Any | None,
                     *,
                     ime_vis: bool,
-                    scr_changed: bool | None,
+                    summary: dict[str, Any] | None,
+                    is_step2: bool = False,
                 ) -> bool:
-                    # Android SearchViews (e.g. ColorOS Settings search) retain the query text in
-                    # `search_src_text` AFTER Enter submits: IME closes, focus drops, and results load.
+                    scr_changed = summary.get("screen_changed") if isinstance(summary, dict) else None
                     if draft_widget is None:
                         return scr_changed is not False
-                    return bool((not ime_vis) and (not bool(getattr(draft_widget, "focused", False))) and (scr_changed is True))
+                    # Draft text is still present in the input widget.
+                    # Only treat as submitted when IME closed AND focus dropped AND there is genuine
+                    # post-submit evidence (not merely the typed draft itself changing `before_meta`!).
+                    if ime_vis or bool(getattr(draft_widget, "focused", False)):
+                        return False
+                    diff = (summary.get("diff_summary") or {}) if isinstance(summary, dict) else {}
+                    pkg_changed = bool(diff.get("package_changed"))
+                    added = [str(t).strip() for t in (diff.get("added_texts") or []) if str(t).strip()]
+                    needle = typed_text.strip()
+                    has_non_draft_added = any(t != needle and (not needle or needle not in t) for t in added)
+                    if is_step2:
+                        # Relative to `post1_meta` (taken AFTER typing), Send tap still left draft behind:
+                        # only consider submitted if navigation or non-draft result content appeared.
+                        return bool(pkg_changed or has_non_draft_added)
+                    # Step 1 (Enter): Android SearchViews (e.g. ColorOS Settings search) retain the query
+                    # inside `search_src_text` while closing IME, dropping focus, and loading results.
+                    if _is_search_input_widget(draft_widget) and scr_changed is True:
+                        return True
+                    return bool(pkg_changed or has_non_draft_added)
 
                 # Verify whether `submit=True` actually submitted (Enter does NOT submit comments/messages
                 # in Douyin/WeChat/Taobao, whereas Android search bars keep query text after closing IME!).
@@ -2032,7 +2099,7 @@ class PhoneBridge:
                         scr_changed = post_summary.get("screen_changed") if isinstance(post_summary, dict) else None
                         draft_el = _find_draft_input_element(post_els, typed_text)
                         if draft_el is not None and not _draft_looks_submitted(
-                            draft_el, ime_vis=ime_vis, scr_changed=scr_changed
+                            draft_el, ime_vis=ime_vis, summary=post_summary, is_step2=False
                         ):
                             send_cands = _find_submit_buttons(post_els, orig_w, orig_h, draft_el=draft_el)
                             if send_cands:
@@ -2082,6 +2149,7 @@ class PhoneBridge:
                                     if tap_xy is not None:
                                         out["tap_xy"] = list(tap_xy)
                                     out["send_button_tapped"] = top_info
+                                    post1_meta = _meta_from_raw_frame(raw_post)
                                     raw_post2, post_summary2 = _capture_post(
                                         0.25 if post_settle_sec is None else max(0.0, float(post_settle_sec)),
                                         ref_before=before_meta,
@@ -2099,11 +2167,15 @@ class PhoneBridge:
                                             out["submit_verified"] = False
                                             out["submit_method"] = "send_button"
                                         else:
+                                            # Diff step 2 strictly against `post1_meta` (after typing, before Send tap)
+                                            # so typing the draft itself can never false-positive `submitted=True`!
+                                            step2_diff = build_post_screen_summary(raw_post2, before_meta=post1_meta)
                                             draft_el2 = _find_draft_input_element(raw_post2.get("elements") or (), typed_text)
                                             ok_sub2 = _draft_looks_submitted(
                                                 draft_el2,
                                                 ime_vis=bool(raw_post2.get("ime_visible", False)),
-                                                scr_changed=post_summary2.get("screen_changed"),
+                                                summary=step2_diff,
+                                                is_step2=True,
                                             )
                                             out["submitted"] = ok_sub2
                                             out["submit_verified"] = True
@@ -2311,7 +2383,11 @@ class PhoneBridge:
                     "message": str(exc),
                     "hint": "Screen changed or element not found; inspect updated `post_screen.elements` and retry with exact `text` or `#ref`.",
                 }
-                _attach_post(stale_out, default_settle=0.0)
+                try:
+                    _attach_post(stale_out, default_settle=0.0)
+                except Exception as cap_exc:
+                    if is_task_cancelled_exception(cap_exc):
+                        return {"ok": False, "error": "task_cancelled", "message": str(cap_exc)}
                 return stale_out
             if is_task_cancelled_exception(exc):
                 return {"ok": False, "error": "task_cancelled", "message": str(exc)}
@@ -2877,6 +2953,8 @@ class PhoneBridge:
         self.tasks.interrupt("bridge_shutdown")
         with self._confirm_lock:
             self._pending_confirmation = None
+        with self._meta_lock:
+            self._last_screen_meta = None
         ctrl = self._controller
         self._controller = None
         self._fastpath = None
