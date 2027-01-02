@@ -193,7 +193,7 @@ def test_audio_config_loads_from_live_env_file(tmp_path: Path) -> None:
     min_env = tmp_path / "min.env"
     min_env.write_text("TSPI_LIVE_TOKEN=tok-defaults\n", encoding="utf-8")
     dcfg = AppConfig.from_env(live_env_file=min_env, slow_env_file=slow_env, environ={})
-    assert dcfg.audio.latency_ms == 50
+    assert dcfg.audio.latency_ms == 60
     assert dcfg.audio.resample_quality == 4
     assert dcfg.audio.jitter_buffer_ms == 70
     assert dcfg.audio.speech_end_hold_ms == 260

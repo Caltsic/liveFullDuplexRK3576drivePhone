@@ -353,7 +353,7 @@ class AudioConfig:
     capture_device: str | None = None
     playback_device: str | None = None
     max_playback_queue_chunks: int = 256
-    latency_ms: int = 50
+    latency_ms: int = 60
     resample_quality: int = 4
     jitter_buffer_ms: int = 70
     speech_end_hold_ms: int = 260
@@ -449,7 +449,7 @@ class AudioConfig:
             frame_ms=_int("TSPI_AUDIO_FRAME_MS", DEFAULT_FRAME_MS, 10, 60),
             capture_device=_get("TSPI_AUDIO_CAPTURE_DEVICE", "") or None,
             playback_device=_get("TSPI_AUDIO_PLAYBACK_DEVICE", "") or None,
-            latency_ms=_int("TSPI_AUDIO_LATENCY_MS", 50, 10, 200),
+            latency_ms=_int("TSPI_AUDIO_LATENCY_MS", 60, 10, 200),
             resample_quality=_int("TSPI_AUDIO_RESAMPLE_QUALITY", 4, 0, 15),
             jitter_buffer_ms=_int("TSPI_AUDIO_JITTER_BUFFER_MS", 70, 0, 400),
             speech_end_hold_ms=_int("TSPI_AUDIO_SPEECH_END_HOLD_MS", 260, 0, 1500),

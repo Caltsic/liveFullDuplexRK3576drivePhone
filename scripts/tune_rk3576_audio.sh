@@ -34,12 +34,76 @@ require_non_root() {
     fi
 }
 
+collect_connected_bt_audio_macs() {
+    # Prefer PipeWire's active bluez_card.* list so ONLY Bluetooth audio devices are bounced
+    # (never disconnecting Bluetooth keyboards, mice, or HID controllers!).
+    local macs=""
+    if command -v pw-dump >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+        macs="$(python3 - <<'PY' 2>/dev/null || true
+import json, re, subprocess
+mac_re = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
+card_mac_re = re.compile(r"bluez_card\.([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})")
+try:
+    objs = json.loads(subprocess.check_output(["pw-dump"], text=True, timeout=4))
+except Exception:
+    objs = []
+seen = set()
+for o in objs if isinstance(objs, list) else []:
+    if o.get("type") != "PipeWire:Interface:Device":
+        continue
+    props = (o.get("info") or {}).get("props") or {}
+    dname = str(props.get("device.name") or "")
+    if not dname.startswith("bluez_card."):
+        continue
+    mac = str(props.get("api.bluez5.address") or "").strip().upper()
+    if not mac_re.match(mac):
+        m = card_mac_re.search(dname)
+        if m:
+            mac = m.group(1).replace("_", ":").upper()
+    if mac_re.match(mac) and mac not in seen:
+        seen.add(mac)
+        print(mac)
+PY
+)"
+    fi
+    if [[ -z "$macs" ]] && command -v bluetoothctl >/dev/null 2>&1; then
+        local line mac info
+        while IFS= read -r line; do
+            mac="$(awk '/^Device / {print $2}' <<<"$line" | tr '[:lower:]' '[:upper:]')"
+            if [[ "$mac" =~ ^([0-9A-F]{2}:){5}[0-9A-F]{2}$ ]]; then
+                info="$(timeout 4 bluetoothctl info "$mac" 2>/dev/null || true)"
+                # Match HFP (111e), A2DP Sink (110b), HSP (1108), or A2DP Source (110a) UUIDs only
+                if grep -Eqi "000011(1e|0b|08|0a)-|Handsfree|Audio Sink|Headset" <<<"$info"; then
+                    macs="${macs:+$macs$'\n'}$mac"
+                fi
+            fi
+        done < <(timeout 4 bluetoothctl devices Connected 2>/dev/null || true)
+    fi
+    printf '%s\n' "$macs" | awk 'NF && !seen[$0]++'
+}
+
 restart_user_audio() {
+    local bt_macs=""
+    bt_macs="$(collect_connected_bt_audio_macs || true)"
     if command -v systemctl >/dev/null 2>&1; then
         echo "[tspi-audio] Reloading user systemd & restarting pipewire + wireplumber..."
         systemctl --user daemon-reload || true
         systemctl --user restart pipewire wireplumber || true
         sleep 1.2
+    fi
+    # BlueZ 5.66 + PipeWire 0.3.65 leaves an already-connected HFP headset's eSCO uplink in a
+    # half-dead all-zero state (degraded profile list, 0/9600 samples) across a PipeWire restart.
+    # Cleanly bounce ONLY previously active Bluetooth audio devices to restore a live HFP channel.
+    if [[ -n "$bt_macs" ]] && command -v bluetoothctl >/dev/null 2>&1; then
+        local mac
+        while IFS= read -r mac; do
+            [[ -z "$mac" ]] && continue
+            echo "[tspi-audio] Reconnecting Bluetooth audio device $mac to refresh HFP eSCO uplink..."
+            timeout 6 bluetoothctl disconnect "$mac" >/dev/null 2>&1 || true
+            sleep 1.2
+            timeout 10 bluetoothctl connect "$mac" >/dev/null 2>&1 || true
+        done <<<"$bt_macs"
+        sleep 1.5
     fi
 }
 
@@ -52,8 +116,11 @@ write_user_configs() {
     cat > "$PW_CLOCK_FILE" <<'EOF'
 # Managed by tspi-live (scripts/tune_rk3576_audio.sh)
 # Enable native 16 kHz / 48 kHz PipeWire graph rates and disable power-of-two quantum
-# rounding so 16 kHz HFP mSBC runs at 15.0 ms (2x 7.5 ms mSBC frames; 720 @ 48 kHz
-# scales proportionally to 240 @ 16 kHz).
+# rounding so 16 kHz HFP mSBC (7.5 ms = 120 samples) and PipeWire WebRTC AEC
+# (libspa-aec-webrtc.so hard 10.0 ms = 160 samples multiple constraint) align on their
+# exact least common multiple: LCM(7.5 ms, 10.0 ms) = 30.0 ms = 480 @ 16 kHz = 1440 @ 48 kHz.
+# Locking min-quantum = 1440 also prevents arbitrary clients (e.g. 1024/48000 = 21.33 ms)
+# from dropping below 30 ms and triggering WebRTC AEC clipping or ES8388 impossible timeouts.
 # NOTE: Do NOT include 24000 here — RK3576 onboard ES8388 hardware PLL does not support
 # 24 kHz (ALSA rounds 24000 -> 22050 and faults the sink); keeping [16000 48000] gives
 # zero-resampling 16 kHz BT HFP / ES8388 and clean 2x integer 24k->48k ES8388 playback.
@@ -61,9 +128,9 @@ context.properties = {
     default.clock.rate          = 48000
     default.clock.allowed-rates = [ 16000 48000 ]
     clock.power-of-two-quantum  = false
-    default.clock.quantum       = 720
-    default.clock.min-quantum   = 360
-    default.clock.max-quantum   = 1440
+    default.clock.quantum       = 1440
+    default.clock.min-quantum   = 1440
+    default.clock.max-quantum   = 2880
 }
 EOF
 
@@ -125,7 +192,8 @@ context.modules = [
     { name = libpipewire-module-echo-cancel
       args = {
           library.name   = aec/libspa-aec-webrtc
-          node.latency   = 240/16000
+          # Exact LCM(7.5 ms mSBC, 10.0 ms WebRTC AEC) = 30.0 ms = 480 samples @ 16 kHz
+          node.latency   = 480/16000
           audio.rate     = 16000
           audio.channels = 1
           audio.position = [ MONO ]
@@ -189,7 +257,7 @@ EOF
     echo "  - $PW_CLOCK_FILE"
     echo "  - $WP_HFP_FILE"
     if [[ -f "$PW_AEC_FILE" ]]; then
-        echo "  - $PW_AEC_FILE (WebRTC AEC: tspi_aec_source / tspi_aec_sink @ 16kHz MONO)"
+        echo "  - $PW_AEC_FILE (WebRTC AEC: tspi_aec_source / tspi_aec_sink @ 16kHz MONO, 480/16000 = 30ms)"
     fi
     if [[ -f "$PW_AFFINITY_FILE" ]]; then
         echo "  - $PW_AFFINITY_FILE (Cortex-A72 cpu4-7)"
@@ -263,6 +331,7 @@ print_status() {
 import json, subprocess
 objs = json.loads(subprocess.check_output(["pw-dump"], text=True, timeout=4))
 found = {}
+latencies = {}
 defaults = {}
 for o in objs:
     otype = o.get("type")
@@ -272,6 +341,7 @@ for o in objs:
         name = str(props.get("node.name") or "")
         if name in ("tspi_aec_source", "tspi_aec_sink"):
             found[name] = str(info.get("state") or "unknown")
+            latencies[name] = str(props.get("node.latency") or "")
     elif otype == "PipeWire:Interface:Metadata":
         mname = str((o.get("props") or {}).get("metadata.name") or "")
         if mname and mname != "default":
@@ -297,6 +367,15 @@ for o in objs:
                         defaults[k] = v.strip()
 if len(found) == 2:
     src_st, sink_st = found["tspi_aec_source"], found["tspi_aec_sink"]
+    src_lat = latencies.get("tspi_aec_source", "")
+    bad_lat = False
+    if "/" in src_lat:
+        try:
+            num, den = (int(p) for p in src_lat.split("/", 1))
+            # WebRTC AEC requires exact integer multiples of 10 ms (num * 100 % den == 0)
+            bad_lat = den <= 0 or num <= 0 or (num * 100) % den != 0
+        except Exception:
+            bad_lat = False
     loop = any(defaults.get(k) == "tspi_aec_sink" for k in ("default.audio.sink", "default.configured.audio.sink")) or any(
         defaults.get(k) == "tspi_aec_source" for k in ("default.audio.source", "default.configured.audio.source")
     )
@@ -304,8 +383,10 @@ if len(found) == 2:
         print(f"[WARN] WebRTC AEC node in error state: tspi_aec_source={src_st}, tspi_aec_sink={sink_st}")
     elif loop:
         print(f"[WARN] WebRTC AEC loop risk: tspi_aec_* is configured as PipeWire default ({defaults})")
+    elif bad_lat:
+        print(f"[WARN] WebRTC AEC latency {src_lat!r} is NOT a multiple of 10ms (recommend 480/16000; re-run --apply)")
     else:
-        print(f"[OK] WebRTC AEC nodes active: tspi_aec_source={src_st}, tspi_aec_sink={sink_st}")
+        print(f"[OK] WebRTC AEC nodes active: tspi_aec_source={src_st}, tspi_aec_sink={sink_st} (latency={src_lat or 'default'})")
 else:
     print("[INFO] WebRTC AEC nodes not loaded (run --apply to enable)")
 PY

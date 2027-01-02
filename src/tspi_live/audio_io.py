@@ -567,8 +567,14 @@ class _SubprocessAudioIO(AudioIO):
         self._stream_audible = False
         self._underrun_since_mono: float | None = None
         self._last_output_sample = 0
-        self._active_capture_device: str | None = config.capture_device
-        self._active_playback_device: str | None = config.playback_device
+        self._active_capture_device: str | None = (
+            (config.capture_device.strip() or None) if isinstance(config.capture_device, str) else config.capture_device
+        )
+        self._active_playback_device: str | None = (
+            (config.playback_device.strip() or None)
+            if isinstance(config.playback_device, str)
+            else config.playback_device
+        )
         self._closed = False
         self._generation = 0
         self._capture_gen = 0
@@ -632,14 +638,20 @@ class _SubprocessAudioIO(AudioIO):
         force_restart: bool = False,
     ) -> None:
         """Update target PipeWire/ALSA devices (explicit `None` resets to default) and restart streams cleanly."""
-        cap_changed = force_restart or (capture_device is not _UNSET and capture_device != self._active_capture_device)
-        play_changed = force_restart or (
-            playback_device is not _UNSET and playback_device != self._active_playback_device
+        norm_cap = (
+            (capture_device.strip() or None) if isinstance(capture_device, str) else capture_device
         )
-        if capture_device is not _UNSET:
-            self._active_capture_device = capture_device
-        if playback_device is not _UNSET:
-            self._active_playback_device = playback_device
+        norm_play = (
+            (playback_device.strip() or None) if isinstance(playback_device, str) else playback_device
+        )
+        cap_changed = force_restart or (norm_cap is not _UNSET and norm_cap != self._active_capture_device)
+        play_changed = force_restart or (
+            norm_play is not _UNSET and norm_play != self._active_playback_device
+        )
+        if norm_cap is not _UNSET:
+            self._active_capture_device = norm_cap
+        if norm_play is not _UNSET:
+            self._active_playback_device = norm_play
         if cap_changed:
             await self.stop_capture()
         if play_changed:
@@ -1179,25 +1191,32 @@ class PipeWireAudioIO(_SubprocessAudioIO):
 
     def _capture_argv(self) -> list[str]:
         supports_raw = detect_pw_cat_supports_raw("pw-record")
-        argv = [
-            "pw-record",
-            "--media-role",
-            "Communication",
-            "--rate",
-            str(self.config.input_sample_rate),
-            "--channels",
-            str(self.config.channels),
-            "--format",
-            "s16",
-        ]
+        target = (self._active_capture_device or "").strip()
+        argv = ["pw-record"]
+        # CRITICAL (WirePlumber 0.4.13 on Debian 12): passing `--media-role Communication` alongside
+        # an explicit `--target` (e.g. `tspi_aec_source` or `bluez_input.*`) causes WirePlumber's
+        # Communication policy to ignore `--target` and hijack capture onto onboard ALSA/bluez directly
+        # (bypassing WebRTC AEC). Omit `--media-role` and lock `node.dont-reconnect=true` when targeted.
+        if not target:
+            argv.extend(["--media-role", "Communication"])
+        argv.extend(
+            [
+                "--rate",
+                str(self.config.input_sample_rate),
+                "--channels",
+                str(self.config.channels),
+                "--format",
+                "s16",
+            ]
+        )
         if self.config.latency_ms > 0:
             argv.extend(["--latency", f"{self.config.latency_ms}ms"])
         rq = max(0, min(15, int(self.config.resample_quality)))
         argv.extend(["--quality", str(rq)])
         if supports_raw:
             argv.append("--raw")
-        if self._active_capture_device:
-            argv.extend(["--target", self._active_capture_device])
+        if target:
+            argv.extend(["--target", target, "--properties", "node.dont-reconnect=true"])
         argv.append("-")
         # PipeWire 0.3.x without --raw buffers stdout/stdin via libsndfile FILE* (4096 B = 128 ms @ 16 kHz);
         # wrapping with `stdbuf -i0 -o0` eliminates the 128 ms stdio burst immediately!
@@ -1207,25 +1226,28 @@ class PipeWireAudioIO(_SubprocessAudioIO):
 
     def _playback_argv(self) -> list[str]:
         supports_raw = detect_pw_cat_supports_raw("pw-play")
-        argv = [
-            "pw-play",
-            "--media-role",
-            "Communication",
-            "--rate",
-            str(self.config.output_sample_rate),
-            "--channels",
-            str(self.config.channels),
-            "--format",
-            "s16",
-        ]
+        target = (self._active_playback_device or "").strip()
+        argv = ["pw-play"]
+        if not target:
+            argv.extend(["--media-role", "Communication"])
+        argv.extend(
+            [
+                "--rate",
+                str(self.config.output_sample_rate),
+                "--channels",
+                str(self.config.channels),
+                "--format",
+                "s16",
+            ]
+        )
         if self.config.latency_ms > 0:
             argv.extend(["--latency", f"{self.config.latency_ms}ms"])
         rq = max(0, min(15, int(self.config.resample_quality)))
         argv.extend(["--quality", str(rq)])
         if supports_raw:
             argv.append("--raw")
-        if self._active_playback_device:
-            argv.extend(["--target", self._active_playback_device])
+        if target:
+            argv.extend(["--target", target, "--properties", "node.dont-reconnect=true"])
         argv.append("-")
         if not supports_raw and shutil.which("stdbuf"):
             argv = ["stdbuf", "-i0", "-o0", *argv]
