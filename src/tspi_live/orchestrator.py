@@ -464,6 +464,11 @@ class DualBrainOrchestrator:
         self._last_direct_action_sig: tuple[float, str, str] | None = None
         self._consecutive_direct_failures: int = 0
         self._aec_active: bool = False
+        self._bt_audio_connected: bool = bool(
+            self.bt_audio is not None
+            and self.bt_audio.last_device is not None
+            and self.bt_audio.last_device.is_hfp_duplex_ready
+        )
         self._bt_silent_reset_attempted: bool = False
         self._silent_mic_threshold_sec: float = 4.0
 
@@ -762,6 +767,7 @@ class DualBrainOrchestrator:
         self.metrics["aec_active"] = aec_active
 
         if dev is not None and dev.is_hfp_duplex_ready:
+            self._bt_audio_connected = True
             await self.audio.rebind_devices(
                 capture_device=(
                     self.config.audio.capture_device
@@ -780,20 +786,22 @@ class DualBrainOrchestrator:
                 payload["aec_source"] = aec_src
                 payload["aec_sink"] = aec_sink
             await self._emit_ui("bt_audio_ready", payload)
-        elif self.bt_audio is not None or aec_active or was_aec:
-            # Revert any previously bound BT node names back to configured defaults (or active PipeWire AEC)
-            await self.audio.rebind_devices(
-                capture_device=(
-                    self.config.audio.capture_device
-                    if self.config.audio.capture_device is not None
-                    else aec_src
-                ),
-                playback_device=(
-                    self.config.audio.playback_device
-                    if self.config.audio.playback_device is not None
-                    else aec_sink
-                ),
-            )
+        else:
+            self._bt_audio_connected = False
+            if self.bt_audio is not None or aec_active or was_aec:
+                # Revert any previously bound BT node names back to configured defaults (or active PipeWire AEC)
+                await self.audio.rebind_devices(
+                    capture_device=(
+                        self.config.audio.capture_device
+                        if self.config.audio.capture_device is not None
+                        else aec_src
+                    ),
+                    playback_device=(
+                        self.config.audio.playback_device
+                        if self.config.audio.playback_device is not None
+                        else aec_sink
+                    ),
+                )
         if (
             self.bt_audio is not None
             and start_monitor
@@ -810,6 +818,7 @@ class DualBrainOrchestrator:
         await self._emit_ui("bt_audio_error", {"error": str(exc)})
 
     async def _on_bt_audio_disconnected(self, mac: str) -> None:
+        self._bt_audio_connected = False
         self.metrics["bt_disconnects"] += 1
         await self._emit_ui("bt_audio_disconnected", {"mac": mac})
         if (self.is_session_active or self._reconnecting) and not self._ending_session and not self._stop_requested:
@@ -855,6 +864,7 @@ class DualBrainOrchestrator:
                         await self.audio.warm_up_playback()
 
     async def _on_bt_audio_reconnected(self, dev: BluetoothAudioDevice) -> None:
+        self._bt_audio_connected = bool(dev.is_hfp_duplex_ready)
         self.metrics["bt_reconnects"] += 1
         aec_src, aec_sink = await self._detect_pipewire_aec_pair()
         aec_active = bool(aec_src and aec_sink)
@@ -895,7 +905,7 @@ class DualBrainOrchestrator:
 
     def _is_capture_backed_by_bt_hfp(self) -> BluetoothAudioDevice | None:
         """Return active BT HFP device if current live capture stream is routed from it (directly or via AEC)."""
-        if not self.audio.is_live_stream or self.bt_audio is None:
+        if not self.audio.is_live_stream or self.bt_audio is None or not self._bt_audio_connected:
             return None
         bt_dev = self.bt_audio.last_device
         if bt_dev is None or not bt_dev.is_hfp_duplex_ready:
@@ -927,6 +937,7 @@ class DualBrainOrchestrator:
             self._aec_active = aec_active
             self.metrics["aec_active"] = aec_active
             if dev is not None and dev.is_hfp_duplex_ready:
+                self._bt_audio_connected = True
                 self.metrics["bt_hfp_resets"] += 1
                 await self.audio.rebind_devices(
                     capture_device=(
@@ -953,6 +964,7 @@ class DualBrainOrchestrator:
                     },
                 )
             else:
+                self._bt_audio_connected = False
                 await self.audio.rebind_devices(
                     capture_device=(
                         self.config.audio.capture_device

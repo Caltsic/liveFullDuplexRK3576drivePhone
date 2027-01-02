@@ -421,6 +421,7 @@ class BluetoothAudioManager:
         self._pw_mon_factory = pw_mon_factory
         self._last_device: BluetoothAudioDevice | None = None
         self._last_mac: str | None = self.target_mac
+        self._last_device_label: str = ""
         self._monitor_task: asyncio.Task[None] | None = None
         self._stop_requested: bool = False
         self._ensure_lock = asyncio.Lock()
@@ -536,6 +537,15 @@ class BluetoothAudioManager:
                 profile_wait_sec=profile_wait_sec,
             )
 
+    def _remember_device_identity(self, dev: BluetoothAudioDevice | None) -> None:
+        if dev is None:
+            return
+        if dev.mac:
+            self._last_mac = dev.mac
+        label = f"{dev.description} {dev.card_name}".strip().lower()
+        if label:
+            self._last_device_label = label
+
     async def reset_hfp_connection(
         self,
         *,
@@ -564,6 +574,13 @@ class BluetoothAudioManager:
                 mac = picked_dev.mac if picked_dev is not None and picked_dev.mac else None
             if not mac:
                 return None
+
+            # Preserve cached MAC + label BEFORE clearing `_last_device` so `--bt-name` (`name_hint`)
+            # auto-reconnect still works even if this reset fails or is cancelled mid-flight!
+            if self._last_device is not None and self._last_device.mac == mac:
+                self._remember_device_identity(self._last_device)
+            elif picked_dev is not None and picked_dev.mac == mac:
+                self._remember_device_identity(picked_dev)
 
             old_card_id = (
                 self._last_device.card_id
@@ -649,12 +666,14 @@ class BluetoothAudioManager:
         if reconnect_mac is None and self._last_mac:
             if not eff_name_hint:
                 reconnect_mac = self._last_mac
-            elif (
-                self._last_device is not None
-                and eff_name_hint.strip().lower()
-                in f"{self._last_device.description} {self._last_device.card_name}".lower()
-            ):
-                reconnect_mac = self._last_mac
+            else:
+                cached_label = self._last_device_label or (
+                    f"{self._last_device.description} {self._last_device.card_name}".strip().lower()
+                    if self._last_device is not None
+                    else ""
+                )
+                if eff_name_hint.strip().lower() in cached_label:
+                    reconnect_mac = self._last_mac
         if (force_connect or dev is None) and reconnect_if_missing and reconnect_mac:
             connected = await self._connect_bluez_mac(reconnect_mac)
             # Under `force_connect=True`, always poll briefly even if `bluetoothctl connect` failed
@@ -687,13 +706,14 @@ class BluetoothAudioManager:
                     dev = fallback_dev
 
         if dev is None:
+            self._last_device = None
             return None
 
-        if dev.mac:
-            self._last_mac = dev.mac
+        self._remember_device_identity(dev)
 
         target_prof = select_hfp_profile(dev.available_profiles, preferred_profiles=self.preferred_profiles)
         if target_prof is None:
+            self._last_device = None
             return None
 
         prof_idx, prof_name = target_prof
@@ -721,9 +741,11 @@ class BluetoothAudioManager:
                     await asyncio.sleep(0.15)
                 # Do NOT return a stale pre-switch snapshot if the headset vanished mid-switch!
                 if latest_refreshed is None:
+                    self._last_device = None
                     return None
 
         if not dev.is_hfp_duplex_ready:
+            self._last_device = None
             return None
 
         if set_default:
@@ -733,8 +755,7 @@ class BluetoothAudioManager:
                 await self._run(["wpctl", "set-default", str(dev.source_id)], 3.0)
 
         self._last_device = dev
-        if dev.mac:
-            self._last_mac = dev.mac
+        self._remember_device_identity(dev)
         return dev
 
     def start_monitor(
@@ -806,6 +827,16 @@ class BluetoothAudioManager:
         """Run one PipeWire BlueZ health/recovery check. Returns True if headset is healthy & HFP-ready."""
         if self._resetting:
             return False
+
+        def _sync_after_reset() -> None:
+            state["seen_reset_gen"] = self._reset_gen
+            if self._last_device is not None and self._last_device.is_hfp_duplex_ready:
+                state["disconnected_notified"] = False
+                tracked_ids.clear()
+                self._add_device_ids(tracked_ids, self._last_device)
+
+        if state.get("seen_reset_gen", 0) != self._reset_gen:
+            _sync_after_reset()
         start_reset_gen = self._reset_gen
         self.monitor_checks_count += 1
         try:
@@ -816,9 +847,8 @@ class BluetoothAudioManager:
             devices = await self.discover_devices()
             # Guard against TOCTOU overlap with an intentional `reset_hfp_connection()`
             if self._resetting or self._reset_gen != start_reset_gen:
-                if self._last_device is not None and self._last_device.is_hfp_duplex_ready:
-                    tracked_ids.clear()
-                    self._add_device_ids(tracked_ids, self._last_device)
+                if not self._resetting:
+                    _sync_after_reset()
                 return False
             # Replace tracked IDs with live BlueZ object IDs so PipeWire global ID recycling
             # to unrelated streams (e.g. pw-record/pw-play) never causes spurious pw-dump checks.
@@ -827,6 +857,7 @@ class BluetoothAudioManager:
                 self._add_device_ids(tracked_ids, d)
             cur = self._pick_device(devices, target_mac=watch_mac, name_hint=self.name_hint)
             if cur is not None:
+                self._remember_device_identity(cur)
                 target_prof = select_hfp_profile(
                     cur.available_profiles,
                     preferred_profiles=self.preferred_profiles,
@@ -847,8 +878,6 @@ class BluetoothAudioManager:
                 if cur.is_hfp_duplex_ready and already_preferred:
                     prev = self._last_device
                     self._last_device = cur
-                    if cur.mac:
-                        self._last_mac = cur.mac
                     self._add_device_ids(tracked_ids, cur)
                     node_identity_changed = prev is None or (
                         prev.card_id != cur.card_id
@@ -866,13 +895,21 @@ class BluetoothAudioManager:
 
             # Device disconnected, profile flipped away from HFP duplex, or degraded (e.g. CVSD -> mSBC)
             if self._resetting or self._reset_gen != start_reset_gen:
+                if not self._resetting:
+                    _sync_after_reset()
                 return False
-            if (cur is None or not cur.is_hfp_duplex_ready) and not state["disconnected_notified"]:
-                state["disconnected_notified"] = True
-                if on_disconnected is not None:
-                    await on_disconnected(watch_mac or (cur.mac if cur else "unknown"))
+            if cur is None or not cur.is_hfp_duplex_ready:
+                # Clear live `_last_device` immediately (preserving `_last_mac`/`_last_device_label`)
+                # so callers never mistake a disconnected headset for an active HFP capture source.
+                self._last_device = None
+                if not state["disconnected_notified"]:
+                    state["disconnected_notified"] = True
+                    if on_disconnected is not None:
+                        await on_disconnected(watch_mac or (cur.mac if cur else "unknown"))
 
             if self._resetting or self._reset_gen != start_reset_gen:
+                if not self._resetting:
+                    _sync_after_reset()
                 return False
             recovered = await self.ensure_hfp_duplex(
                 target_mac=self.target_mac,
@@ -881,10 +918,8 @@ class BluetoothAudioManager:
                 reconnect_if_missing=True,
             )
             if self._resetting or self._reset_gen != start_reset_gen:
-                if self._last_device is not None and self._last_device.is_hfp_duplex_ready:
-                    state["disconnected_notified"] = False
-                    tracked_ids.clear()
-                    self._add_device_ids(tracked_ids, self._last_device)
+                if not self._resetting:
+                    _sync_after_reset()
                 return False
             if recovered is not None and recovered.is_hfp_duplex_ready:
                 # Prune pre-recovery stale IDs and track the newly established BlueZ object IDs
@@ -922,6 +957,7 @@ class BluetoothAudioManager:
         state: dict[str, Any] = {
             "disconnected_notified": False,
             "failed_upgrade_target": None,
+            "seen_reset_gen": self._reset_gen,
         }
         tracked_ids: set[int] = set()
         self._seed_tracked_ids(tracked_ids)
