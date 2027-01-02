@@ -970,6 +970,32 @@ def test_stage2_audit_regressions_m1_m2_l1() -> None:
             await orch._handle_voice_event(tr, VoiceEvent(kind="turn_complete"))  # type: ignore[arg-type]
             assert orch.metrics["slow_correction_nudges"] == 3
             assert "成都" in tr.sent_turns[-1]
+
+            # R2-M1: Prior utterance + tool launch -> old ack audio -> mid-ack partial correction ->
+            #        old ack turn_complete MUST NOT fire premature nudge; nudge fires ONLY after new reply!
+            orch._active_slow_task_id = "t_r2_m1"
+            orch._last_user_speech_mono = time.monotonic() - 0.4
+            await orch._handle_voice_event(
+                tr, VoiceEvent(kind="input_transcript", text="查长沙和湘潭天气", detail={"finished": True})  # type: ignore[arg-type]
+            )
+            assert orch._last_user_speech_mono == 0.0  # consumed!
+            await orch._handle_voice_event(
+                tr, VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x00" * 480)  # type: ignore[arg-type]
+            )
+            await orch._handle_voice_event(
+                tr, VoiceEvent(kind="input_transcript", text="不对，不是湘潭", detail={"finished": False})  # type: ignore[arg-type]
+            )
+            assert orch._pending_slow_correction_wait_new_turn is True
+            assert orch._saw_assistant_reply_after_correction is False
+            await orch._handle_voice_event(tr, VoiceEvent(kind="turn_complete"))  # type: ignore[arg-type]
+            assert orch.metrics["slow_correction_nudges"] == 3  # ZERO premature nudge on old ack!
+            assert orch._pending_slow_correction_wait_new_turn is False
+            # Now assistant speaks empty-promise reply on the new turn -> turn_complete fires exact 1 nudge!
+            await orch._handle_voice_event(
+                tr, VoiceEvent(kind="output_transcript", text="好的这就重新查")  # type: ignore[arg-type]
+            )
+            await orch._handle_voice_event(tr, VoiceEvent(kind="turn_complete"))  # type: ignore[arg-type]
+            assert orch.metrics["slow_correction_nudges"] == 4
         finally:
             blocker.set()
             await asyncio.gather(bg_task, *list(orch._direct_tool_tasks), return_exceptions=True)

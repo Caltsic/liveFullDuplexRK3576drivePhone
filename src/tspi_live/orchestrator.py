@@ -972,6 +972,7 @@ class DualBrainOrchestrator:
         now_txt = time.monotonic()
         self._last_genuine_user_mono = now_txt
         self._pending_user_turn_frags.clear()
+        self._last_user_speech_mono = 0.0
         self.working_memory.record_turn("user", text, suspected_echo=False, now_mono=now_txt)
         self._arm_slow_correction_if_needed(self.working_memory.last_genuine_user_text or text, now_mono=now_txt)
         self.vision.notify_user_speech()
@@ -1558,6 +1559,7 @@ class DualBrainOrchestrator:
                     committed_user_text = self.working_memory.last_genuine_user_text or buffered
                 if committed_user_text:
                     self._arm_slow_correction_if_needed(committed_user_text, now_mono=now_tr)
+                    self._last_user_speech_mono = 0.0
                 self.vision.notify_user_speech()
             self._user_speaking_until = 0.0 if finished else (now_tr + 1.5)
             await self._emit_ui(
@@ -1660,6 +1662,7 @@ class DualBrainOrchestrator:
                 self._pending_slow_correction_wait_new_turn = False
             else:
                 self._user_speaking_until = 0.0
+                self._last_user_speech_mono = 0.0
             self._input_transcript_chunks.clear()
             self._echo_input_chunks.clear()
             self._pending_user_turn_frags.clear()
@@ -1802,6 +1805,7 @@ class DualBrainOrchestrator:
         # Reset inter-chunk WAN stall clock across mid-turn tool calls so legitimate tool execution
         # latency never triggers a false `audio_wan_stall` when post-tool speech resumes (M3).
         self._last_audio_chunk_mono = 0.0
+        self._last_user_speech_mono = 0.0
         now_tc = time.monotonic()
         _action_tools = (
             "phone_execute_task",
