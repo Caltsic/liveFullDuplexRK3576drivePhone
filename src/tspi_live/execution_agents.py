@@ -22,6 +22,7 @@ from .phone_bridge import (
     PhoneBridge,
     _extract_visible_texts,
     _format_compact_element,
+    _is_search_input_widget,
     _is_status_bar_element,
     _short_res_id,
     is_task_cancelled_exception,
@@ -60,6 +61,10 @@ _OUTBOUND_SUBMIT_LABEL_RE = re.compile(
 )
 _OUTBOUND_SUBMIT_INTENT_RE = re.compile(
     r"(发送|发布|发表|提交|发出去|发评论|发消息|\bsend\b|\bpost\b|\bpublish\b|\bsubmit\b)",
+    re.IGNORECASE,
+)
+_READONLY_SEARCH_INTENT_RE = re.compile(
+    r"(搜索|搜一下|搜一搜|查找|查一下|查询|\bsearch\b|\bquery\b|\bfind\b)",
     re.IGNORECASE,
 )
 
@@ -1301,9 +1306,19 @@ class TapAgent:
                 None,
             )
 
-        # Outbound publish/send protection across ALL phone_interact actions (H2)
+        # Outbound publish/send protection across ALL phone_interact actions (H2),
+        # while exempting local read-only search submissions (R2-2).
+        is_readonly_search = False
+        if act in ("type_and_send", "type", "input") and bool(submit) and not _intent_looks_like_outbound_submit(clean_intent):
+            if _READONLY_SEARCH_INTENT_RE.search(clean_intent):
+                is_readonly_search = True
+            else:
+                cached_meta = self.phone.get_cached_screen_meta() or {}
+                if any(_is_search_input_widget(el) for el in (cached_meta.get("elements") or ())):
+                    is_readonly_search = True
+
         if not allow_outbound_submit and (
-            (act in ("type_and_send", "type", "input") and bool(submit))
+            (act in ("type_and_send", "type", "input") and bool(submit) and not is_readonly_search)
             or (act in ("tap", "double_tap", "long_press") and _intent_looks_like_outbound_submit(clean_intent))
         ):
             return (

@@ -970,4 +970,123 @@ def test_pr7_stage1_regressions_h1_to_h5_m1_to_m4_l1_to_l4() -> None:
         await orch._dispatch_single_tool(ToolCallItem(call_id="l4", name="phone_scroll", args={"direction": "down"}))
         assert len(sb.calls) == sb_c0 + 1
 
+        # R2-1: Preempting an in-flight specialist thread MUST wait for thread unwind (ZERO overlap!)
+        # AND deliver a SILENT toolResponse for the preempted call_id (never dropped!).
+        import threading
+
+        overlap_flag = False
+        active_workers = 0
+        worker_lock = threading.Lock()
+        scroll_entered = threading.Event()
+
+        class _OverlapCheckCtrl(_FakeCtrl):
+            def swipe(self, **kw: Any) -> dict[str, Any]:
+                nonlocal active_workers, overlap_flag
+                tok_c = kw.get("cancel_token")
+                with worker_lock:
+                    active_workers += 1
+                    if active_workers > 1:
+                        overlap_flag = True
+                scroll_entered.set()
+                try:
+                    # Wait until cancel_token signals cancellation, then unwind cleanly
+                    for _ in range(40):
+                        if tok_c is not None and bool(getattr(tok_c, "is_cancelled", False)):
+                            break
+                        time.sleep(0.01)
+                    time.sleep(0.03)  # simulate short ADB cleanup before returning
+                    if tok_c is not None and hasattr(tok_c, "check"):
+                        tok_c.check()
+                    return {"ok": True}
+                finally:
+                    with worker_lock:
+                        active_workers -= 1
+
+        class _OverlapSlowBrain(_RecordingSlowBrain):
+            def run_task_sync(self, goal: str, **kw: Any) -> SlowBrainResult:
+                nonlocal active_workers, overlap_flag
+                with worker_lock:
+                    active_workers += 1
+                    if active_workers > 1:
+                        overlap_flag = True
+                try:
+                    return super().run_task_sync(goal, **kw)
+                finally:
+                    with worker_lock:
+                        active_workers -= 1
+
+        class _RespCaptureTr:
+            is_connected = True
+            non_blocking_supported = True
+
+            def __init__(self) -> None:
+                self.responses: list[dict[str, Any]] = []
+                self.texts: list[str] = []
+
+            async def send_tool_responses(self, resps: Any) -> None:
+                self.responses.extend(resps)
+
+            async def send_text_turn(self, text: str, *, role: str = "user", end_of_turn: bool = True) -> None:
+                self.texts.append(text)
+
+        ov_ctrl = _OverlapCheckCtrl()
+        ov_ctrl.cur_elements = (_El(ref=1, text="项目1", bounds=(100, 300, 800, 420)),)
+        ov_bridge = PhoneBridge(controller=ov_ctrl, fastpath=_NoopFastPath())
+        ov_sb = _OverlapSlowBrain(summary="接管完成。")
+        ov_tr = _RespCaptureTr()
+        ov_orch = DualBrainOrchestrator(cfg, audio_io=NullAudioIO(), phone_bridge=ov_bridge, slow_brain=ov_sb)  # type: ignore[arg-type]
+        ov_orch._transport = ov_tr  # type: ignore[assignment]
+
+        await ov_orch._handle_tool_calls(
+            ov_tr,  # type: ignore[arg-type]
+            (ToolCallItem(call_id="c_scroll", name="phone_scroll", args={"direction": "down"}),),
+        )
+        # Wait for specialist OS thread to enter ctrl.swipe()
+        await asyncio.to_thread(scroll_entered.wait, 2.0)
+        assert scroll_entered.is_set()
+        await ov_orch._handle_tool_calls(
+            ov_tr,  # type: ignore[arg-type]
+            (ToolCallItem(call_id="c_task", name="phone_execute_task", args={"goal": "接管复杂任务"}),),
+        )
+        if ov_orch._slow_bg_task is not None:
+            await ov_orch._slow_bg_task
+        assert overlap_flag is False
+        resp_by_id = {r["id"]: r for r in ov_tr.responses}
+        assert "c_scroll" in resp_by_id and "c_task" in resp_by_id
+        assert resp_by_id["c_scroll"]["response"]["status"] == "cancelled"
+        assert resp_by_id["c_scroll"]["scheduling"] == "SILENT"
+
+        # R2-2: Read-only search submission ("帮我搜一下泰山派") MUST NOT be falsely blocked by outbound guard!
+        search_ctrl = _FakeCtrl()
+        search_ctrl.cur_state = _FakeState(ime_visible=True)
+        search_ctrl.cur_elements = (
+            _El(ref=10, text="", res_id="com.app:id/search_src_text", cls="android.widget.EditText", editable=True, focused=True),
+        )
+
+        def _on_search_submit(txt: str, kw: dict[str, Any]) -> dict[str, Any]:
+            search_ctrl.cur_state = _FakeState(ime_visible=False)
+            search_ctrl.cur_elements = (_El(ref=11, text="泰山派搜索结果", bounds=(100, 300, 900, 420)),)
+            search_ctrl.cur_epoch += 1
+            search_ctrl.cur_hash = "search_done"
+            return {"ok": True, "action": "input_text", "text": txt}
+
+        search_ctrl.on_input = _on_search_submit
+        search_orch = DualBrainOrchestrator(
+            cfg,
+            audio_io=NullAudioIO(),
+            phone_bridge=PhoneBridge(controller=search_ctrl, fastpath=_NoopFastPath()),
+            slow_brain=sb,  # type: ignore[arg-type]
+        )
+        search_orch._transport = tr  # type: ignore[assignment]
+        await search_orch.send_text("帮我搜一下泰山派")
+        r_srch, _ = await search_orch._dispatch_single_tool(
+            ToolCallItem(
+                call_id="r2_2",
+                name="phone_interact",
+                args={"action": "type_and_send", "intent": "在搜索框输入并搜索泰山派", "text": "泰山派", "submit": True},
+            )
+        )
+        assert r_srch["ok"] is True and r_srch["status"] == "completed"
+        assert len(search_ctrl.input_calls) == 1
+
     asyncio.run(_run())

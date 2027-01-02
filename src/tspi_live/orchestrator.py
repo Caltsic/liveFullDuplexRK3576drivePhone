@@ -1785,25 +1785,47 @@ class DualBrainOrchestrator:
         if callable(fn):
             fn()
 
-    async def _preempt_slow_brain_for_single_lane(self, reason: str) -> None:
-        """Enforce single physical-phone exclusivity before running a specialist or direct action."""
-        if self._is_slow_brain_running():
+    async def _preempt_slow_brain_for_single_lane(self, reason: str, *, timeout_sec: float = 1.5) -> None:
+        """Enforce single physical-phone exclusivity before running a specialist or direct action.
+
+        Signals `cancel_token` via `phone.interrupt()` and awaits clean worker-thread unwinding BEFORE
+        falling back to `task.cancel()`, preventing concurrent OS-thread overlap on `PhoneController`.
+        """
+        task = self._slow_bg_task
+        if task is not None and not task.done():
             self.phone.interrupt(reason=reason)
-            if self._slow_bg_task is not None:
-                self._slow_bg_task.cancel()
-                await asyncio.gather(self._slow_bg_task, return_exceptions=True)
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=timeout_sec)
+            except asyncio.TimeoutError:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            except BaseException:
+                pass
 
     async def _preempt_direct_tasks_for_single_lane(self, reason: str, *, timeout_sec: float = 2.0) -> None:
-        """Cancel and await any active direct/specialist tasks before starting a background slow task (H5)."""
+        """Signal `cancel_token` and await active specialist/direct worker unwinding before slow tasks (R2-1).
+
+        Never calls `t.cancel()` prematurely so worker threads exit cleanly before a new task touches
+        `PhoneController` AND `_execute_and_respond_tool_batch` still delivers the `SILENT` `toolResponse`
+        for every preempted `call_id`.
+        """
         self._cancel_active_direct_tokens(reason)
         cur = asyncio.current_task()
         running = [t for t in list(self._direct_tool_tasks) if t is not cur and not t.done()]
         if not running:
             return
-        for t in running:
-            t.cancel()
-        with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.gather(*running, return_exceptions=True), timeout=timeout_sec)
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(asyncio.shield(t) for t in running), return_exceptions=True),
+                timeout=timeout_sec,
+            )
+        except asyncio.TimeoutError:
+            still_running = [t for t in running if not t.done()]
+            for t in still_running:
+                t.cancel()
+            if still_running:
+                await asyncio.gather(*still_running, return_exceptions=True)
 
     async def _push_specialist_raw_frame(
         self,
@@ -2001,6 +2023,13 @@ class DualBrainOrchestrator:
                     f"仅在用户明确同意后调用 phone_confirm_action(decision='approve', confirm_token='{conf.get('confirm_token')}')。"
                 )
                 return payload, "INTERRUPT"
+
+            if cb.status == "cancelled":
+                await self._set_state(
+                    AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
+                    reason=f"specialist_cancelled:{name}",
+                )
+                return cb.to_fast_brain_payload(), "SILENT"
 
             await self._set_state(
                 AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
@@ -2361,9 +2390,14 @@ class DualBrainOrchestrator:
         if self.is_session_active and not self._ending_session:
             if self.phone.pending_confirmation is None:
                 self.vision.resume()
-            if self._state == AssistantState.EXECUTING_PHONE:
+            if (
+                self._state == AssistantState.EXECUTING_PHONE
+                and not self._direct_action_in_flight
+                and not self._is_slow_brain_running()
+            ):
                 await self._set_state(AssistantState.LISTENING, reason=f"slow_brain_{res.status}")
-            self.vision.notify_action_completed("slow_brain_done")
+            if res.status != "cancelled":
+                self.vision.notify_action_completed("slow_brain_done")
 
         self.working_memory.record_action(
             ActionRecord(
