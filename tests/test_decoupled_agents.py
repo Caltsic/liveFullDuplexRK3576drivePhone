@@ -741,3 +741,233 @@ def test_slow_brain_specialist_guard_pause_preserves_custom_prompt_and_max_steps
     assert stub_http.payloads[1]["systemInstruction"]["parts"][0]["text"] == TAP_SPECIALIST_SYSTEM_INSTRUCTION
     assert len(ctrl.tap_calls) == 1
     assert ctrl.tap_calls[0]["confirm_token"] == tok
+
+
+def test_pr7_stage1_regressions_h1_to_h5_m1_to_m4_l1_to_l4() -> None:
+    """Comprehensive regressions for all Stage-1 Reviewer 1 findings (H1-H5, M1-M4, L1-L4)."""
+
+    async def _run() -> None:
+        ctrl = _FakeCtrl()
+        ctrl.cur_elements = (
+            _El(ref=1, text="点赞", bounds=(900, 1200, 1100, 1320)),
+            _El(ref=5, text="删除评论", bounds=(200, 1500, 600, 1620)),
+            _El(ref=6, text="输入密码", password=True, enabled=False, bounds=(200, 1700, 600, 1820)),
+            _El(ref=7, text="发布评论", bounds=(1000, 2400, 1220, 2540)),
+        )
+        bridge = PhoneBridge(controller=ctrl, fastpath=_NoopFastPath())
+        sb = _RecordingSlowBrain(summary="专家已处理。")
+        cfg = AppConfig(
+            live=LiveConfig(token="fake"),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="null"),
+            vision=VisionConfig(enabled=False, post_action_delay_sec=0.0, post_swipe_delay_sec=0.0),
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        orch = DualBrainOrchestrator(cfg, audio_io=NullAudioIO(), phone_bridge=bridge, slow_brain=sb)  # type: ignore[arg-type]
+
+        class _Tr:
+            is_connected = True
+            non_blocking_supported = True
+
+            def __init__(self) -> None:
+                self.texts: list[str] = []
+
+            async def send_text_turn(self, text: str, *, role: str = "user", end_of_turn: bool = True) -> None:
+                self.texts.append(text)
+
+        tr = _Tr()
+        orch._transport = tr  # type: ignore[assignment]
+
+        # H1: Natural user replies & confirmations in delayed 1.0..5.5s window MUST NOT false-positive as echo!
+        now = time.monotonic()
+        await orch._handle_voice_event(
+            tr,  # type: ignore[arg-type]
+            VoiceEvent(kind="output_transcript", text="检测到目标按钮是发布，请问您确认要发布这条评论吗？", detail={"finished": True}),
+        )
+        orch._model_speaking = False
+        orch._last_assistant_speech_mono = now - 2.0
+        orch._recent_assistant_utterances[-1] = (now - 2.0, orch._recent_assistant_utterances[-1][1])
+        assert orch._is_likely_self_echo("是的，我确认要发布这条评论", now, finished=True) is False
+
+        await orch._handle_voice_event(
+            tr,  # type: ignore[arg-type]
+            VoiceEvent(kind="output_transcript", text="好的，评论区已经打开了，您要往下滑看更多评论，还是发一条评论呢？", detail={"finished": True}),
+        )
+        orch._model_speaking = False
+        orch._last_assistant_speech_mono = now - 2.5
+        orch._recent_assistant_utterances[-1] = (now - 2.5, orch._recent_assistant_utterances[-1][1])
+        assert orch._is_likely_self_echo("帮我往下滑看更多评论吧", now, finished=True) is False
+
+        # Genuine delayed BT HFP verbatim echo (even with 1 char ASR slip) IS caught!
+        await orch._handle_voice_event(
+            tr,  # type: ignore[arg-type]
+            VoiceEvent(kind="output_transcript", text="好的，马上为您收起键盘并退出评论区。", detail={"finished": True}),
+        )
+        orch._model_speaking = False
+        orch._last_assistant_speech_mono = now - 3.0
+        orch._recent_assistant_utterances[-1] = (now - 3.0, orch._recent_assistant_utterances[-1][1])
+        assert orch._is_likely_self_echo("好的，马上为您收起键盘并退去评论区。", now, finished=True) is True
+
+        # Echo-only turn MUST block phone_confirm_action(approve) too!
+        orch._last_echo_mono = time.monotonic()
+        orch._last_genuine_user_mono = orch._last_echo_mono - 2.0
+        res_conf_echo, sched_conf = await orch._dispatch_single_tool(
+            ToolCallItem(call_id="ce1", name="phone_confirm_action", args={"decision": "approve", "confirm_token": "tok1"})
+        )
+        assert res_conf_echo["ok"] is False and res_conf_echo["error"] == "echo_triggered_action_suppressed"
+        assert sched_conf == "SILENT"
+
+        # H2: send_text() updates working memory & genuine user timestamp; compound outbound labels & phone_interact guarded!
+        await orch.send_text("帮我看看屏幕上有什么")
+        assert orch.working_memory.last_genuine_user_text == "帮我看看屏幕上有什么"
+        assert orch._is_echo_triggered_ghost_action("phone_quick_tap", time.monotonic()) is False
+        # Without outbound send intent, BOTH quick_tap("发布评论") AND phone_interact(submit=True / tap "点击发布评论") pause!
+        r_pub_comp, _ = await orch._dispatch_single_tool(
+            ToolCallItem(call_id="h2a", name="phone_quick_tap", args={"target": "发布评论"})
+        )
+        assert r_pub_comp["status"] == "need_user_input"
+        r_int_sub, _ = await orch._dispatch_single_tool(
+            ToolCallItem(call_id="h2b", name="phone_interact", args={"action": "type_and_send", "intent": "发评论", "text": "赞", "submit": True})
+        )
+        assert r_int_sub["status"] == "need_user_input"
+        r_int_tap, _ = await orch._dispatch_single_tool(
+            ToolCallItem(call_id="h2c", name="phone_interact", args={"action": "tap", "intent": "点击发布评论"})
+        )
+        assert r_int_tap["status"] == "need_user_input"
+        assert len(sb.calls) == 0
+
+        # H3: TapAgent dismiss_keyboard preserves ActionGuard need_confirm; submitted=None NEVER re-types; cancelled does NOT escalate!
+        class _GuardBackCtrl(_FakeCtrl):
+            def key(self, key: str, **kw: Any) -> dict[str, Any]:
+                class _G(Exception):
+                    code = "confirmation_required"
+                    confirmation = {
+                        "confirm_token": "tok_kb_1",
+                        "action_summary": "key back",
+                        "reasons": ["sensitive_screen"],
+                        "risk_level": "high",
+                        "screen_context": {"package": "com.bank"},
+                        "expires_in_sec": 30.0,
+                    }
+
+                raise _G("confirm back")
+
+        g_bridge = PhoneBridge(controller=_GuardBackCtrl(), fastpath=_NoopFastPath())
+        g_tap = TapAgent(g_bridge, SessionWorkingMemory(), slow_brain=sb)
+        cb_kb, _ = g_tap.interact_sync("dismiss_keyboard", "收起键盘")
+        assert cb_kb.status == "need_confirm" and cb_kb.need_confirm is True
+        assert cb_kb.confirmation is not None and cb_kb.confirmation["confirm_token"] == "tok_kb_1"
+
+        # submitted=None (e.g. FLAG_SECURE screen after typing) NEVER falls through to re-type in Helium!
+        sec_ctrl = _FakeCtrl()
+        sec_ctrl.cur_state = _FakeState(ime_visible=True, flag_secure=False)
+        sec_ctrl.cur_elements = (_El(ref=10, text="", cls="android.widget.EditText", editable=True, focused=True),)
+
+        def _turn_secure_on_input(txt: str, kw: dict[str, Any]) -> dict[str, Any]:
+            sec_ctrl.cur_state = _FakeState(ime_visible=True, flag_secure=True)
+            return {"ok": True, "action": "input_text", "text": txt}
+
+        sec_ctrl.on_input = _turn_secure_on_input
+        sec_bridge = PhoneBridge(controller=sec_ctrl, fastpath=_NoopFastPath())
+        sec_mem = SessionWorkingMemory()
+        sb_before = len(sb.calls)
+        cb_sec, _ = TapAgent(sec_bridge, sec_mem, slow_brain=sb).interact_sync(
+            "type_and_send", "发评论", text="你好", submit=True, allow_outbound_submit=True
+        )
+        assert cb_sec.status == "need_user_input" and cb_sec.extra.get("submitted") is None
+        assert len(sb.calls) == sb_before  # NEVER re-typed via Helium!
+
+        # Cancelled direct tap MUST return status="cancelled" without escalating to Helium!
+        cancel_tok = bridge.create_cancel_token("test_cancel")
+        cancel_tok.cancel("user_stop")
+        cb_can, _ = TapAgent(bridge, SessionWorkingMemory(), slow_brain=sb).quick_tap_sync("点赞", cancel_token=cancel_tok)
+        assert cb_can.status == "cancelled"
+        assert len(sb.calls) == sb_before
+
+        # H4: phone_observe populates _last_screen_meta; phone_smart_scroll refuses crowded IME & plan NEVER exceeds y_max=460!
+        h4_ctrl = _FakeCtrl()
+        h4_ctrl.cur_state = _FakeState(ime_visible=True)
+        h4_ctrl.cur_elements = (
+            _El(ref=1, text="328条评论", bounds=(400, 1120, 860, 1200)),
+            _El(ref=2, text="评论1", bounds=(120, 1300, 1100, 1480)),
+            _El(ref=3, text="评论2", bounds=(120, 1520, 1100, 1700)),
+            _El(ref=4, text="评论3", bounds=(120, 1740, 1100, 1920)),
+        )
+        h4_bridge = PhoneBridge(controller=h4_ctrl, fastpath=_NoopFastPath())
+        assert h4_bridge.get_cached_screen_meta() is None
+        h4_bridge.execute_phone_tool_sync("phone_observe", {"include_screenshot": False})
+        assert h4_bridge.get_cached_screen_meta() is not None
+        smart_ime, _ = h4_bridge.execute_phone_tool_sync("phone_smart_scroll", {"direction": "down", "region": "comment_sheet"})
+        assert smart_ime["ok"] is False and smart_ime["error"] == "ime_crowded"
+        assert len(h4_ctrl.swipe_calls) == 0  # did NOT swipe into live keyboard!
+        cor_ime = detect_scroll_corridor(h4_ctrl.cur_elements, 1264, 2780, direction="down", ime_visible=True)
+        plan_ime = plan_calibrated_swipe(cor_ime, direction="down", amount="small")
+        assert plan_ime.y1 <= 460 and plan_ime.y2 <= 460
+
+        # M1: Mutating fastpath invalidates cached screen meta!
+        class _ExecFastPath:
+            def execute(self, cmd: str, **kw: Any) -> Any:
+                class _R:
+                    def as_dict(self) -> dict[str, Any]:
+                        return {"matched": True, "executed": True, "command": cmd, "elapsed_ms": 10.0}
+
+                return _R()
+
+        fp_bridge = PhoneBridge(controller=h4_ctrl, fastpath=_ExecFastPath())
+        fp_bridge.execute_phone_tool_sync("phone_observe", {"include_screenshot": False})
+        assert fp_bridge.get_cached_screen_meta() is not None
+        fp_bridge.execute_fastpath_sync("回桌面")
+        assert fp_bridge.get_cached_screen_meta() is None
+
+        # M2: resolve_local_tap_candidate rejects mismatched ref text & password/disabled ref!
+        st_mis, el_mis, _ = resolve_local_tap_candidate(ctrl.cur_elements, 1264, 2780, target="点赞", ref=5)
+        assert st_mis == "matched" and el_mis is not None and el_mis.ref == 1  # fell back to real "点赞", NOT #5 "删除评论"!
+        st_pw, el_pw, _ = resolve_local_tap_candidate(ctrl.cur_elements, 1264, 2780, target="", ref=6)
+        assert st_pw == "not_found" and el_pw is None
+
+        # M3: 1-char streaming fragment preserved in echo window & single utterance increments correction streak ONCE!
+        mem3 = SessionWorkingMemory()
+        t_base = time.monotonic()
+        mem3.record_turn("user", "滑过头", now_mono=t_base)
+        mem3.record_turn("user", "了", now_mono=t_base + 0.1)
+        mem3.record_turn("user", "往回滑", now_mono=t_base + 0.2)
+        mem3.record_turn("user", "一点", now_mono=t_base + 0.3)
+        assert mem3.user_correction_streak == 1
+
+        # M4: Tall comments shifting vertically without text set change MUST NOT false-report reached_boundary=True!
+        m4_ctrl = _FakeCtrl()
+        m4_ctrl.cur_elements = (_El(ref=1, text="长评论内容A", bounds=(100, 1400, 1100, 2200)),)
+
+        def _shift_only(kw: dict[str, Any]) -> dict[str, Any]:
+            m4_ctrl.cur_elements = (_El(ref=1, text="长评论内容A", bounds=(100, 1100, 1100, 1900)),)
+            m4_ctrl.cur_epoch += 1
+            m4_ctrl.cur_hash = "shifted_y"
+            return {"ok": True}
+
+        m4_ctrl.on_swipe = _shift_only
+        cb_shift, _ = ScrollAgent(PhoneBridge(controller=m4_ctrl, fastpath=_NoopFastPath()), SessionWorkingMemory()).execute_sync(
+            "down", amount="tiny"
+        )
+        assert cb_shift.extra["reached_boundary"] is False
+
+        # L1: phone_look_screen returns status="failed" when capture_vision_frame returns None
+        class _NullVisBridge(PhoneBridge):
+            def capture_vision_frame_sync(self, **kw: Any) -> dict[str, Any] | None:
+                return None
+
+        null_orch = DualBrainOrchestrator(cfg, audio_io=NullAudioIO(), phone_bridge=_NullVisBridge(controller=ctrl, fastpath=_NoopFastPath()))
+        r_look, _ = await null_orch._dispatch_single_tool(ToolCallItem(call_id="l1", name="phone_look_screen", args={}))
+        assert r_look["ok"] is False and r_look["status"] == "failed"
+
+        # L2: WorkingMemory defensively redacts password element even if has_password flag omitted
+        mem_l2 = SessionWorkingMemory()
+        mem_l2.update_screen_from_raw({"package": "com.x", "elements": (_El(ref=1, text="secret99", password=True),)})
+        assert mem_l2.current_screen.privacy_redacted is True and mem_l2.current_screen.top_texts == ()
+
+        # L4: phone_scroll honors user_recently_requested_slow_brain() even when `intent` arg is omitted!
+        orch.working_memory.record_turn("user", "让慢脑帮我往下滑")
+        sb_c0 = len(sb.calls)
+        await orch._dispatch_single_tool(ToolCallItem(call_id="l4", name="phone_scroll", args={"direction": "down"}))
+        assert len(sb.calls) == sb_c0 + 1
+
+    asyncio.run(_run())

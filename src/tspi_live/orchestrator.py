@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import contextlib
+from difflib import SequenceMatcher
 import re
 import time
 from typing import Any, Callable
@@ -75,32 +76,24 @@ _MUTATING_ECHO_GUARD_TOOLS: frozenset[str] = frozenset(
 )
 
 _ECHO_NORM_RE = re.compile(r"[\s，。！？!?.,;；:、\"'“”‘’（）()\[\]【】\-—~`]+")
-_SHORT_USER_REPLIES: frozenset[str] = frozenset(
-    {
-        "好",
-        "好的",
-        "行",
-        "是的",
-        "对",
-        "嗯",
-        "确认",
-        "同意",
-        "取消",
-        "不要",
-        "停",
-        "停下",
-        "停止",
-        "别动",
-        "返回",
-        "往下滑",
-        "往上滑",
-        "下一个",
-        "上一个",
-        "点赞",
-        "撤回",
-        "发送",
-        "发布",
-    }
+_DELAYED_ECHO_USER_REPLY_PREFIXES: tuple[str, ...] = (
+    "是的",
+    "对的",
+    "帮我",
+    "麻烦",
+    "请帮",
+    "我要",
+    "我想",
+    "我确认",
+    "确认",
+    "同意",
+    "不要",
+    "不用",
+    "不是",
+    "别",
+    "那你",
+    "那就",
+    "算了",
 )
 
 
@@ -493,6 +486,7 @@ class DualBrainOrchestrator:
         # Software self-echo defense-in-depth & consecutive direct hand-eye failure escalation
         self._recent_assistant_utterances: deque[tuple[float, str]] = deque(maxlen=64)
         self._echo_input_chunks: list[tuple[float, str]] = []
+        self._pending_user_turn_frags: list[str] = []
         self._last_assistant_speech_mono: float = 0.0
         self._last_echo_mono: float = 0.0
         self._last_genuine_user_mono: float = 0.0
@@ -936,6 +930,10 @@ class DualBrainOrchestrator:
         if self._ending_session:
             return
         self._touch_activity()
+        now_txt = time.monotonic()
+        self._last_genuine_user_mono = now_txt
+        self._pending_user_turn_frags.clear()
+        self.working_memory.record_turn("user", text, suspected_echo=False, now_mono=now_txt)
         self.vision.notify_user_speech()
         self._turn_sent_mono = time.perf_counter()
         self._turn_saw_audio = False
@@ -1200,7 +1198,7 @@ class DualBrainOrchestrator:
         return matched
 
     def _is_likely_self_echo(self, user_text: str, now_mono: float, *, finished: bool = False) -> bool:
-        """Detect both immediate (`<=1.0s`) and delayed BT HFP (`<=5.5s` long-sentence) acoustic self-echo."""
+        """Detect immediate (`<=1.0s`) and order-preserving delayed BT HFP (`<=5.5s`) acoustic self-echo."""
         cutoff_in = now_mono - 2.2
         self._echo_input_chunks = [(ts, ch) for ts, ch in self._echo_input_chunks if ts >= cutoff_in]
         norm_u = _normalize_transcript_for_echo(user_text)
@@ -1218,9 +1216,10 @@ class DualBrainOrchestrator:
             return False
 
         cutoff = now_mono - 6.0
-        recent_parts = [txt for ts, txt in self._recent_assistant_utterances if ts >= cutoff]
-        if not recent_parts:
+        recent_items = [(ts, txt) for ts, txt in self._recent_assistant_utterances if ts >= cutoff]
+        if not recent_items:
             return False
+        recent_parts = [txt for _, txt in recent_items]
         joined_assistant = "".join(recent_parts)
 
         # Short utterances (<=5 chars, e.g. "往下滑", "好的", "停下") are ONLY echo-checked within
@@ -1234,17 +1233,41 @@ class DualBrainOrchestrator:
             if len(joined_in) >= 2 and joined_in in joined_assistant:
                 return True
 
-        # Delayed BT HFP acoustic echo (1.0s..5.5s after assistant spoke): catch verbatim or high-overlap
-        # echoes of longer assistant sentences (>=6 normalized chars, never short user commands!).
+        # Delayed BT HFP acoustic echo (1.0s..5.5s): order-preserving matching against grouped assistant
+        # utterances (NEVER order-blind unigram bag-of-chars which false-flags natural user answers!).
         cand = joined_in if len(joined_in) >= len(norm_u) else norm_u
-        if len(cand) >= 6 and cand not in _SHORT_USER_REPLIES:
-            if cand in joined_assistant:
+        if len(cand) >= 6:
+            starts_like_user_reply = any(cand.startswith(p) for p in _DELAYED_ECHO_USER_REPLY_PREFIXES)
+            # Group streamed assistant output chunks separated by 0..0.8s into coherent utterances
+            grouped_utts: list[str] = []
+            prev_ts: float | None = None
+            for ts, txt in recent_items:
+                if grouped_utts and prev_ts is not None and 0.0 <= (ts - prev_ts) <= 0.8:
+                    grouped_utts[-1] += txt
+                else:
+                    grouped_utts.append(txt)
+                prev_ts = ts
+
+            if not starts_like_user_reply and cand in joined_assistant:
                 return True
-            # Character overlap against recent assistant text (handles 1-2 ASR punctuation/char slips)
-            cand_chars = set(cand)
-            if cand_chars:
-                overlap = sum(1 for ch in cand if ch in joined_assistant) / float(len(cand))
-                if overlap >= 0.72 and len(cand_chars.intersection(joined_assistant)) >= 5:
+            if starts_like_user_reply:
+                # Natural user reply ("是的，我确认要发布这条评论" / "帮我往下滑看更多评论吧")
+                # should only match as echo if it reproduces a whole assistant sentence verbatim
+                return any(cand == utt for utt in grouped_utts) or any(cand == part for part in recent_parts)
+
+            # Order-preserving fuzzy match against recent assistant utterances (handles 1-2 ASR slips
+            # in a verbatim delayed BT HFP echo, even inside a multi-sentence assistant turn)
+            for utt in grouped_utts:
+                if len(utt) < 6:
+                    continue
+                sm = SequenceMatcher(None, cand, utt)
+                blocks = sm.get_matching_blocks()
+                longest = max((b.size for b in blocks), default=0)
+                matched_chars = sum(b.size for b in blocks)
+                cand_cov = matched_chars / float(len(cand))
+                if cand_cov >= 0.85 and longest >= 6:
+                    return True
+                if sm.ratio() >= 0.80 and longest >= 5:
                     return True
         return False
 
@@ -1312,14 +1335,24 @@ class DualBrainOrchestrator:
             self.metrics["input_transcripts"].append(ev.text)
             if suspected_echo:
                 self._last_echo_mono = now_tr
+                self._pending_user_turn_frags.clear()
                 self.metrics["suspected_echo_count"] += 1
                 await self._emit_ui("echo_suspected", {"text": ev.text, "final": finished})
             else:
-                # Avoid letting an isolated 1-char streamed echo fragment disarm the echo gate
-                # while inside the active echo window; advance once accumulated non-echo text >=2 chars or outside window.
-                if norm_frag and (acc_len >= 2 or not in_echo_window):
-                    self._last_genuine_user_mono = now_tr
-                    self.working_memory.record_turn("user", ev.text, suspected_echo=False, now_mono=now_tr)
+                # Buffer 1-char streamed fragments inside echo window without dropping them (M3),
+                # committing once accumulated non-echo text >=2 chars, outside echo window, or finished.
+                if norm_frag:
+                    self._pending_user_turn_frags.append(ev.text)
+                    if acc_len >= 2 or not in_echo_window or finished:
+                        buffered = "".join(self._pending_user_turn_frags)
+                        self._pending_user_turn_frags.clear()
+                        if acc_len >= 2 or not in_echo_window:
+                            self._last_genuine_user_mono = now_tr
+                        self.working_memory.record_turn("user", buffered, suspected_echo=False, now_mono=now_tr)
+                elif finished and self._pending_user_turn_frags:
+                    buffered = "".join(self._pending_user_turn_frags)
+                    self._pending_user_turn_frags.clear()
+                    self.working_memory.record_turn("user", buffered, suspected_echo=False, now_mono=now_tr)
                 self.vision.notify_user_speech()
             self._user_speaking_until = 0.0 if finished else (now_tr + 1.5)
             await self._emit_ui(
@@ -1401,6 +1434,7 @@ class DualBrainOrchestrator:
             self._user_speaking_until = 0.0
             self._input_transcript_chunks.clear()
             self._echo_input_chunks.clear()
+            self._pending_user_turn_frags.clear()
             await self.audio.mark_turn_complete()
             await self._emit_ui("turn_complete", {"ending_session": self._ending_session})
             if self._ending_session:
@@ -1640,6 +1674,9 @@ class DualBrainOrchestrator:
                     },
                     "SILENT",
                 )
+            spoke_already_fp = bool(self._model_speaking or self._turn_saw_audio)
+            if not self.phone.is_interrupt_utterance(cmd):
+                await self._preempt_slow_brain_for_single_lane(f"preempted_by_fastpath:{cmd[:20]}")
             prev_state = self._state
             tok = self.phone.create_cancel_token(f"fastpath:{cmd[:20]}")
             tok_key = call.call_id or tok.task_id
@@ -1654,7 +1691,10 @@ class DualBrainOrchestrator:
                     await self._set_state(AssistantState.EXECUTING_PHONE, reason=f"fastpath:{cmd}")
                     res = await self.phone.execute_fastpath(cmd, cancel_token=tok)
                 except Exception as exc:
-                    await self._set_state(prev_state, reason="fastpath_error")
+                    await self._set_state(
+                        AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else prev_state,
+                        reason="fastpath_error",
+                    )
                     return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, "WHEN_IDLE"
                 finally:
                     self._active_direct_tokens.pop(tok_key, None)
@@ -1671,11 +1711,19 @@ class DualBrainOrchestrator:
                     reason="fastpath_done",
                 )
                 if res.get("executed"):
+                    self.working_memory.record_action(
+                        ActionRecord(
+                            agent="fast_reflex",
+                            intent=cmd,
+                            status="completed",
+                            elapsed_ms=float(res.get("elapsed_ms") or 0.0),
+                        )
+                    )
                     self.vision.notify_action_completed(f"fastpath:{cmd}")
                 if not res.get("matched"):
                     res["hint"] = "No L0 quick-action matched; use phone_quick_tap/phone_scroll/phone_interact or phone_execute_task."
-                spoke_already = bool(self._model_speaking or self._turn_saw_audio)
-                return res, ("SILENT" if (res.get("executed") and spoke_already) else "WHEN_IDLE")
+                spoke_any = bool(spoke_already_fp or self._model_speaking or self._turn_saw_audio)
+                return res, ("SILENT" if (res.get("executed") and spoke_any) else "WHEN_IDLE")
             finally:
                 self._vision_end_action()
 
@@ -1702,6 +1750,18 @@ class DualBrainOrchestrator:
         if name == "phone_confirm_action":
             decision = str(args.get("decision") or "").strip().lower()
             token = str(args.get("confirm_token") or "").strip()
+            # Never allow an echo-only turn to approve a sensitive ActionGuard prompt (never block 'deny')
+            if decision == "approve" and self._is_echo_triggered_ghost_action("phone_quick_tap", time.monotonic()):
+                self.metrics["echo_suppressed_actions"] += 1
+                await self._emit_ui("echo_action_suppressed", {"tool": name, "decision": decision})
+                return (
+                    {
+                        "ok": False,
+                        "error": "echo_triggered_action_suppressed",
+                        "message": "Ignored suspected acoustic-echo confirmation approval; please await explicit user consent.",
+                    },
+                    "SILENT",
+                )
             res = await self.handle_confirmation(decision=decision, confirm_token=token, call_id=call.call_id)
             return res, ("INTERRUPT" if res.get("need_confirm") else "WHEN_IDLE")
 
@@ -1732,6 +1792,18 @@ class DualBrainOrchestrator:
             if self._slow_bg_task is not None:
                 self._slow_bg_task.cancel()
                 await asyncio.gather(self._slow_bg_task, return_exceptions=True)
+
+    async def _preempt_direct_tasks_for_single_lane(self, reason: str, *, timeout_sec: float = 2.0) -> None:
+        """Cancel and await any active direct/specialist tasks before starting a background slow task (H5)."""
+        self._cancel_active_direct_tokens(reason)
+        cur = asyncio.current_task()
+        running = [t for t in list(self._direct_tool_tasks) if t is not cur and not t.done()]
+        if not running:
+            return
+        for t in running:
+            t.cancel()
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.gather(*running, return_exceptions=True), timeout=timeout_sec)
 
     async def _push_specialist_raw_frame(
         self,
@@ -1809,6 +1881,15 @@ class DualBrainOrchestrator:
                         force_refresh=True,
                         cancel_token=tok,
                     )
+                    if raw_frame is None:
+                        cb_fail = StructuredCallback(
+                            status="failed",
+                            agent="vision",
+                            intent="查看当前屏幕",
+                            summary="未能获取当前手机画面，请稍后重试。",
+                            current_view=self.working_memory.current_screen.short_label(),
+                        )
+                        return cb_fail.to_fast_brain_payload(), "WHEN_IDLE"
                     view = self.working_memory.update_screen_from_raw(raw_frame)
                     await self._push_specialist_raw_frame(raw_frame, reason="look_screen")
                     extra_info: dict[str, Any] = {
@@ -1841,11 +1922,12 @@ class DualBrainOrchestrator:
                     amount = str(args.get("amount") or "half").strip().lower()
                     region = str(args.get("region") or "auto").strip().lower()
                     target_desc = str(args.get("target_description") or "").strip()
-                    intent_txt = str(args.get("intent") or "").strip()
-                    # Honor explicit slow-brain requests or repeated correction streaks with verification
+                    intent_txt = str(args.get("intent") or "").strip() or self.working_memory.last_genuine_user_text
+                    # Honor explicit slow-brain requests or repeated correction streaks even if `intent` was omitted (L3/L4)
                     force_verify = bool(args.get("verify", False)) or (
                         bool(target_desc)
-                        or (self.working_memory.user_recently_requested_slow_brain() and bool(intent_txt))
+                        or self.working_memory.user_recently_requested_slow_brain()
+                        or self.working_memory.user_correction_streak >= 2
                     )
                     cb, raw_frame = await asyncio.to_thread(
                         self.scroll_agent.execute_sync,
@@ -1879,6 +1961,7 @@ class DualBrainOrchestrator:
                         vision_max_bytes=self.config.vision.max_jpeg_bytes,
                     )
                 elif name == "phone_interact":
+                    allow_outbound = self.working_memory.user_recently_requested_outbound_send()
                     cb, raw_frame = await asyncio.to_thread(
                         self.tap_agent.interact_sync,
                         str(args.get("action") or "tap"),
@@ -1887,6 +1970,7 @@ class DualBrainOrchestrator:
                         submit=bool(args.get("submit", False)),
                         clear_first=bool(args.get("clear_first", False)),
                         verify=bool(args.get("verify", True)),
+                        allow_outbound_submit=allow_outbound,
                         cancel_token=tok,
                         vision_max_width=self.config.vision.max_width,
                         vision_max_bytes=self.config.vision.max_jpeg_bytes,
@@ -1895,7 +1979,10 @@ class DualBrainOrchestrator:
                     return {"ok": False, "error": f"unknown_specialist:{name}"}, "WHEN_IDLE"
             except Exception as exc:
                 if name != "phone_look_screen":
-                    await self._set_state(prev_state, reason="specialist_error")
+                    await self._set_state(
+                        AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else prev_state,
+                        reason="specialist_error",
+                    )
                 return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, "WHEN_IDLE"
             finally:
                 self._active_direct_tokens.pop(tok_key, None)
@@ -2026,7 +2113,10 @@ class DualBrainOrchestrator:
                 )
             except Exception as exc:
                 if name != "phone_read_screen":
-                    await self._set_state(prev_state, reason="direct_error")
+                    await self._set_state(
+                        AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else prev_state,
+                        reason="direct_error",
+                    )
                 return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, "WHEN_IDLE"
             finally:
                 self._active_direct_tokens.pop(tok_key, None)
@@ -2152,13 +2242,9 @@ class DualBrainOrchestrator:
 
     async def _start_slow_brain_task(self, *, goal: str, complexity: str, call_id: str) -> dict[str, Any]:
         self._consecutive_direct_failures = 0
-        # Enforce single-phone exclusivity: preempt any in-flight direct/specialist action AND prior slow task
-        self._cancel_active_direct_tokens(f"preempted_by_slow:{goal[:24]}")
-        if self._is_slow_brain_running():
-            self.phone.interrupt(reason=f"preempted_by:{goal[:24]}")
-            if self._slow_bg_task is not None:
-                self._slow_bg_task.cancel()
-                await asyncio.gather(self._slow_bg_task, return_exceptions=True)
+        # Enforce single-phone exclusivity: cancel & await in-flight direct/specialist tasks AND prior slow task (H5)
+        await self._preempt_direct_tasks_for_single_lane(f"preempted_by_slow:{goal[:24]}")
+        await self._preempt_slow_brain_for_single_lane(f"preempted_by:{goal[:24]}")
 
         tok = self.phone.tasks.begin_task(f"slow:{goal[:32]}", preempt_current=True)
         self._slow_bg_call_id = call_id
@@ -2632,6 +2718,18 @@ class DualBrainOrchestrator:
                     raw_frame is not None and (raw_frame.get("flag_secure") or raw_frame.get("has_password"))
                 )
                 pushed_sync = False
+                if raw_frame is not None:
+                    self.working_memory.update_screen_from_raw(raw_frame)
+                elif isinstance(res.get("post_screen"), dict):
+                    self.working_memory.update_screen_from_summary(res.get("post_screen"))
+                if res.get("ok"):
+                    self.working_memory.record_action(
+                        ActionRecord(
+                            agent="direct",
+                            intent=f"confirm:{pending.replay_kind}",
+                            status="completed",
+                        )
+                    )
                 if raw_frame is not None and self.vision.is_running and not self.vision.is_paused and not self._ending_session:
                     push_raw_fn = getattr(self.vision, "push_raw_frame", None)
                     if callable(push_raw_fn):
@@ -2720,6 +2818,8 @@ class DualBrainOrchestrator:
             return {"ok": bool(res.get("executed", False)), "decision": "approved", "source": "fastpath", "result": res}
 
         if pending.source == "slow_brain":
+            await self._preempt_direct_tasks_for_single_lane("preempted_by_confirm_resume")
+            await self._preempt_slow_brain_for_single_lane("preempted_by_confirm_resume")
             self._slow_bg_call_id = call_id or self._slow_bg_call_id
             self._slow_bg_task = asyncio.create_task(
                 self._run_slow_brain_resume_bg(pending=pending),
@@ -2794,6 +2894,7 @@ class DualBrainOrchestrator:
             self._pending_bg_notices.clear()
             self._input_transcript_chunks.clear()
             self._echo_input_chunks.clear()
+            self._pending_user_turn_frags.clear()
             self.working_memory.clear()
             self._user_speaking_until = 0.0
 

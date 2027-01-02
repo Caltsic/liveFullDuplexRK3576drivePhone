@@ -1717,7 +1717,10 @@ class PhoneBridge:
         _, router = self._ensure_ready()
         try:
             fp_res = router.execute(command, confirm_token=confirm_token, cancel_token=cancel_token)
-            return fp_res.as_dict()
+            out_fp = fp_res.as_dict()
+            if out_fp.get("executed"):
+                self.invalidate_screen_meta()
+            return out_fp
         except Exception as exc:
             if is_guard_blocked_exception(exc):
                 pending = self.register_guard_block(
@@ -1760,6 +1763,79 @@ class PhoneBridge:
     def get_cached_screen_meta(self) -> dict[str, Any] | None:
         """Public snapshot of the latest privacy-safe cached screen metadata."""
         return self._get_cached_screen_meta()
+
+    def invalidate_screen_meta(self) -> None:
+        """Clear cached screen metadata after mutating actions whose post-screen was not re-captured."""
+        with self._meta_lock:
+            self._last_screen_meta = None
+
+    def _update_screen_meta_from_observe(
+        self,
+        obs: Any,
+        *,
+        ctrl: Any,
+        cancel_token: Any | None = None,
+    ) -> dict[str, Any] | None:
+        """Keep `_last_screen_meta` fresh after UI-only `phone_observe` while preserving strict privacy redaction."""
+        st = getattr(obs, "state", None)
+        ui = getattr(obs, "ui", None)
+        ss = getattr(obs, "screenshot", None)
+        if st is None and ui is None:
+            return None
+        pkg = str(getattr(st, "package", "") or "")
+        act = str(getattr(st, "activity", "") or "")
+        flag_secure = bool(getattr(st, "flag_secure", False))
+        has_password = False
+        if ui is not None and hasattr(ui, "has_password_field"):
+            try:
+                has_password = bool(ui.has_password_field())
+            except Exception:
+                has_password = True
+        ime_visible = bool(getattr(st, "ime_visible", False))
+        ui_omitted = bool(getattr(ui, "text_omitted", False)) if ui is not None else False
+        ui_sparse = bool(getattr(ui, "is_sparse", False)) if ui is not None else False
+        if (
+            not has_password
+            and not flag_secure
+            and (ui is None or ui_omitted or ui_sparse or ime_visible)
+            and hasattr(ctrl, "ime_state")
+        ):
+            try:
+                ime = ctrl.ime_state(cancel_token=cancel_token)
+                has_password = _ime_is_password(ime)
+            except Exception as exc:
+                if is_task_cancelled_exception(exc):
+                    raise
+                has_password = True
+        ui_epoch = getattr(ui, "ui_epoch", None) if ui is not None else getattr(ctrl, "ui_epoch", None)
+        if flag_secure or has_password:
+            meta: dict[str, Any] = {
+                "package": pkg,
+                "activity": act,
+                "ui_epoch": ui_epoch,
+                "ime_visible": ime_visible,
+                "privacy_redacted": True,
+            }
+        else:
+            elements = tuple(getattr(ui, "elements", ()) or ()) if ui is not None else ()
+            orig_w = int((getattr(ss, "orig_width", 0) if ss is not None else 0) or getattr(st, "width", 0) or 0)
+            orig_h = int((getattr(ss, "orig_height", 0) if ss is not None else 0) or getattr(st, "height", 0) or 0)
+            ui_hash = str(getattr(ui, "ui_hash", "") or "") if ui is not None else ""
+            meta = {
+                "package": pkg,
+                "activity": act,
+                "ui_epoch": ui_epoch,
+                "ui_hash": ui_hash,
+                "ime_visible": ime_visible,
+                "orig_width": orig_w,
+                "orig_height": orig_h,
+                "visible_texts": _extract_visible_texts(elements, orig_h=orig_h),
+                "elements": elements,
+                "privacy_redacted": False,
+            }
+        with self._meta_lock:
+            self._last_screen_meta = meta
+        return dict(meta)
 
     @staticmethod
     def _lookup_element_at_xy(meta: dict[str, Any] | None, tap_xy: tuple[int, int] | None) -> dict[str, Any] | None:
@@ -1863,6 +1939,8 @@ class PhoneBridge:
             return raw, summary
 
         try:
+            if cancel_token is not None and hasattr(cancel_token, "check"):
+                cancel_token.check()
             if name == "phone_read_screen":
                 if not (hasattr(ctrl, "observe") and hasattr(ctrl, "state")):
                     return {"ok": False, "error": "observe_unavailable", "message": "Controller does not support observe()."}
@@ -2547,6 +2625,7 @@ class PhoneBridge:
                 annotate_som=bool(a.get("annotate_som", False)),
                 cancel_token=cancel_token,
             )
+            self._update_screen_meta_from_observe(obs, ctrl=ctrl, cancel_token=cancel_token)
             max_ui_chars = int(a.get("max_chars") or 4500)
             meta = obs.to_compact_dict(max_ui_chars=max_ui_chars, include_base64=False)
             img: tuple[str, str] | None = None
@@ -2618,6 +2697,7 @@ class PhoneBridge:
                     cancel_token=cancel_token,
                     **extra,
                 )
+            self.invalidate_screen_meta()
             return res, None
 
         if name == "phone_swipe":
@@ -2649,6 +2729,7 @@ class PhoneBridge:
                     cancel_token=cancel_token,
                     **post_obs,
                 )
+            self.invalidate_screen_meta()
             return res, None
 
         if name == "phone_smart_scroll":
@@ -2657,8 +2738,22 @@ class PhoneBridge:
             direction = str(a.get("direction") or "down").strip().lower()
             amount = str(a.get("amount") or "half").strip().lower()
             region = str(a.get("region") or "auto").strip().lower()
-            meta = self._get_cached_screen_meta() or {}
-            els = meta.get("elements") or ()
+            meta = self._get_cached_screen_meta()
+            if (meta is None or (not meta.get("elements") and not meta.get("privacy_redacted"))) and hasattr(ctrl, "observe"):
+                try:
+                    obs_pre = ctrl.observe(
+                        include_screenshot=False,
+                        ui_mode="auto",
+                        force_refresh=True,
+                        cancel_token=cancel_token,
+                    )
+                    meta = self._update_screen_meta_from_observe(obs_pre, ctrl=ctrl, cancel_token=cancel_token)
+                except Exception as exc:
+                    if is_task_cancelled_exception(exc):
+                        raise
+                    meta = meta or {}
+            meta = meta or {}
+            els = () if meta.get("privacy_redacted") else (meta.get("elements") or ())
             orig_w = int(meta.get("orig_width") or 0)
             orig_h = int(meta.get("orig_height") or 0)
             ime_vis = bool(meta.get("ime_visible", False))
@@ -2670,6 +2765,16 @@ class PhoneBridge:
                 region=region,
                 ime_visible=ime_vis,
             )
+            if corridor.ime_crowded:
+                return (
+                    {
+                        "ok": False,
+                        "error": "ime_crowded",
+                        "ime_visible": True,
+                        "message": "Soft keyboard covers the scrollable area; call phone_key(key='back') first to dismiss the keyboard before scrolling.",
+                    },
+                    None,
+                )
             plan = plan_calibrated_swipe(corridor, direction=direction, amount=amount)
             eff_post = dict(post_obs)
             eff_post.setdefault("observe_after", "diff")
@@ -2685,6 +2790,7 @@ class PhoneBridge:
                 cancel_token=cancel_token,
                 **eff_post,
             )
+            self.invalidate_screen_meta()
             out_smart = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
             out_smart["smart_scroll"] = {
                 "direction": plan.direction,
@@ -2714,6 +2820,7 @@ class PhoneBridge:
                 cancel_token=cancel_token,
                 **extra,
             )
+            self.invalidate_screen_meta()
             return res, None
 
         if name == "phone_key":
@@ -2733,6 +2840,7 @@ class PhoneBridge:
                     cancel_token=cancel_token,
                     **post_obs,
                 )
+            self.invalidate_screen_meta()
             return res, None
 
         if name == "phone_clipboard":
@@ -2748,9 +2856,13 @@ class PhoneBridge:
         if name == "phone_app":
             act = str(a.get("action") or "").strip().lower()
             if act == "launch":
-                return ctrl.launch_app(str(a["app"]), confirm_token=eff_token, cancel_token=cancel_token, **post_obs), None
+                res = ctrl.launch_app(str(a["app"]), confirm_token=eff_token, cancel_token=cancel_token, **post_obs)
+                self.invalidate_screen_meta()
+                return res, None
             if act == "stop":
-                return ctrl.stop_app(str(a["app"]), confirm_token=eff_token, cancel_token=cancel_token, **post_obs), None
+                res = ctrl.stop_app(str(a["app"]), confirm_token=eff_token, cancel_token=cancel_token, **post_obs)
+                self.invalidate_screen_meta()
+                return res, None
             if act == "list":
                 return (
                     ctrl.list_apps(
@@ -2765,17 +2877,16 @@ class PhoneBridge:
                 params = a.get("params")
                 if params is not None and not isinstance(params, dict):
                     raise ValueError("phone_app(action='open_deeplink') 'params' must be an object")
-                return (
-                    ctrl.open_deeplink(
-                        str(a["app"]),
-                        str(a["route"]),
-                        params,
-                        confirm_token=eff_token,
-                        cancel_token=cancel_token,
-                        **post_obs,
-                    ),
-                    None,
+                res = ctrl.open_deeplink(
+                    str(a["app"]),
+                    str(a["route"]),
+                    params,
+                    confirm_token=eff_token,
+                    cancel_token=cancel_token,
+                    **post_obs,
                 )
+                self.invalidate_screen_meta()
+                return res, None
             if act == "list_deeplinks":
                 return {"ok": True, "routes": ctrl.list_safe_deeplinks()}, None
             if act == "app_functions":
@@ -2788,30 +2899,32 @@ class PhoneBridge:
                     None,
                 )
             if act == "open_url":
-                return ctrl.open_url(str(a["url"]), confirm_token=eff_token, cancel_token=cancel_token, **post_obs), None
+                res = ctrl.open_url(str(a["url"]), confirm_token=eff_token, cancel_token=cancel_token, **post_obs)
+                self.invalidate_screen_meta()
+                return res, None
             if act == "open_setting":
-                return (
-                    ctrl.open_setting(
-                        str(a["setting"]),
-                        package=a.get("package"),
-                        confirm_token=eff_token,
-                        cancel_token=cancel_token,
-                        **post_obs,
-                    ),
-                    None,
+                res = ctrl.open_setting(
+                    str(a["setting"]),
+                    package=a.get("package"),
+                    confirm_token=eff_token,
+                    cancel_token=cancel_token,
+                    **post_obs,
                 )
+                self.invalidate_screen_meta()
+                return res, None
             if act == "open_search":
-                return ctrl.open_global_search(confirm_token=eff_token, cancel_token=cancel_token, **post_obs), None
+                res = ctrl.open_global_search(confirm_token=eff_token, cancel_token=cancel_token, **post_obs)
+                self.invalidate_screen_meta()
+                return res, None
             if act == "statusbar":
-                return (
-                    ctrl.statusbar(
-                        str(a.get("panel") or "notifications"),
-                        confirm_token=eff_token,
-                        cancel_token=cancel_token,
-                        **post_obs,
-                    ),
-                    None,
+                res = ctrl.statusbar(
+                    str(a.get("panel") or "notifications"),
+                    confirm_token=eff_token,
+                    cancel_token=cancel_token,
+                    **post_obs,
                 )
+                self.invalidate_screen_meta()
+                return res, None
             raise ValueError(f"Unknown phone_app action: {act!r}")
 
         if name == "phone_plan":
@@ -2889,6 +3002,7 @@ class PhoneBridge:
                 observe_after=obs_after,
                 cancel_token=cancel_token,
             )
+            self.invalidate_screen_meta()
             return res, None
 
         if name == "phone_scroll_find":
@@ -2967,6 +3081,7 @@ class PhoneBridge:
                         raise
                     out["tapped"] = True
                     out["tap_result"] = tap_res
+            self.invalidate_screen_meta()
             return out, None
 
         if name == "phone_collect_list":
@@ -2982,6 +3097,7 @@ class PhoneBridge:
                     clickable_only=bool(a.get("clickable_only", False)),
                     cancel_token=cancel_token,
                 )
+                self.invalidate_screen_meta()
                 return res, None
             except Exception as exc:
                 if is_guard_blocked_exception(exc):
@@ -3015,7 +3131,10 @@ class PhoneBridge:
                 confirm_token=eff_token,
                 cancel_token=cancel_token,
             )
-            return res.as_dict(), None
+            out_fp = res.as_dict()
+            if out_fp.get("executed"):
+                self.invalidate_screen_meta()
+            return out_fp, None
 
         raise ValueError(f"Unsupported phone tool: {name!r}")
 

@@ -102,6 +102,52 @@ def _infer_overlay_hint(
     return "normal"
 
 
+def _infer_overlay_hint_from_summary(
+    elements: Any,
+    *,
+    ime_visible: bool,
+    privacy_redacted: bool,
+) -> str:
+    if privacy_redacted:
+        return "secure_redacted"
+    if ime_visible:
+        return "keyboard"
+    items = [it for it in (elements or ()) if isinstance(it, dict)]
+    if not items:
+        return "normal"
+    total_labeled = 0
+    lower_labeled = 0
+    has_comment_cue = False
+    has_top_toolbar = False
+    for it in items:
+        box = it.get("box")
+        if not isinstance(box, (list, tuple)) or len(box) != 4:
+            continue
+        try:
+            t, b = int(box[1]), int(box[3])
+        except (TypeError, ValueError):
+            continue
+        if b <= t or b <= 55:
+            continue
+        txt = str(it.get("text") or "").strip()
+        desc = str(it.get("desc") or "").strip()
+        sid = str(it.get("id") or "").strip()
+        if _COMMENT_DRAWER_HINT_RE.search(f"{txt} {desc} {sid}"):
+            has_comment_cue = True
+        if txt or desc:
+            total_labeled += 1
+            cy_norm = (t + b) / 2.0
+            if 60.0 <= cy_norm <= 200.0:
+                has_top_toolbar = True
+            if cy_norm >= 380.0:
+                lower_labeled += 1
+    if has_comment_cue and total_labeled >= 3 and (lower_labeled / max(1, total_labeled)) >= 0.55:
+        return "comment_sheet"
+    if not has_top_toolbar and total_labeled >= 6 and (lower_labeled / max(1, total_labeled)) >= 0.72:
+        return "bottom_sheet"
+    return "normal"
+
+
 @dataclass(frozen=True)
 class ScreenView:
     """Compact privacy-safe snapshot of what is currently on the phone screen."""
@@ -250,6 +296,7 @@ class SessionWorkingMemory:
         self._scroll: ScrollCalibrationState = ScrollCalibrationState()
         self._active_goal: str = ""
         self._user_correction_streak: int = 0
+        self._current_user_turn_counted_correction: bool = False
         self._explicit_slow_brain_mono: float = 0.0
         self._last_outbound_send_intent_mono: float = 0.0
         self._last_genuine_user_text: str = ""
@@ -263,6 +310,7 @@ class SessionWorkingMemory:
             self._scroll = ScrollCalibrationState()
             self._active_goal = ""
             self._user_correction_streak = 0
+            self._current_user_turn_counted_correction = False
             self._explicit_slow_brain_mono = 0.0
             self._last_outbound_send_intent_mono = 0.0
             self._last_genuine_user_text = ""
@@ -311,7 +359,10 @@ class SessionWorkingMemory:
         }
         with self._lock:
             # Merge streaming fragments from the same role within 1.8s into one turn entry
-            if self._turns and self._turns[-1][0] == role and (ts - self._turns[-1][2]) <= 1.8:
+            merged_with_prev = bool(
+                self._turns and self._turns[-1][0] == role and (ts - self._turns[-1][2]) <= 1.8
+            )
+            if merged_with_prev:
                 prev_role, prev_txt, _ = self._turns[-1]
                 merged = (prev_txt + clean) if (not prev_txt.endswith(" ") and len(clean) <= 12) else f"{prev_txt} {clean}"
                 self._turns[-1] = (prev_role, merged[:180], ts)
@@ -319,6 +370,8 @@ class SessionWorkingMemory:
             else:
                 self._turns.append((role, clean[:180], ts))
                 eval_text = clean
+                if role == "user":
+                    self._current_user_turn_counted_correction = False
 
             if role == "user":
                 self._last_genuine_user_text = eval_text[:180]
@@ -326,8 +379,9 @@ class SessionWorkingMemory:
                 merged_sig = detect_user_signals(eval_text)
                 if merged_sig["explicit_slow_brain"]:
                     self._explicit_slow_brain_mono = ts
-                if merged_sig["correction"]:
+                if merged_sig["correction"] and not self._current_user_turn_counted_correction:
                     self._user_correction_streak = min(6, self._user_correction_streak + 1)
+                    self._current_user_turn_counted_correction = True
                 if merged_sig["outbound_send_intent"]:
                     self._last_outbound_send_intent_mono = ts
                 signals = merged_sig
@@ -356,12 +410,18 @@ class SessionWorkingMemory:
         if not isinstance(raw_frame, dict):
             return self.current_screen
         now = time.monotonic() if now_mono is None else float(now_mono)
-        redacted = bool(raw_frame.get("flag_secure") or raw_frame.get("has_password") or raw_frame.get("privacy_redacted"))
+        els = raw_frame.get("elements") or ()
+        has_pw_el = any(bool(getattr(el, "password", False)) for el in els)
+        redacted = bool(
+            raw_frame.get("flag_secure")
+            or raw_frame.get("has_password")
+            or raw_frame.get("privacy_redacted")
+            or has_pw_el
+        )
         pkg = str(raw_frame.get("package") or "")
         act = str(raw_frame.get("activity") or "")
         ime = bool(raw_frame.get("ime_visible", False))
         ui_epoch = raw_frame.get("ui_epoch")
-        els = raw_frame.get("elements") or ()
         orig_h = int(raw_frame.get("orig_height") or raw_frame.get("height") or 0)
 
         top_texts: list[str] = []
@@ -422,7 +482,11 @@ class SessionWorkingMemory:
                 top_texts.append(lbl[:32])
                 if len(top_texts) >= 8:
                     break
-        overlay = "secure_redacted" if redacted else ("keyboard" if ime else "normal")
+        overlay = _infer_overlay_hint_from_summary(
+            summary.get("elements"),
+            ime_visible=ime,
+            privacy_redacted=redacted,
+        )
         view = ScreenView(
             package=pkg,
             activity=act,

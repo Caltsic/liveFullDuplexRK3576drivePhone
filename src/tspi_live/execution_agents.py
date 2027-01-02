@@ -52,6 +52,16 @@ _AVATAR_HINTS_RE = re.compile(
 _OUTBOUND_SUBMIT_LABELS: frozenset[str] = frozenset(
     {"发送", "发布", "发表", "提交", "send", "post", "publish", "submit"}
 )
+_OUTBOUND_SUBMIT_LABEL_RE = re.compile(
+    r"^(?:(?:立即|确认|点击|直接)?(?:发送|发布|发表|提交)"
+    r"(?:评论|消息|动态|回复|内容|笔记|帖子|视频|作品)?(?:\s*[\(（]\d+[\)）])?"
+    r"|发评论|发消息|send|post|publish|submit)$",
+    re.IGNORECASE,
+)
+_OUTBOUND_SUBMIT_INTENT_RE = re.compile(
+    r"(发送|发布|发表|提交|发出去|发评论|发消息|\bsend\b|\bpost\b|\bpublish\b|\bsubmit\b)",
+    re.IGNORECASE,
+)
 
 SCROLL_VERIFIER_SYSTEM_INSTRUCTION = (
     "You are the dedicated Android Scroll Verification Specialist on TaishanPi RK3576.\n"
@@ -157,47 +167,47 @@ def detect_scroll_corridor(
     ime_visible: bool = False,
 ) -> ScrollCorridor:
     """Detect a safe `0..1000` swipe corridor respecting half-screen drawers and IME keyboards."""
+    d = (direction or "down").strip().lower()
+    is_horiz = d in ("left", "right")
     reg = (region or "auto").strip().lower()
+
+    def _apply_ime_clamp(kind: str, x_min: int, y_min: int, x_max: int, y_max: int) -> ScrollCorridor:
+        if not ime_visible:
+            return ScrollCorridor(kind=kind, x_min=x_min, y_min=y_min, x_max=x_max, y_max=y_max, ime_crowded=False)
+        eff_y_hi = min(y_max, 460)
+        raw_span = eff_y_hi - y_min
+        crowded = (not is_horiz) and (raw_span < 160)
+        if raw_span < 120:
+            # Clamp strictly above the IME so fallback swipes NEVER touch live keyboard keys (H4)
+            return ScrollCorridor(
+                kind=kind,
+                x_min=x_min,
+                y_min=160,
+                x_max=x_max,
+                y_max=450,
+                ime_crowded=True,
+            )
+        return ScrollCorridor(
+            kind=kind,
+            x_min=x_min,
+            y_min=y_min,
+            x_max=x_max,
+            y_max=eff_y_hi,
+            ime_crowded=crowded,
+        )
+
     if reg in ("lower", "bottom", "bottom_sheet", "comment", "comment_sheet", "comments"):
-        y_lo, y_hi = 540, 860
-        if ime_visible:
-            y_hi = min(y_hi, 480)
-        return ScrollCorridor(
-            kind="bottom_sheet",
-            x_min=140,
-            y_min=min(y_lo, y_hi),
-            x_max=820,
-            y_max=y_hi,
-            ime_crowded=ime_visible and (y_hi - y_lo) < 150,
-        )
+        return _apply_ime_clamp("bottom_sheet", 140, 540, 820, 860)
     if reg in ("upper", "top"):
-        return ScrollCorridor(kind="upper", x_min=140, y_min=170, x_max=820, y_max=460, ime_crowded=False)
+        return ScrollCorridor(kind="upper", x_min=140, y_min=170, x_max=820, y_max=450, ime_crowded=False)
     if reg == "full":
-        y_hi = 480 if ime_visible else 780
-        y_lo = 180 if ime_visible else 220
-        return ScrollCorridor(
-            kind="above_ime" if ime_visible else "full_screen",
-            x_min=140,
-            y_min=y_lo,
-            x_max=820,
-            y_max=y_hi,
-            ime_crowded=ime_visible and (y_hi - y_lo) < 170,
-        )
+        return _apply_ime_clamp("above_ime" if ime_visible else "full_screen", 140, 180 if ime_visible else 220, 820, 780)
 
     els = list(elements or ())
     if orig_w <= 0 or orig_h <= 0 or not els:
-        y_lo, y_hi = (190, 480) if ime_visible else (240, 760)
-        return ScrollCorridor(
-            kind="above_ime" if ime_visible else "full_screen",
-            x_min=140,
-            y_min=y_lo,
-            x_max=820,
-            y_max=y_hi,
-            ime_crowded=ime_visible and (y_hi - y_lo) < 170,
-        )
+        return _apply_ime_clamp("above_ime" if ime_visible else "full_screen", 140, 190 if ime_visible else 240, 820, 760)
 
-    # 1) Look for explicit scrollable container widgets first
-    scroll_boxes: list[tuple[int, int, int, int, int]] = []  # (area, l, t, r, b)
+    scroll_boxes: list[tuple[int, int, int, int, int]] = []
     labeled_boxes: list[tuple[int, int, int, int]] = []
     comment_cues = 0
 
@@ -223,8 +233,6 @@ def detect_scroll_corridor(
         if is_scrollable and w >= 420 and h >= 200:
             scroll_boxes.append((w * h, l, t, r, b))
 
-    # Detect half-screen comment / bottom sheet even when a full-screen background feed exists,
-    # while avoiding false positives on full-screen large-title pages (e.g. ColorOS Settings with top toolbar).
     has_top_toolbar = any(60 <= ((bx[1] + bx[3]) // 2) <= 200 for bx in labeled_boxes)
     lower_labeled = [bx for bx in labeled_boxes if ((bx[1] + bx[3]) // 2) >= 390]
     bottom_sheet_detected = (
@@ -234,7 +242,6 @@ def detect_scroll_corridor(
     )
 
     if scroll_boxes:
-        # Prefer a lower-half scrollable container (e.g. comment RecyclerView over background feed)
         lower_scrolls = [sb for sb in scroll_boxes if sb[2] >= 300 and sb[4] >= 700]
         if lower_scrolls:
             lower_scrolls.sort(key=lambda s: s[0], reverse=True)
@@ -242,33 +249,20 @@ def detect_scroll_corridor(
             pad_y = max(45, min(90, int((b - t) * 0.14)))
             y_lo = max(140, min(860, t + pad_y))
             y_hi = max(y_lo + 40, min(880, b - pad_y))
-            if ime_visible:
-                y_hi = min(y_hi, 480)
-            return ScrollCorridor(
-                kind="bottom_sheet",
-                x_min=max(100, l + 60),
-                y_min=y_lo,
-                x_max=min(860, max(l + 200, r - 60)),
-                y_max=max(y_lo, y_hi),
-                ime_crowded=ime_visible and (y_hi - y_lo) < 160,
+            return _apply_ime_clamp(
+                "bottom_sheet",
+                max(100, l + 60),
+                y_lo,
+                min(860, max(l + 200, r - 60)),
+                y_hi,
             )
 
     if bottom_sheet_detected:
         sheet_top = min(bx[1] for bx in lower_labeled)
         sheet_bot = max(bx[3] for bx in lower_labeled)
-        # Keep clear of comment-sheet header/title bar (top ~90-120 units) and bottom input bar
         y_lo = max(500, min(680, sheet_top + 100))
         y_hi = min(870, max(y_lo + 140, sheet_bot - 60))
-        if ime_visible:
-            y_hi = min(y_hi, 480)
-        return ScrollCorridor(
-            kind="bottom_sheet",
-            x_min=140,
-            y_min=y_lo,
-            x_max=820,
-            y_max=max(y_lo, y_hi),
-            ime_crowded=ime_visible and (y_hi - y_lo) < 160,
-        )
+        return _apply_ime_clamp("bottom_sheet", 140, y_lo, 820, y_hi)
 
     if scroll_boxes:
         scroll_boxes.sort(key=lambda s: s[0], reverse=True)
@@ -276,26 +270,15 @@ def detect_scroll_corridor(
         pad_y = max(60, min(110, int((b - t) * 0.15)))
         y_lo = max(160, min(720, t + pad_y))
         y_hi = max(y_lo + 60, min(840, b - pad_y))
-        if ime_visible:
-            y_hi = min(y_hi, 480)
-        return ScrollCorridor(
-            kind="above_ime" if ime_visible else "scrollable_widget",
-            x_min=max(100, l + 60),
-            y_min=y_lo,
-            x_max=min(860, max(l + 200, r - 60)),
-            y_max=max(y_lo, y_hi),
-            ime_crowded=ime_visible and (y_hi - y_lo) < 170,
+        return _apply_ime_clamp(
+            "above_ime" if ime_visible else "scrollable_widget",
+            max(100, l + 60),
+            y_lo,
+            min(860, max(l + 200, r - 60)),
+            y_hi,
         )
 
-    y_lo, y_hi = (190, 480) if ime_visible else (240, 760)
-    return ScrollCorridor(
-        kind="above_ime" if ime_visible else "full_screen",
-        x_min=140,
-        y_min=y_lo,
-        x_max=820,
-        y_max=y_hi,
-        ime_crowded=ime_visible and (y_hi - y_lo) < 170,
-    )
+    return _apply_ime_clamp("above_ime" if ime_visible else "full_screen", 140, 190 if ime_visible else 240, 820, 760)
 
 
 def plan_calibrated_swipe(
@@ -312,7 +295,6 @@ def plan_calibrated_swipe(
         d = "down"
     amt = (amount or "half").strip().lower()
 
-    # Physics presets: (span_frac_of_corridor, duration_ms, post_settle_sec)
     presets: dict[str, tuple[float, int, float]] = {
         "tiny": (0.30, 740, 0.22),
         "micro": (0.28, 760, 0.22),
@@ -323,18 +305,17 @@ def plan_calibrated_swipe(
     }
     span_frac, duration_ms, settle_sec = presets.get(amt, presets["half"])
 
-    # In compact bottom sheets, default "half" should stay nicely damped to avoid overshooting comments
     if corridor.kind == "bottom_sheet" and amt in ("half", "page"):
         duration_ms = max(duration_ms, 560)
 
-    # Reversal damping: user immediately reversed direction ("滑过头了往回滑") -> cut span & damp inertia!
     if is_reversal and amt != "fling":
         span_frac = max(0.22, round(span_frac * 0.65, 3))
         duration_ms = max(duration_ms, 720)
         settle_sec = min(settle_sec, 0.25)
+    elif consecutive_same_dir >= 3 and amt in ("half", "page"):
+        span_frac = min(0.88, round(span_frac * 1.10, 3))
 
-    # Fling (short-video feed flip) uses comfortable full-screen span unless explicitly inside bottom sheet
-    if amt == "fling" and corridor.kind != "bottom_sheet":
+    if amt == "fling" and corridor.kind not in ("bottom_sheet", "above_ime") and not corridor.ime_crowded:
         y_lo, y_hi = 240, 760
         x_lo, x_hi = 160, 840
         cx, cy = 460, 500
@@ -344,27 +325,26 @@ def plan_calibrated_swipe(
         cx, cy = corridor.center_x, corridor.center_y
 
     if d in ("down", "up"):
-        avail = max(120, y_hi - y_lo)
-        delta = max(90, min(avail, int(round(avail * span_frac))))
+        avail = max(0, y_hi - y_lo)
+        delta = min(avail, max(80, int(round(avail * span_frac))))
         mid_y = (y_lo + y_hi) // 2
-        seg_lo = max(110, mid_y - delta // 2)
-        seg_hi = min(900, seg_lo + delta)
-        if seg_hi - seg_lo < 80:
-            seg_lo = max(110, seg_hi - 80)
+        seg_lo = max(y_lo, mid_y - delta // 2)
+        seg_hi = min(y_hi, seg_lo + delta)
+        if seg_hi - seg_lo < delta:
+            seg_lo = max(y_lo, seg_hi - delta)
         if d == "down":
-            # Reveal lower content -> finger drags upward
             x1, y1, x2, y2 = cx, seg_hi, cx, seg_lo
         else:
-            # Reveal upper/earlier content -> finger drags downward
             x1, y1, x2, y2 = cx, seg_lo, cx, seg_hi
     else:
-        avail_x = max(200, x_hi - x_lo)
-        delta_x = max(140, min(avail_x, int(round(avail_x * span_frac))))
+        avail_x = max(0, x_hi - x_lo)
+        delta_x = min(avail_x, max(120, int(round(avail_x * span_frac))))
         mid_x = (x_lo + x_hi) // 2
-        seg_x_lo = max(80, mid_x - delta_x // 2)
-        seg_x_hi = min(920, seg_x_lo + delta_x)
+        seg_x_lo = max(x_lo, mid_x - delta_x // 2)
+        seg_x_hi = min(x_hi, seg_x_lo + delta_x)
+        if seg_x_hi - seg_x_lo < delta_x:
+            seg_x_lo = max(x_lo, seg_x_hi - delta_x)
         if d == "left":
-            # Move to right page -> finger drags right-to-left
             x1, y1, x2, y2 = seg_x_hi, cy, seg_x_lo, cy
         else:
             x1, y1, x2, y2 = seg_x_lo, cy, seg_x_hi, cy
@@ -382,6 +362,39 @@ def plan_calibrated_swipe(
         span_frac=float(span_frac),
         is_reversal=is_reversal,
     )
+
+
+def _extract_anchor_positions(elements: Any, orig_h: int) -> dict[str, tuple[int, int]]:
+    """Map visible non-status-bar text labels to `(cx, cy)` pixel positions for shift detection."""
+    pos: dict[str, tuple[int, int]] = {}
+    for el in elements or ():
+        if bool(getattr(el, "password", False)):
+            continue
+        if _is_status_bar_element(el, orig_h):
+            continue
+        lbl = str(getattr(el, "text", "") or getattr(el, "desc", "") or "").strip()
+        if not lbl or lbl in pos:
+            continue
+        b = getattr(el, "bounds", None)
+        if b and len(b) == 4:
+            try:
+                pos[lbl] = ((int(b[0]) + int(b[2])) // 2, (int(b[1]) + int(b[3])) // 2)
+            except (TypeError, ValueError):
+                pass
+    return pos
+
+
+def _elements_shifted(
+    before_pos: dict[str, tuple[int, int]],
+    after_pos: dict[str, tuple[int, int]],
+    *,
+    min_delta_px: int = 20,
+) -> bool:
+    for lbl, (bx, by) in before_pos.items():
+        ap = after_pos.get(lbl)
+        if ap is not None and (abs(ap[0] - bx) >= min_delta_px or abs(ap[1] - by) >= min_delta_px):
+            return True
+    return False
 
 
 def _compute_anchor_delta(
@@ -462,6 +475,17 @@ class ScrollAgent:
             d = "down"
         clean_target = (target_description or "").strip()
         clean_intent = (intent or clean_target or f"向{d}滑动({amount})").strip()
+        if cancel_token is not None and bool(getattr(cancel_token, "is_cancelled", False)):
+            return (
+                StructuredCallback(
+                    status="cancelled",
+                    agent="scroll_agent",
+                    intent=clean_intent,
+                    summary="滑动操作已按您的要求立即取消。",
+                    elapsed_ms=0.0,
+                ),
+                None,
+            )
 
         # Route semantic/target-seeking or explicitly verified scrolls to Helium closed-loop verification
         if (clean_target or verify) and self.slow_brain is not None and hasattr(self.slow_brain, "run_task_sync"):
@@ -521,7 +545,18 @@ class ScrollAgent:
                     elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                 )
                 return cb, None
-            dismissed_ime = True
+            if key_res.get("error") == "task_cancelled":
+                return (
+                    StructuredCallback(
+                        status="cancelled",
+                        agent="scroll_agent",
+                        intent=clean_intent,
+                        summary="滑动操作已按您的要求立即取消。",
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    ),
+                    None,
+                )
+            dismissed_ime = bool(key_res.get("ok"))
             meta = self.phone.get_cached_screen_meta() or meta
             elements = meta.get("elements") or ()
             orig_w = int(meta.get("orig_width") or orig_w)
@@ -537,6 +572,7 @@ class ScrollAgent:
                 ime_visible=ime_vis,
             )
 
+        before_pos = {} if meta.get("privacy_redacted") else _extract_anchor_positions(elements, orig_h)
         is_rev, same_dir, rev_cnt = self.memory.inspect_scroll_state(d)
         plan = plan_calibrated_swipe(
             corridor,
@@ -578,6 +614,18 @@ class ScrollAgent:
             )
             return cb, None
 
+        if res.get("error") == "task_cancelled":
+            return (
+                StructuredCallback(
+                    status="cancelled",
+                    agent="scroll_agent",
+                    intent=clean_intent,
+                    summary="滑动操作已按您的要求立即取消。",
+                    elapsed_ms=elapsed_ms,
+                ),
+                None,
+            )
+
         if not res.get("ok"):
             err_msg = str(res.get("message") or res.get("error") or "滑动失败")
             self.memory.record_action(
@@ -600,9 +648,18 @@ class ScrollAgent:
         after_els = (raw_frame.get("elements") if isinstance(raw_frame, dict) else None) or ()
         after_h = int((raw_frame.get("orig_height") or raw_frame.get("height") or orig_h) if isinstance(raw_frame, dict) else orig_h)
         after_texts = [] if view.privacy_redacted else _extract_visible_texts(after_els, orig_h=after_h)
+        after_pos = {} if view.privacy_redacted else _extract_anchor_positions(after_els, after_h)
         moved_items, added_preview, _ = _compute_anchor_delta(before_texts, after_texts)
+        pos_shifted = _elements_shifted(before_pos, after_pos)
         screen_changed = res.get("screen_changed")
-        reached_boundary = (screen_changed is False) or (moved_items == 0 and bool(before_texts) and bool(after_texts))
+        if screen_changed is False:
+            reached_boundary = True
+        elif plan.amount == "fling" and screen_changed is True:
+            reached_boundary = False
+        elif moved_items > 0 or pos_shifted:
+            reached_boundary = False
+        else:
+            reached_boundary = bool(before_texts and after_texts)
 
         self.memory.record_scroll_result(
             direction=d,
@@ -761,7 +818,15 @@ def _element_looks_like_avatar(el: Any) -> bool:
 
 
 def _label_looks_like_outbound_submit(label: str) -> bool:
-    return (label or "").strip().lower() in _OUTBOUND_SUBMIT_LABELS
+    s = (label or "").strip()
+    if not s:
+        return False
+    return (s.lower() in _OUTBOUND_SUBMIT_LABELS) or bool(_OUTBOUND_SUBMIT_LABEL_RE.match(s))
+
+
+def _intent_looks_like_outbound_submit(intent: str) -> bool:
+    s = (intent or "").strip()
+    return bool(s and _OUTBOUND_SUBMIT_INTENT_RE.search(s))
 
 
 def resolve_local_tap_candidate(
@@ -786,9 +851,18 @@ def resolve_local_tap_candidate(
     if ref is not None:
         for el in els:
             if getattr(el, "ref", None) == ref:
-                # Guard against avatar mis-taps when caller described a comment/text row
+                if bool(getattr(el, "password", False)) or not bool(getattr(el, "enabled", True)):
+                    break
                 if clean_target and _element_looks_like_avatar(el) and not _AVATAR_HINTS_RE.search(clean_target):
                     break
+                if clean_target:
+                    el_txt = str(getattr(el, "text", "") or "").strip().lower()
+                    el_desc = str(getattr(el, "desc", "") or "").strip().lower()
+                    if (el_txt or el_desc) and not (
+                        (el_txt and (t_low in el_txt or el_txt in t_low))
+                        or (el_desc and (t_low in el_desc or el_desc in t_low))
+                    ):
+                        break
                 info = _format_compact_element(el, orig_w, orig_h)
                 return "matched", el, ([info] if info else [])
 
@@ -874,6 +948,17 @@ class TapAgent:
         clean_target = (target or "").strip()
         clean_app = (app or "").strip()
         clean_setting = (setting or "").strip()
+        if cancel_token is not None and bool(getattr(cancel_token, "is_cancelled", False)):
+            return (
+                StructuredCallback(
+                    status="cancelled",
+                    agent="fast_reflex",
+                    intent=clean_target or clean_app or clean_setting or "点击目标",
+                    summary="点击操作已取消。",
+                    elapsed_ms=0.0,
+                ),
+                None,
+            )
 
         # 1) Direct app / Android settings launch (0 LLM calls, ~0.3s)
         if clean_app or clean_setting:
@@ -899,6 +984,17 @@ class TapAgent:
                         summary=f"打开 {clean_app or clean_setting} 触发了安全确认。",
                         need_confirm=True,
                         confirmation=res.get("confirmation"),
+                        elapsed_ms=elapsed_ms,
+                    ),
+                    None,
+                )
+            if res.get("error") == "task_cancelled":
+                return (
+                    StructuredCallback(
+                        status="cancelled",
+                        agent="fast_reflex",
+                        intent=intent_str,
+                        summary="操作已取消。",
                         elapsed_ms=elapsed_ms,
                     ),
                     None,
@@ -929,9 +1025,28 @@ class TapAgent:
 
         intent_str = clean_target or (f"点击#{ref}" if ref is not None else "点击目标")
 
+        # Check outbound send safety BEFORE local resolution OR Helium auto-escalation (H2)
+        if not allow_outbound_submit and (
+            _label_looks_like_outbound_submit(clean_target) or _intent_looks_like_outbound_submit(clean_target)
+        ):
+            return (
+                StructuredCallback(
+                    status="need_user_input",
+                    agent="fast_reflex",
+                    intent=intent_str,
+                    summary=f"检测到即将点击「{clean_target}」，但您刚才未明确要求发送/发布，已暂缓执行。",
+                    current_view=self.memory.current_screen.short_label(),
+                    suggestion="请先向用户确认是否真的要发布/发送。",
+                    need_user_input=True,
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                ),
+                None,
+            )
+
         # 2) Inspect current UI tree (fresh capture if cache stale/missing)
         meta = self.phone.get_cached_screen_meta()
         stale = (self.memory.current_screen.updated_mono <= 0.0) or ((time.monotonic() - self.memory.current_screen.updated_mono) > 4.0)
+        refreshed_locally = False
         if (not meta or not meta.get("elements") or stale) and hasattr(self.phone, "capture_vision_frame_sync"):
             try:
                 raw_pre = self.phone.capture_vision_frame_sync(
@@ -948,6 +1063,7 @@ class TapAgent:
             if isinstance(raw_pre, dict):
                 self.memory.update_screen_from_raw(raw_pre)
                 meta = self.phone.get_cached_screen_meta() or raw_pre
+                refreshed_locally = True
 
         els = (meta or {}).get("elements") or ()
         orig_w = int((meta or {}).get("orig_width") or (meta or {}).get("width") or 0)
@@ -955,27 +1071,39 @@ class TapAgent:
         ui_epoch = (meta or {}).get("ui_epoch")
         redacted = bool((meta or {}).get("privacy_redacted"))
 
-        # Check outbound send safety before executing a quick tap on "发布"/"发送"
-        if not allow_outbound_submit and _label_looks_like_outbound_submit(clean_target):
-            return (
-                StructuredCallback(
-                    status="need_user_input",
-                    agent="fast_reflex",
-                    intent=intent_str,
-                    summary=f"检测到即将点击「{clean_target}」，但您刚才未明确要求发送/发布，已暂缓执行。",
-                    current_view=self.memory.current_screen.short_label(),
-                    suggestion="请先向用户确认是否真的要发布/发送。",
-                    need_user_input=True,
-                    elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
-                ),
-                None,
-            )
-
         status, matched_el, cands = (
             ("not_found", None, [])
             if redacted
             else resolve_local_tap_candidate(els, orig_w, orig_h, target=clean_target, ref=ref)
         )
+
+        # Refresh once locally on cached miss before escalating to Helium (M1)
+        if status == "not_found" and not refreshed_locally and not redacted and hasattr(self.phone, "capture_vision_frame_sync"):
+            try:
+                raw_pre2 = self.phone.capture_vision_frame_sync(
+                    max_width=vision_max_width,
+                    max_inline_bytes=vision_max_bytes,
+                    fast_screenshot_only=False,
+                    force_refresh=True,
+                    cancel_token=cancel_token,
+                )
+            except Exception as exc:
+                if is_task_cancelled_exception(exc):
+                    raise
+                raw_pre2 = None
+            if isinstance(raw_pre2, dict):
+                self.memory.update_screen_from_raw(raw_pre2)
+                meta = self.phone.get_cached_screen_meta() or raw_pre2
+                els = (meta or {}).get("elements") or ()
+                orig_w = int((meta or {}).get("orig_width") or (meta or {}).get("width") or 0)
+                orig_h = int((meta or {}).get("orig_height") or (meta or {}).get("height") or 0)
+                ui_epoch = (meta or {}).get("ui_epoch")
+                redacted = bool((meta or {}).get("privacy_redacted"))
+                status, matched_el, cands = (
+                    ("not_found", None, [])
+                    if redacted
+                    else resolve_local_tap_candidate(els, orig_w, orig_h, target=clean_target, ref=ref)
+                )
 
         # Even when matched by ref, double-check matched element's visible label for outbound submit safety
         if status == "matched" and matched_el is not None and not allow_outbound_submit:
@@ -1031,6 +1159,18 @@ class TapAgent:
                     None,
                 )
 
+            if res.get("error") == "task_cancelled":
+                return (
+                    StructuredCallback(
+                        status="cancelled",
+                        agent="fast_reflex",
+                        intent=intent_str,
+                        summary="点击操作已取消。",
+                        elapsed_ms=elapsed_ms,
+                    ),
+                    None,
+                )
+
             if res.get("ok"):
                 view = self.memory.update_screen_from_raw(raw_frame) if raw_frame is not None else self.memory.update_screen_from_summary(res.get("post_screen"))
                 changed = res.get("screen_changed")
@@ -1068,6 +1208,7 @@ class TapAgent:
                 action=action_kind,
                 intent=f"{intent_str}{hint}",
                 verify=True,
+                allow_outbound_submit=allow_outbound_submit,
                 cancel_token=cancel_token,
                 vision_max_width=vision_max_width,
                 vision_max_bytes=vision_max_bytes,
@@ -1139,6 +1280,7 @@ class TapAgent:
         submit: bool = False,
         clear_first: bool = False,
         verify: bool = True,
+        allow_outbound_submit: bool = True,
         cancel_token: Any | None = None,
         vision_max_width: int = 480,
         vision_max_bytes: int = 65536,
@@ -1147,8 +1289,38 @@ class TapAgent:
         t0 = time.perf_counter()
         act = (action or "tap").strip().lower()
         clean_intent = (intent or act).strip()
+        if cancel_token is not None and bool(getattr(cancel_token, "is_cancelled", False)):
+            return (
+                StructuredCallback(
+                    status="cancelled",
+                    agent="tap_agent",
+                    intent=clean_intent,
+                    summary="操作已取消。",
+                    elapsed_ms=0.0,
+                ),
+                None,
+            )
 
-        # Fast 0-LLM keyboard dismissal
+        # Outbound publish/send protection across ALL phone_interact actions (H2)
+        if not allow_outbound_submit and (
+            (act in ("type_and_send", "type", "input") and bool(submit))
+            or (act in ("tap", "double_tap", "long_press") and _intent_looks_like_outbound_submit(clean_intent))
+        ):
+            return (
+                StructuredCallback(
+                    status="need_user_input",
+                    agent="tap_agent",
+                    intent=clean_intent,
+                    summary=f"操作「{clean_intent}」涉及发送/发布内容，但您刚才未明确要求发送，已暂缓执行。",
+                    current_view=self.memory.current_screen.short_label(),
+                    suggestion="请先向用户确认是否真的要发布或发送。",
+                    need_user_input=True,
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                ),
+                None,
+            )
+
+        # Fast 0-LLM keyboard dismissal (preserving ActionGuard & cancellation semantics, H3)
         if act in ("dismiss_keyboard", "close_keyboard", "hide_keyboard"):
             res = self.phone.execute_direct_tool_sync(
                 "phone_key",
@@ -1162,7 +1334,47 @@ class TapAgent:
             )
             raw_frame = res.pop("_raw_vision_frame", None)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-            view = self.memory.update_screen_from_raw(raw_frame) if raw_frame is not None else self.memory.current_screen
+            if res.get("need_confirm"):
+                return (
+                    StructuredCallback(
+                        status="need_confirm",
+                        agent="tap_agent",
+                        intent=clean_intent,
+                        summary="收起键盘时触发了安全确认，请确认后继续。",
+                        need_confirm=True,
+                        confirmation=res.get("confirmation"),
+                        elapsed_ms=elapsed_ms,
+                    ),
+                    None,
+                )
+            if res.get("error") == "task_cancelled":
+                return (
+                    StructuredCallback(
+                        status="cancelled",
+                        agent="tap_agent",
+                        intent=clean_intent,
+                        summary="收起键盘操作已取消。",
+                        elapsed_ms=elapsed_ms,
+                    ),
+                    None,
+                )
+            if not res.get("ok"):
+                err_msg = str(res.get("message") or res.get("error") or "按键失败")
+                self.memory.record_action(
+                    ActionRecord(agent="tap_agent", intent="收起键盘", status="failed", what_changed=err_msg, elapsed_ms=elapsed_ms)
+                )
+                return (
+                    StructuredCallback(
+                        status="failed",
+                        agent="tap_agent",
+                        intent=clean_intent,
+                        summary=f"收起键盘失败：{err_msg}",
+                        current_view=self.memory.current_screen.short_label(),
+                        elapsed_ms=elapsed_ms,
+                    ),
+                    raw_frame,
+                )
+            view = self.memory.update_screen_from_raw(raw_frame) if raw_frame is not None else self.memory.update_screen_from_summary(res.get("post_screen"))
             closed = not view.ime_visible
             self.memory.record_action(
                 ActionRecord(agent="tap_agent", intent="收起键盘", status="completed" if closed else "failed", elapsed_ms=elapsed_ms)
@@ -1180,13 +1392,18 @@ class TapAgent:
                 raw_frame,
             )
 
+        skip_text_in_goal = False
         # Fast-path verified text input & submit when an editable box is already visible/focused
         if act in ("type_and_send", "type", "input") and text:
             meta = self.phone.get_cached_screen_meta() or {}
+            stale = (self.memory.current_screen.updated_mono <= 0.0) or ((time.monotonic() - self.memory.current_screen.updated_mono) > 3.5)
             els = meta.get("elements") or ()
-            has_editable = bool(meta.get("ime_visible")) or any(
-                bool(getattr(el, "editable", False)) or "edittext" in str(getattr(el, "cls", "") or "").lower()
-                for el in els
+            has_editable = (not stale) and (
+                bool(meta.get("ime_visible"))
+                or any(
+                    bool(getattr(el, "editable", False)) or "edittext" in str(getattr(el, "cls", "") or "").lower()
+                    for el in els
+                )
             )
             if not has_editable and hasattr(self.phone, "capture_vision_frame_sync"):
                 try:
@@ -1239,6 +1456,17 @@ class TapAgent:
                         ),
                         None,
                     )
+                if res.get("error") == "task_cancelled":
+                    return (
+                        StructuredCallback(
+                            status="cancelled",
+                            agent="tap_agent",
+                            intent=clean_intent,
+                            summary="输入操作已取消。",
+                            elapsed_ms=elapsed_ms,
+                        ),
+                        None,
+                    )
                 view = self.memory.update_screen_from_raw(raw_frame) if raw_frame is not None else self.memory.update_screen_from_summary(res.get("post_screen"))
                 if res.get("ok") and (not submit or res.get("submitted") is True):
                     msg = f"已输入「{text[:24]}」并确认发送成功。" if submit else f"已输入「{text[:24]}」。"
@@ -1258,9 +1486,43 @@ class TapAgent:
                         ),
                         raw_frame,
                     )
-                # Typed cleanly, but submit=True still needs Send button tapped -> escalate ONLY send step to Helium!
-                if res.get("typed") and submit and res.get("submitted") is False and self.slow_brain is not None:
-                    clean_intent = f"文字「{text}」已经输入到输入框中，绝不可重复输入！请找到发送/发布按钮点击并确认发出。"
+                # H3: Never re-type or escalate blindly when typed=True and submitted=None (e.g. FLAG_SECURE/unverified)
+                if res.get("typed") and submit and res.get("submitted") is None:
+                    msg = f"文字「{text[:24]}」已输入，但当前页面受隐私保护或未抓到后续画面，暂无法确认是否已发送，请查看手机确认。"
+                    self.memory.record_action(
+                        ActionRecord(agent="tap_agent", intent=clean_intent, status="need_user_input", what_changed=msg, elapsed_ms=elapsed_ms)
+                    )
+                    return (
+                        StructuredCallback(
+                            status="need_user_input",
+                            agent="tap_agent",
+                            intent=clean_intent,
+                            summary=msg,
+                            current_view=view.short_label(),
+                            suggestion="切勿重复输入文字，可询问用户是否已看到发送成功。",
+                            need_user_input=True,
+                            elapsed_ms=elapsed_ms,
+                            extra={"typed": True, "submitted": None, "submit_verified": False},
+                        ),
+                        raw_frame,
+                    )
+                if res.get("typed") and submit and res.get("submitted") is False:
+                    if self.slow_brain is not None and hasattr(self.slow_brain, "run_task_sync"):
+                        clean_intent = f"文字「{text}」已经输入到输入框中，绝不可重复输入！请找到发送/发布按钮点击并确认发出。"
+                        skip_text_in_goal = True
+                    else:
+                        return (
+                            StructuredCallback(
+                                status="failed",
+                                agent="tap_agent",
+                                intent=clean_intent,
+                                summary="文字已输入但未能确认发送按钮，请不要重复输入。",
+                                current_view=view.short_label(),
+                                elapsed_ms=elapsed_ms,
+                                extra={"typed": True, "submitted": False},
+                            ),
+                            raw_frame,
+                        )
                 elif not res.get("ok") and self.slow_brain is None:
                     return (
                         StructuredCallback(
@@ -1288,7 +1550,7 @@ class TapAgent:
             )
 
         ctx = self.memory.build_execution_context_text()
-        extra_text = f"\n需要输入的文字：{text}（submit={submit}）" if (text and "绝不可重复输入" not in clean_intent) else ""
+        extra_text = f"\n需要输入的文字：{text}（submit={submit}）" if (text and not skip_text_in_goal) else ""
         verify_note = "操作完成后务必通过 observe_after='diff' 核验结果。" if verify else ""
         goal = f"动作类型：{act}\n精准目标：{clean_intent}{extra_text}\n{verify_note}"
         res = self.slow_brain.run_task_sync(
