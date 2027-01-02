@@ -763,13 +763,17 @@ class BluetoothAudioManager:
             if dev.source_id is not None:
                 await self._run(["wpctl", "set-default", str(dev.source_id)], 3.0)
 
-        if self.mic_volume is not None and dev.source_id is not None:
-            await self._run(["wpctl", "set-mute", str(dev.source_id), "0"], 3.0)
-            await self._run(["wpctl", "set-volume", str(dev.source_id), f"{self.mic_volume:.2f}"], 3.0)
+        await self._apply_mic_volume(dev)
 
         self._last_device = dev
         self._remember_device_identity(dev)
         return dev
+
+    async def _apply_mic_volume(self, dev: BluetoothAudioDevice) -> None:
+        """Apply calibrated PipeWire BT HFP mic gain (`wpctl set-mute 0` + `set-volume`) when configured."""
+        if self.mic_volume is not None and dev.source_id is not None:
+            await self._run(["wpctl", "set-mute", str(dev.source_id), "0"], 3.0)
+            await self._run(["wpctl", "set-volume", str(dev.source_id), f"{self.mic_volume:.2f}"], 3.0)
 
     async def probe_raw_source_is_zero(self, source_name: str, *, duration_sec: float = 0.50) -> bool | None:
         """Non-disruptively sample a raw PipeWire source (`bluez_input.*`) to distinguish dead eSCO from AEC dither.
@@ -1002,6 +1006,7 @@ class BluetoothAudioManager:
                     )
                     if state["disconnected_notified"] or node_identity_changed:
                         state["disconnected_notified"] = False
+                        await self._apply_mic_volume(cur)
                         await on_reconnected(cur)
                     return True
             else:

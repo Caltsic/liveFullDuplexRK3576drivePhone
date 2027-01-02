@@ -806,3 +806,206 @@ def test_stage1_audit_regressions_h1_to_l2() -> None:
 
     asyncio.run(_run_async_regressions())
 
+
+def test_stage2_audit_regressions_m1_m2_l1() -> None:
+    """Regression coverage for Stage-2 Reviewer 2 findings M1 (A/B + send_text), M2 (fast-path reconnect vol), L1."""
+    import json
+    from unittest import mock
+
+    async def _run() -> None:
+        # M2: Fast-path BT HFP reconnect with new source_id MUST re-apply wpctl mic_volume!
+        cmds: list[list[str]] = []
+        cur_src_id = [118]
+
+        async def _runner(argv: Any, timeout: float) -> tuple[int, str, str]:
+            cmds.append(list(argv))
+            if argv[0] == "pw-dump":
+                payload = [
+                    {
+                        "id": 104,
+                        "type": "PipeWire:Interface:Device",
+                        "info": {
+                            "props": {
+                                "device.name": "bluez_card.20_AF_1B_4D_42_DC",
+                                "device.description": "Arctis Nova 3P Wireless",
+                                "api.bluez5.address": "20:AF:1B:4D_42:DC".replace("_", ":"),
+                            },
+                            "params": {
+                                "Profile": [{"index": 261, "name": "headset-head-unit-msbc"}],
+                                "EnumProfile": [{"index": 261, "name": "headset-head-unit-msbc"}],
+                            },
+                        },
+                    },
+                    {
+                        "id": 106,
+                        "type": "PipeWire:Interface:Node",
+                        "info": {
+                            "props": {
+                                "media.class": "Audio/Sink",
+                                "node.name": "bluez_output.20_AF_1B_4D_42_DC.1",
+                                "device.id": 104,
+                                "api.bluez5.codec": "msbc",
+                            }
+                        },
+                    },
+                    {
+                        "id": cur_src_id[0],
+                        "type": "PipeWire:Interface:Node",
+                        "info": {
+                            "props": {
+                                "media.class": "Audio/Source",
+                                "node.name": "bluez_input.20_AF_1B_4D_42_DC.0",
+                                "device.id": 104,
+                                "api.bluez5.codec": "msbc",
+                            }
+                        },
+                    },
+                ]
+                return 0, json.dumps(payload), ""
+            return 0, "", ""
+
+        mgr = BluetoothAudioManager(
+            target_mac="20:AF:1B:4D:42:DC",
+            mic_volume=0.60,
+            use_event_monitor=False,
+            cmd_runner=_runner,
+        )
+        dev1 = await mgr.ensure_hfp_duplex(set_default=True, reconnect_if_missing=False)
+        assert dev1 is not None and dev1.source_id == 118
+        cmds.clear()
+
+        # Simulate fast-path HFP reconnect where PipeWire recreates bluez_input with new source_id=142
+        cur_src_id[0] = 142
+        reconn_ids: list[int | None] = []
+
+        async def _on_reconn(d: BluetoothAudioDevice) -> None:
+            reconn_ids.append(d.source_id)
+
+        state: dict[str, Any] = {"disconnected_notified": False, "failed_upgrade_target": None}
+        tracked: set[int] = set()
+        ok_mon = await mgr._monitor_check_once(
+            state=state,
+            tracked_ids=tracked,
+            on_reconnected=_on_reconn,
+            on_disconnected=None,
+            on_error=None,
+        )
+        assert ok_mon is True and reconn_ids == [142]
+        assert ["wpctl", "set-mute", "142", "0"] in cmds
+        assert ["wpctl", "set-volume", "142", "0.60"] in cmds
+
+        # M1-A, M1-B, and send_text slow-correction guardrail tests
+        class _Tr:
+            def __init__(self) -> None:
+                self.is_connected = True
+                self.non_blocking_supported = True
+                self.sent_turns: list[str] = []
+
+            async def send_text_turn(self, text: str, *, role: str = "user", end_of_turn: bool = True) -> None:
+                self.sent_turns.append(text)
+
+            async def send_tool_responses(self, responses: list[dict[str, Any]]) -> None:
+                pass
+
+            async def close(self) -> None:
+                self.is_connected = False
+
+        cfg = AppConfig(
+            live=LiveConfig(token="fake"),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="null"),
+            vision=VisionConfig(enabled=False),
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        tr = _Tr()
+        orch = DualBrainOrchestrator(
+            cfg,
+            audio_io=NullAudioIO(),
+            phone_bridge=PhoneBridge(controller=_FakeCtrl(), fastpath=_NoopFastPath()),
+        )
+        orch._transport = tr
+        blocker = asyncio.Event()
+        bg_task = asyncio.create_task(blocker.wait())
+        orch._slow_bg_task = bg_task
+        orch._active_slow_goal = "查长沙和湘潭天气"
+        orch._active_slow_task_id = "t_m1_a"
+        try:
+            # M1-A: output_transcript interleaved BEFORE trailing correction ASR fragment
+            await orch._handle_voice_event(
+                tr, VoiceEvent(kind="input_transcript", text="不是湘潭，是西安", detail={"finished": False})  # type: ignore[arg-type]
+            )
+            await orch._handle_voice_event(
+                tr, VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x00" * 480)  # type: ignore[arg-type]
+            )
+            await orch._handle_voice_event(
+                tr, VoiceEvent(kind="output_transcript", text="好的，我这就帮你")  # type: ignore[arg-type]
+            )
+            await orch._handle_voice_event(
+                tr, VoiceEvent(kind="input_transcript", text="，不要查湘潭", detail={"finished": True})  # type: ignore[arg-type]
+            )
+            await orch._handle_voice_event(tr, VoiceEvent(kind="turn_complete"))  # type: ignore[arg-type]
+            assert orch.metrics["slow_correction_nudges"] == 1
+            assert "是西安" in tr.sent_turns[-1] and "不要查湘潭" in tr.sent_turns[-1]
+            assert orch._pending_slow_correction_text == ""
+
+            # M1-B (1): Fresh-turn audio onset beats input_transcript right after user spoke!
+            orch._active_slow_task_id = "t_m1_b"
+            orch._last_user_speech_mono = time.monotonic() - 0.2
+            await orch._handle_voice_event(
+                tr, VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x00" * 480)  # type: ignore[arg-type]
+            )
+            await orch._handle_voice_event(
+                tr, VoiceEvent(kind="input_transcript", text="不是湘潭，改查西安", detail={"finished": True})  # type: ignore[arg-type]
+            )
+            await orch._handle_voice_event(tr, VoiceEvent(kind="turn_complete"))  # type: ignore[arg-type]
+            assert orch.metrics["slow_correction_nudges"] == 2
+            assert orch._pending_slow_correction_text == ""
+
+            # M1-B (2): send_text() correction while slow brain is running MUST also arm guardrail!
+            orch._active_slow_task_id = "t_m1_txt"
+            await orch.send_text("不对，改查成都的天气")
+            await orch._handle_voice_event(
+                tr, VoiceEvent(kind="output_transcript", text="收到马上改查成都")  # type: ignore[arg-type]
+            )
+            await orch._handle_voice_event(tr, VoiceEvent(kind="turn_complete"))  # type: ignore[arg-type]
+            assert orch.metrics["slow_correction_nudges"] == 3
+            assert "成都" in tr.sent_turns[-1]
+        finally:
+            blocker.set()
+            await asyncio.gather(bg_task, *list(orch._direct_tool_tasks), return_exceptions=True)
+
+        # L1: First audio_mic_clipping alert fires even when monotonic uptime < 15s (e.g. 5.0s after boot)!
+        class _ClipAudio(NullAudioIO):
+            @property
+            def is_live_stream(self) -> bool:
+                return True
+
+            async def capture_frames(self):
+                chunk = struct.pack("<640h", *([32767, -32768] * 320))
+                for _ in range(2):
+                    yield chunk
+
+        class _ClipTr:
+            def __init__(self) -> None:
+                self.is_connected = True
+                self.sent = 0
+
+            async def send_audio_pcm16(self, pcm: bytes) -> None:
+                self.sent += len(pcm)
+                if self.sent >= 2560:
+                    self.is_connected = False
+
+        orch_l1 = DualBrainOrchestrator(
+            cfg,
+            audio_io=_ClipAudio(),
+            phone_bridge=PhoneBridge(controller=_FakeCtrl(), fastpath=_NoopFastPath()),
+        )
+        tr_l1 = _ClipTr()
+        orch_l1._transport = tr_l1
+        with mock.patch("tspi_live.orchestrator.time.monotonic", return_value=5.0):
+            await orch_l1._capture_loop(tr_l1)  # type: ignore[arg-type]
+        assert orch_l1.metrics["mic_clipping_alerts"] == 1
+
+    asyncio.run(_run())
+
+

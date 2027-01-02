@@ -467,6 +467,8 @@ class DualBrainOrchestrator:
         self._last_tool_call_mono: float = 0.0
         self._nudged_slow_correction_keys: set[tuple[str, str]] = set()
         self._last_audio_chunk_mono: float = 0.0
+        self._model_turn_audio_start_mono: float = 0.0
+        self._last_user_speech_mono: float = 0.0
         self._direct_tool_lock = asyncio.Lock()
         self._direct_tool_tasks: set[asyncio.Task[None]] = set()
         self._direct_preempt_before_seq: int = 0
@@ -693,6 +695,8 @@ class DualBrainOrchestrator:
                             self._turn_sent_mono = None
                             self._turn_saw_audio = False
                             self._last_audio_chunk_mono = 0.0
+                            self._model_turn_audio_start_mono = 0.0
+                            self._last_user_speech_mono = 0.0
                             self._last_tool_call_mono = 0.0
                             self._active_slow_goal = ""
                             self._active_slow_task_id = ""
@@ -969,6 +973,7 @@ class DualBrainOrchestrator:
         self._last_genuine_user_mono = now_txt
         self._pending_user_turn_frags.clear()
         self.working_memory.record_turn("user", text, suspected_echo=False, now_mono=now_txt)
+        self._arm_slow_correction_if_needed(self.working_memory.last_genuine_user_text or text, now_mono=now_txt)
         self.vision.notify_user_speech()
         self._turn_sent_mono = time.perf_counter()
         self._turn_saw_audio = False
@@ -1224,7 +1229,9 @@ class DualBrainOrchestrator:
                                 else:
                                     clip_window_count += clips
                                     clip_window_peak = max(clip_window_peak, peak)
-                                if clip_window_count >= 15 and (now_clip - last_clip_alert_mono) >= 15.0:
+                                if clip_window_count >= 15 and (
+                                    last_clip_alert_mono <= 0.0 or (now_clip - last_clip_alert_mono) >= 15.0
+                                ):
                                     last_clip_alert_mono = now_clip
                                     self.metrics["mic_clipping_alerts"] += 1
                                     bt_dev_c = self._is_capture_backed_by_bt_hfp()
@@ -1246,6 +1253,7 @@ class DualBrainOrchestrator:
                             if rms >= self._speech_rms_threshold:
                                 self._touch_activity()
                                 if not self._model_speaking:
+                                    self._last_user_speech_mono = time.monotonic()
                                     self.vision.notify_user_speech()
                             await transport.send_audio_pcm16(frame)
                             self.metrics["audio_bytes_sent"] += len(frame)
@@ -1489,6 +1497,7 @@ class DualBrainOrchestrator:
             dropped = await self.audio.flush_playback()
             self._turn_saw_audio = False
             self._last_audio_chunk_mono = 0.0
+            self._model_turn_audio_start_mono = 0.0
             self._model_speaking = False
             if self._pending_slow_correction_wait_new_turn:
                 self._pending_slow_correction_wait_new_turn = False
@@ -1547,24 +1556,8 @@ class DualBrainOrchestrator:
                     self._pending_user_turn_frags.clear()
                     self.working_memory.record_turn("user", buffered, suspected_echo=False, now_mono=now_tr)
                     committed_user_text = self.working_memory.last_genuine_user_text or buffered
-                if committed_user_text and self._is_slow_brain_running():
-                    sig_corr = detect_user_signals(committed_user_text)
-                    if sig_corr.get("correction") or _SLOW_GOAL_CHANGE_RE.search(committed_user_text):
-                        prev_corr = self._pending_slow_correction_text
-                        extending_active_reply = (
-                            bool(prev_corr)
-                            and not self._pending_slow_correction_wait_new_turn
-                            and self._saw_assistant_reply_after_correction
-                            and (
-                                committed_user_text.startswith(prev_corr[:24])
-                                or prev_corr.startswith(committed_user_text[:24])
-                            )
-                        )
-                        self._pending_slow_correction_text = committed_user_text[:160]
-                        if not extending_active_reply:
-                            self._pending_slow_correction_action_seq = self._action_tool_call_seq
-                            self._pending_slow_correction_wait_new_turn = bool(self._model_speaking)
-                            self._saw_assistant_reply_after_correction = False
+                if committed_user_text:
+                    self._arm_slow_correction_if_needed(committed_user_text, now_mono=now_tr)
                 self.vision.notify_user_speech()
             self._user_speaking_until = 0.0 if finished else (now_tr + 1.5)
             await self._emit_ui(
@@ -1603,6 +1596,7 @@ class DualBrainOrchestrator:
                 self._saw_assistant_reply_after_correction = True
             if not self._turn_saw_audio:
                 self._turn_saw_audio = True
+                self._model_turn_audio_start_mono = now_aud
                 if self._turn_sent_mono is not None:
                     self.metrics["first_audio_ms"] = round((time.perf_counter() - self._turn_sent_mono) * 1000.0, 2)
                 if self._state != AssistantState.SPEAKING:
@@ -1660,6 +1654,7 @@ class DualBrainOrchestrator:
             self._set_vision_speaking(False)
             self._turn_saw_audio = False
             self._last_audio_chunk_mono = 0.0
+            self._model_turn_audio_start_mono = 0.0
             was_waiting_old_turn = self._pending_slow_correction_wait_new_turn
             if was_waiting_old_turn:
                 self._pending_slow_correction_wait_new_turn = False
@@ -1757,6 +1752,45 @@ class DualBrainOrchestrator:
         self._pending_slow_correction_action_seq = 0
         self._pending_slow_correction_wait_new_turn = False
         self._saw_assistant_reply_after_correction = False
+
+    def _arm_slow_correction_if_needed(self, text: str, *, now_mono: float) -> None:
+        """Arm/update pending slow-task goal correction across voice ASR streaming and `send_text` (H3/M1)."""
+        clean = " ".join((text or "").split()).strip()
+        if not clean or not self._is_slow_brain_running():
+            return
+        sig_corr = detect_user_signals(clean)
+        if not (sig_corr.get("correction") or _SLOW_GOAL_CHANGE_RE.search(clean)):
+            return
+        prev_corr = self._pending_slow_correction_text
+        # M1-A: If this assistant turn is ALREADY replying to an armed correction, never demote back to
+        # `wait_new_turn=True` when interleaved `output_transcript` broke same-role turn merging!
+        if (
+            prev_corr
+            and not self._pending_slow_correction_wait_new_turn
+            and self._saw_assistant_reply_after_correction
+        ):
+            if clean.startswith(prev_corr[:24]):
+                self._pending_slow_correction_text = clean[:160]
+            elif clean not in prev_corr:
+                self._pending_slow_correction_text = f"{prev_corr} {clean}"[:160]
+            return
+        # M1-B: If server `audio` onset beat `input_transcript` on a fresh turn right after user spoke,
+        # treat this turn as the active reply rather than an older unrelated turn!
+        fresh_reply_beat_asr = (
+            self._model_speaking
+            and self._model_turn_audio_start_mono > 0.0
+            and self._last_user_speech_mono > 0.0
+            and self._model_turn_audio_start_mono >= self._last_user_speech_mono
+            and (now_mono - self._model_turn_audio_start_mono) <= 1.5
+        )
+        self._pending_slow_correction_text = clean[:160]
+        self._pending_slow_correction_action_seq = self._action_tool_call_seq
+        if fresh_reply_beat_asr:
+            self._pending_slow_correction_wait_new_turn = False
+            self._saw_assistant_reply_after_correction = True
+        else:
+            self._pending_slow_correction_wait_new_turn = bool(self._model_speaking)
+            self._saw_assistant_reply_after_correction = False
 
     async def _handle_tool_calls(self, transport: VoiceTransport, calls: tuple[ToolCallItem, ...]) -> None:
         # Only instant control calls (`end_voice_session`, `phone_interrupt`, `deny`) stay inline
@@ -2978,6 +3012,7 @@ class DualBrainOrchestrator:
                     self._set_vision_speaking(False)
                     self._turn_saw_audio = False
                     self._last_audio_chunk_mono = 0.0
+                    self._model_turn_audio_start_mono = 0.0
 
                     if self._state in (AssistantState.SPEAKING, AssistantState.THINKING):
                         next_state = (
@@ -3331,6 +3366,8 @@ class DualBrainOrchestrator:
             self._model_speaking = False
             self._turn_saw_audio = False
             self._last_audio_chunk_mono = 0.0
+            self._model_turn_audio_start_mono = 0.0
+            self._last_user_speech_mono = 0.0
             self._last_tool_call_mono = 0.0
             self._set_vision_speaking(False)
             self._active_slow_goal = ""
