@@ -766,6 +766,40 @@ def test_stage1_audit_regressions_h1_to_l2() -> None:
             await orch._handle_tool_calls(tr, (ToolCallItem(call_id="m3_1", name="phone_look_screen", args={}),))  # type: ignore[arg-type]
             await orch._handle_voice_event(tr, VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x00" * 480))  # type: ignore[arg-type]
             assert orch.metrics["playback_wan_stalls"] == 0
+
+            # R2-M1 (1): Streaming ASR wire overlap: input_transcript(finished=False) -> audio onset ->
+            #            trailing input_transcript(finished=True) -> output_transcript -> turn_complete -> MUST nudge!
+            orch._clear_pending_slow_correction()
+            orch._model_speaking = False
+            orch._turn_saw_audio = False
+            orch._active_slow_task_id = "t_wire"
+            await orch._handle_voice_event(
+                tr, VoiceEvent(kind="input_transcript", text="不是湘潭，是西安", detail={"finished": False})  # type: ignore[arg-type]
+            )
+            await orch._handle_voice_event(
+                tr, VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x00" * 480)  # type: ignore[arg-type]
+            )
+            assert orch._model_speaking is True and orch._saw_assistant_reply_after_correction is True
+            await orch._handle_voice_event(
+                tr, VoiceEvent(kind="input_transcript", text="明天天气", detail={"finished": True})  # type: ignore[arg-type]
+            )
+            assert orch._pending_slow_correction_wait_new_turn is False
+            assert orch._saw_assistant_reply_after_correction is True
+            await orch._handle_voice_event(
+                tr, VoiceEvent(kind="output_transcript", text="好的我这就帮你查长沙和西安明天的天气")  # type: ignore[arg-type]
+            )
+            await orch._handle_voice_event(tr, VoiceEvent(kind="turn_complete"))  # type: ignore[arg-type]
+            assert orch.metrics["slow_correction_nudges"] == 2
+
+            # R2-M1 (2): interrupt_all clears stale wait_new_turn & saw_assistant_reply flags completely!
+            orch._pending_slow_correction_text = "改查杭州"
+            orch._pending_slow_correction_wait_new_turn = True
+            orch._saw_assistant_reply_after_correction = True
+            await orch.interrupt_all(reason="test_clear")
+            assert orch._pending_slow_correction_text == ""
+            assert orch._pending_slow_correction_wait_new_turn is False
+            assert orch._saw_assistant_reply_after_correction is False
+            assert orch._pending_slow_correction_action_seq == 0
         finally:
             blocker.set()
             await asyncio.gather(bg_task, *list(orch._direct_tool_tasks), return_exceptions=True)

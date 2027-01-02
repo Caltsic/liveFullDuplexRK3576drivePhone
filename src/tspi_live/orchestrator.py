@@ -462,7 +462,6 @@ class DualBrainOrchestrator:
         self._pending_slow_correction_text: str = ""
         self._pending_slow_correction_action_seq: int = 0
         self._pending_slow_correction_wait_new_turn: bool = False
-        self._pending_slow_correction_finalized: bool = False
         self._saw_assistant_reply_after_correction: bool = False
         self._action_tool_call_seq: int = 0
         self._last_tool_call_mono: float = 0.0
@@ -697,11 +696,7 @@ class DualBrainOrchestrator:
                             self._last_tool_call_mono = 0.0
                             self._active_slow_goal = ""
                             self._active_slow_task_id = ""
-                            self._pending_slow_correction_text = ""
-                            self._pending_slow_correction_action_seq = 0
-                            self._pending_slow_correction_wait_new_turn = False
-                            self._pending_slow_correction_finalized = False
-                            self._saw_assistant_reply_after_correction = False
+                            self._clear_pending_slow_correction()
                             self._action_tool_call_seq = 0
                             self._nudged_slow_correction_keys.clear()
                             self._resumption_handle = None
@@ -1555,13 +1550,21 @@ class DualBrainOrchestrator:
                 if committed_user_text and self._is_slow_brain_running():
                     sig_corr = detect_user_signals(committed_user_text)
                     if sig_corr.get("correction") or _SLOW_GOAL_CHANGE_RE.search(committed_user_text):
+                        prev_corr = self._pending_slow_correction_text
+                        extending_active_reply = (
+                            bool(prev_corr)
+                            and not self._pending_slow_correction_wait_new_turn
+                            and self._saw_assistant_reply_after_correction
+                            and (
+                                committed_user_text.startswith(prev_corr[:24])
+                                or prev_corr.startswith(committed_user_text[:24])
+                            )
+                        )
                         self._pending_slow_correction_text = committed_user_text[:160]
-                        self._pending_slow_correction_action_seq = self._action_tool_call_seq
-                        self._pending_slow_correction_finalized = bool(finished)
-                        self._pending_slow_correction_wait_new_turn = bool(self._model_speaking)
-                        self._saw_assistant_reply_after_correction = False
-                elif finished and self._pending_slow_correction_text:
-                    self._pending_slow_correction_finalized = True
+                        if not extending_active_reply:
+                            self._pending_slow_correction_action_seq = self._action_tool_call_seq
+                            self._pending_slow_correction_wait_new_turn = bool(self._model_speaking)
+                            self._saw_assistant_reply_after_correction = False
                 self.vision.notify_user_speech()
             self._user_speaking_until = 0.0 if finished else (now_tr + 1.5)
             await self._emit_ui(
@@ -1693,10 +1696,7 @@ class DualBrainOrchestrator:
                 and self._action_tool_call_seq == self._pending_slow_correction_action_seq
             ):
                 corr_txt = self._pending_slow_correction_text
-                self._pending_slow_correction_text = ""
-                self._pending_slow_correction_action_seq = 0
-                self._pending_slow_correction_finalized = False
-                self._saw_assistant_reply_after_correction = False
+                self._clear_pending_slow_correction()
                 dedup_key = (self._active_slow_task_id, _normalize_transcript_for_echo(corr_txt)[:48])
                 if dedup_key not in self._nudged_slow_correction_keys:
                     self._nudged_slow_correction_keys.add(dedup_key)
@@ -1752,6 +1752,12 @@ class DualBrainOrchestrator:
     def _is_slow_brain_running(self) -> bool:
         return self._slow_bg_task is not None and not self._slow_bg_task.done()
 
+    def _clear_pending_slow_correction(self) -> None:
+        self._pending_slow_correction_text = ""
+        self._pending_slow_correction_action_seq = 0
+        self._pending_slow_correction_wait_new_turn = False
+        self._saw_assistant_reply_after_correction = False
+
     async def _handle_tool_calls(self, transport: VoiceTransport, calls: tuple[ToolCallItem, ...]) -> None:
         # Only instant control calls (`end_voice_session`, `phone_interrupt`, `deny`) stay inline
         # on `_recv_loop`. Direct hand-eye primitives, non-interrupt quick actions, and approval
@@ -1782,11 +1788,7 @@ class DualBrainOrchestrator:
         ):
             self._action_tool_call_seq += 1
             self._last_tool_call_mono = now_tc
-            self._pending_slow_correction_text = ""
-            self._pending_slow_correction_action_seq = 0
-            self._pending_slow_correction_wait_new_turn = False
-            self._pending_slow_correction_finalized = False
-            self._saw_assistant_reply_after_correction = False
+            self._clear_pending_slow_correction()
 
         def _needs_bg_dispatch(c: ToolCallItem) -> bool:
             if c.name in DIRECT_HAND_EYE_TOOLS or c.name in SPECIALIST_INTENT_TOOLS:
@@ -2169,7 +2171,7 @@ class DualBrainOrchestrator:
             if self._slow_bg_task is task:
                 self._active_slow_goal = ""
                 self._active_slow_task_id = ""
-                self._pending_slow_correction_text = ""
+                self._clear_pending_slow_correction()
 
     async def _preempt_direct_tasks_for_single_lane(self, reason: str, *, timeout_sec: float = 2.0) -> None:
         """Signal `cancel_token` and await active worker unwinding when called outside `_direct_tool_lock`.
@@ -2659,7 +2661,7 @@ class DualBrainOrchestrator:
         self._slow_bg_call_id = call_id
         self._active_slow_goal = goal
         self._active_slow_task_id = tok.task_id
-        self._pending_slow_correction_text = ""
+        self._clear_pending_slow_correction()
         context_text = self.working_memory.build_execution_context_text()
         self._slow_bg_task = asyncio.create_task(
             self._run_slow_brain_bg(goal=goal, complexity=complexity, cancel_token=tok, context_text=context_text),
@@ -2779,7 +2781,7 @@ class DualBrainOrchestrator:
         if not other_slow_running:
             self._active_slow_goal = ""
             self._active_slow_task_id = ""
-            self._pending_slow_correction_text = ""
+            self._clear_pending_slow_correction()
         if self.is_session_active and not self._ending_session:
             if self.phone.pending_confirmation is None:
                 self.vision.resume()
@@ -3035,7 +3037,7 @@ class DualBrainOrchestrator:
             self._slow_bg_task.cancel()
         self._active_slow_goal = ""
         self._active_slow_task_id = ""
-        self._pending_slow_correction_text = ""
+        self._clear_pending_slow_correction()
         self._clear_pending_confirmation()
         if not self._ending_session:
             self.vision.resume()
@@ -3257,7 +3259,7 @@ class DualBrainOrchestrator:
             self._slow_bg_call_id = call_id or self._slow_bg_call_id
             self._active_slow_goal = pending.goal
             self._active_slow_task_id = pending.task_id
-            self._pending_slow_correction_text = ""
+            self._clear_pending_slow_correction()
             self._slow_bg_task = asyncio.create_task(
                 self._run_slow_brain_resume_bg(pending=pending),
                 name=f"tspi-slow-resume-{pending.task_id}",
@@ -3333,11 +3335,7 @@ class DualBrainOrchestrator:
             self._set_vision_speaking(False)
             self._active_slow_goal = ""
             self._active_slow_task_id = ""
-            self._pending_slow_correction_text = ""
-            self._pending_slow_correction_action_seq = 0
-            self._pending_slow_correction_wait_new_turn = False
-            self._pending_slow_correction_finalized = False
-            self._saw_assistant_reply_after_correction = False
+            self._clear_pending_slow_correction()
             self._action_tool_call_seq = 0
             self._nudged_slow_correction_keys.clear()
             self._direct_actions_in_flight = 0
