@@ -488,15 +488,16 @@ class UIBusConfig:
 
 @dataclass(frozen=True)
 class VisionConfig:
-    """Event-driven adaptive Live Vision Stream configuration (0 FPS idle -> 1-2 FPS active)."""
+    """Event-driven adaptive Live Vision Stream configuration (0 FPS default -> crisp on-demand frames)."""
 
     enabled: bool = True
-    max_width: int = 420
-    jpeg_quality: int = 56
-    max_jpeg_bytes: int = 53248
+    max_width: int = 480
+    jpeg_quality: int = 62
+    max_jpeg_bytes: int = 65536
     idle_fps: float = 0.0
-    active_fps: float = 0.8
+    active_fps: float = 0.0
     active_burst_sec: float = 4.0
+    speech_snapshot_min_interval_sec: float = 2.5
     post_action_delay_sec: float = 0.12
     post_swipe_delay_sec: float = 0.42
     post_action_cooldown_sec: float = 1.2
@@ -517,6 +518,7 @@ class VisionConfig:
             "idle_fps": self.idle_fps,
             "active_fps": self.active_fps,
             "active_burst_sec": self.active_burst_sec,
+            "speech_snapshot_min_interval_sec": self.speech_snapshot_min_interval_sec,
             "post_action_delay_sec": self.post_action_delay_sec,
             "post_swipe_delay_sec": self.post_swipe_delay_sec,
             "post_action_cooldown_sec": self.post_action_cooldown_sec,
@@ -568,12 +570,13 @@ class VisionConfig:
 
         return cls(
             enabled=_parse_bool_env(_get("TSPI_VISION_ENABLED", ""), True),
-            max_width=_int("TSPI_VISION_MAX_WIDTH", 420, 240, 1080),
-            jpeg_quality=_int("TSPI_VISION_JPEG_QUALITY", 56, 25, 95),
-            max_jpeg_bytes=_int("TSPI_VISION_MAX_BYTES", 53248, 8192, 262144),
-            active_fps=_float("TSPI_VISION_ACTIVE_FPS", 0.8, 0.2, 4.0),
+            max_width=_int("TSPI_VISION_MAX_WIDTH", 480, 240, 1080),
+            jpeg_quality=_int("TSPI_VISION_JPEG_QUALITY", 62, 25, 95),
+            max_jpeg_bytes=_int("TSPI_VISION_MAX_BYTES", 65536, 8192, 262144),
+            active_fps=_float("TSPI_VISION_ACTIVE_FPS", 0.0, 0.0, 4.0),
             idle_fps=_float("TSPI_VISION_IDLE_FPS", 0.0, 0.0, 1.0),
             active_burst_sec=_float("TSPI_VISION_ACTIVE_BURST_SEC", 4.0, 0.5, 30.0),
+            speech_snapshot_min_interval_sec=_float("TSPI_VISION_SPEECH_SNAPSHOT_SEC", 2.5, 0.5, 30.0),
             post_action_delay_sec=_float("TSPI_VISION_POST_ACTION_DELAY_SEC", 0.12, 0.02, 2.0),
             post_swipe_delay_sec=_float("TSPI_VISION_POST_SWIPE_DELAY_SEC", 0.42, 0.05, 2.5),
             post_action_cooldown_sec=_float("TSPI_VISION_POST_ACTION_COOLDOWN_SEC", 1.2, 0.0, 5.0),

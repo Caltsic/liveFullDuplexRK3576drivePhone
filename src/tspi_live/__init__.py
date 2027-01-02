@@ -39,10 +39,20 @@ from .exceptions import (
     SlowBrainError,
     TransportError,
 )
+from .execution_agents import (
+    ScrollAgent,
+    ScrollCorridor,
+    SwipePlan,
+    TapAgent,
+    detect_scroll_corridor,
+    plan_calibrated_swipe,
+    resolve_local_tap_candidate,
+)
 from .orchestrator import (
     DIRECT_HAND_EYE_TOOLS,
     DualBrainOrchestrator,
     LIVE_VOICE_SYSTEM_INSTRUCTION,
+    SPECIALIST_INTENT_TOOLS,
     build_fast_brain_tool_declarations,
 )
 from .phone_bridge import PhoneBridge, SLOW_BRAIN_TOOL_DECLARATIONS
@@ -64,6 +74,14 @@ from .wakeword import (
     WakeWordDetection,
     WakeWordDetector,
     probe_rk3576_npu,
+)
+from .working_memory import (
+    ActionRecord,
+    ScreenView,
+    ScrollCalibrationState,
+    SessionWorkingMemory,
+    StructuredCallback,
+    detect_user_signals,
 )
 from .ws_client import AsyncWebSocketClient
 
@@ -134,7 +152,21 @@ __all__ = [
     "PhoneScreenStreamer",
     "render_som_and_click_echo",
     "DIRECT_HAND_EYE_TOOLS",
+    "SPECIALIST_INTENT_TOOLS",
     "DualBrainOrchestrator",
     "LIVE_VOICE_SYSTEM_INSTRUCTION",
     "build_fast_brain_tool_declarations",
+    "ScrollAgent",
+    "TapAgent",
+    "ScrollCorridor",
+    "SwipePlan",
+    "detect_scroll_corridor",
+    "plan_calibrated_swipe",
+    "resolve_local_tap_candidate",
+    "ActionRecord",
+    "ScreenView",
+    "ScrollCalibrationState",
+    "SessionWorkingMemory",
+    "StructuredCallback",
+    "detect_user_signals",
 ]

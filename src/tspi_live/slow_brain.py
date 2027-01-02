@@ -36,19 +36,23 @@ from .phone_bridge import (
 )
 
 SLOW_BRAIN_SYSTEM_INSTRUCTION = (
-    "You are the unattended deep-task Android automation specialist running on TaishanPi RK3576. "
+    "You are the unified Android Task Planner & Multi-Step Execution Specialist running on TaishanPi RK3576. "
     "Control the connected physical Android phone strictly through the provided `tspi_phone` v0.3.0 tools.\n"
     "Rules:\n"
-    "1) UI-tree first: call `phone_observe(include_screenshot=false)` by default; only request "
+    "1) Read the injected `[Session Working Memory]` first so you continue seamlessly from what already happened "
+    "without repeating completed steps.\n"
+    "2) UI-tree first: call `phone_observe(include_screenshot=false)` by default; only request "
     "`include_screenshot=true` or `phone_observe_roi` when `ui.sparse == true`, `ui.text_omitted == true`, "
-    "or visual inspection (images/charts/prices) is required.\n"
-    "2) Use high-leverage shortcuts and batch primitives first: `phone_app(action='open_deeplink'|'open_setting'|'launch')`, "
-    "`phone_scroll_find`, `phone_collect_list`, and `phone_plan` (2-3 deterministic steps) instead of slow one-by-one loops.\n"
-    "3) Attach `observe_after='diff'` to mutating actions (`phone_tap`, `phone_swipe`, `phone_input`, `phone_app`) and "
-    "pass `expected_epoch` on `#ref` taps to save turns and reject stale targets.\n"
-    "4) Pass Chinese/Unicode text directly to `phone_input`.\n"
-    "5) Verify goal completion before returning a concise Chinese spoken summary (1-2 sentences, plain speech, no markdown).\n"
-    "6) Never attempt to bypass payment, password, or sensitive-screen confirmations."
+    "or visual inspection (images/icons/prices) is required.\n"
+    "3) Plan efficiently in minimal turns: for 2-3 deterministic steps (e.g. dismiss keyboard -> close drawer -> swipe), "
+    "emit ONE `phone_plan` or use high-leverage primitives (`phone_smart_scroll`, `phone_scroll_find`, "
+    "`phone_collect_list`, `phone_app(action='open_deeplink'|'open_setting'|'launch')`).\n"
+    "4) Use `phone_smart_scroll` (container-aware, damped, zero-inertia) instead of raw `phone_swipe` on lists and "
+    "comment sheets; attach `observe_after='diff'` and `expected_epoch` on `#ref` taps to save turns and reject stale targets.\n"
+    "5) Distinguish comment text from user avatars (`avatar`/`head`/`portrait`). Pass Chinese/Unicode directly to `phone_input`; "
+    "if Enter does not submit a comment, tap the visible Send/发布 button and NEVER re-type text.\n"
+    "6) Verify goal completion before returning a concise Chinese spoken summary (1-2 sentences, plain speech, no markdown).\n"
+    "7) Never attempt to bypass payment, password, or sensitive-screen confirmations."
 )
 
 
@@ -101,6 +105,8 @@ class _PausedSlowTask:
     tool_trace: list[dict[str, Any]]
     started_mono: float
     confirm_token: str
+    system_instruction: str = SLOW_BRAIN_SYSTEM_INSTRUCTION
+    max_steps: int = 12
 
 
 class KeepAliveGeminiHttpClient:
@@ -378,9 +384,15 @@ class HeliumSlowBrain:
         except Exception:
             pass
 
-    def _build_request_body(self, contents: list[dict[str, Any]]) -> dict[str, Any]:
+    def _build_request_body(
+        self,
+        contents: list[dict[str, Any]],
+        *,
+        system_instruction: str | None = None,
+    ) -> dict[str, Any]:
+        sys_txt = (system_instruction or "").strip() or SLOW_BRAIN_SYSTEM_INSTRUCTION
         return {
-            "systemInstruction": {"parts": [{"text": SLOW_BRAIN_SYSTEM_INSTRUCTION}]},
+            "systemInstruction": {"parts": [{"text": sys_txt}]},
             "contents": contents,
             "tools": [{"functionDeclarations": SLOW_BRAIN_TOOL_DECLARATIONS}],
             "generationConfig": {"temperature": self.config.temperature},
@@ -401,11 +413,15 @@ class HeliumSlowBrain:
         resume_start_idx: int = 0,
         resume_parts: list[dict[str, Any]] | None = None,
         resume_confirm_token: str | None = None,
+        system_instruction: str | None = None,
+        max_steps_override: int | None = None,
     ) -> SlowBrainResult:
         t0 = started_mono if started_mono is not None else time.monotonic()
         trace = list(tool_trace or [])
         http_client = self._get_http()
         steps = steps_done
+        eff_sys = (system_instruction or "").strip() or SLOW_BRAIN_SYSTEM_INSTRUCTION
+        eff_max_steps = max(1, int(max_steps_override)) if max_steps_override is not None else self.config.max_steps
 
         def _execute_tool_batch(
             calls: list[dict[str, Any]],
@@ -439,6 +455,7 @@ class HeliumSlowBrain:
                         if use_tok is None:
                             replay_fn_args.pop("_resume_step_index", None)
                             replay_fn_args.pop("_resume_tap_kwargs", None)
+                            replay_fn_args.pop("_resume_swipe_kwargs", None)
                             resume_calls_copy[idx] = {**call, "args": replay_fn_args}
                         if fn_name == "phone_plan":
                             conf_dict = getattr(exc, "confirmation", {}) or {}
@@ -449,6 +466,11 @@ class HeliumSlowBrain:
                             resume_tap_kw = getattr(exc, "_tspi_live_resume_tap_kwargs", None)
                             if isinstance(resume_tap_kw, dict) and resume_tap_kw:
                                 replay_fn_args["_resume_tap_kwargs"] = dict(resume_tap_kw)
+                                resume_calls_copy[idx] = {**call, "args": replay_fn_args}
+                        elif fn_name == "phone_smart_scroll":
+                            resume_swipe_kw = getattr(exc, "_tspi_live_resume_swipe_kwargs", None)
+                            if isinstance(resume_swipe_kw, dict) and resume_swipe_kw:
+                                replay_fn_args["_resume_swipe_kwargs"] = dict(resume_swipe_kw)
                                 resume_calls_copy[idx] = {**call, "args": replay_fn_args}
                         pending = self.phone.register_guard_block(
                             exc,
@@ -470,6 +492,8 @@ class HeliumSlowBrain:
                             tool_trace=trace,
                             started_mono=t0,
                             confirm_token=pending.confirm_token,
+                            system_instruction=eff_sys,
+                            max_steps=eff_max_steps,
                         )
                         with self._paused_lock:
                             self._paused_tasks[pending.confirm_token] = paused
@@ -521,13 +545,13 @@ class HeliumSlowBrain:
                 if paused_res is not None:
                     return paused_res
 
-            while steps < self.config.max_steps:
+            while steps < eff_max_steps:
                 cancel_token.check()
                 steps += 1
                 self._emit_step(task_id, steps, "llm_plan", "running", {"model": model})
                 resp = http_client.post_generate_content(
                     model,
-                    self._build_request_body(contents),
+                    self._build_request_body(contents, system_instruction=eff_sys),
                     cancel_token=cancel_token,
                 )
                 raw_content, calls, visible_text = _extract_model_parts(resp)
@@ -555,7 +579,7 @@ class HeliumSlowBrain:
                 task_id=task_id,
                 goal=goal,
                 model=model,
-                summary=f"任务在 {self.config.max_steps} 步内未完成，已自动停止。",
+                summary=f"任务在 {eff_max_steps} 步内未完成，已自动停止。",
                 steps=steps,
                 elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
                 error="max_steps_exceeded",
@@ -592,6 +616,9 @@ class HeliumSlowBrain:
         *,
         complexity: str = "normal",
         cancel_token: Any | None = None,
+        context_text: str = "",
+        max_steps_override: int | None = None,
+        system_instruction_override: str | None = None,
     ) -> SlowBrainResult:
         """Execute a multi-step phone task synchronously (intended for worker thread via `run_task`)."""
         clean_goal = (goal or "").strip()
@@ -600,7 +627,9 @@ class HeliumSlowBrain:
         model = self.config.model_for_complexity(complexity)
         owned_token = cancel_token is None
         tok = cancel_token if cancel_token is not None else self.phone.tasks.begin_task(f"slow:{clean_goal[:32]}")
-        contents: list[dict[str, Any]] = [{"role": "user", "parts": [{"text": clean_goal}]}]
+        clean_ctx = (context_text or "").strip()
+        user_prompt = f"{clean_ctx}\n\n[Task Goal]\n{clean_goal}" if clean_ctx else clean_goal
+        contents: list[dict[str, Any]] = [{"role": "user", "parts": [{"text": user_prompt}]}]
         try:
             res = self._run_loop_sync(
                 task_id=tok.task_id,
@@ -608,6 +637,8 @@ class HeliumSlowBrain:
                 model=model,
                 contents=contents,
                 cancel_token=tok,
+                system_instruction=system_instruction_override,
+                max_steps_override=max_steps_override,
             )
             if owned_token:
                 self.phone.tasks.finish_task(tok, status=res.status, detail={"steps": res.steps})
@@ -623,12 +654,18 @@ class HeliumSlowBrain:
         *,
         complexity: str = "normal",
         cancel_token: Any | None = None,
+        context_text: str = "",
+        max_steps_override: int | None = None,
+        system_instruction_override: str | None = None,
     ) -> SlowBrainResult:
         return await asyncio.to_thread(
             self.run_task_sync,
             goal,
             complexity=complexity,
             cancel_token=cancel_token,
+            context_text=context_text,
+            max_steps_override=max_steps_override,
+            system_instruction_override=system_instruction_override,
         )
 
     def has_paused_task(self, confirm_token: str) -> bool:
@@ -670,6 +707,8 @@ class HeliumSlowBrain:
                 resume_start_idx=paused.blocked_call_index,
                 resume_parts=paused.completed_response_parts,
                 resume_confirm_token=confirm_token,
+                system_instruction=paused.system_instruction,
+                max_steps_override=paused.max_steps,
             )
             if owned_token:
                 self.phone.tasks.finish_task(tok, status=res.status, detail={"steps": res.steps})

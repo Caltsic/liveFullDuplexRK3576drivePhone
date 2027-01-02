@@ -659,11 +659,13 @@ def test_pipewire_aec_parsing_loop_guard_and_orchestrator_binding() -> None:
 
 
 def test_echo_duplicate_swipe_suppression_and_consecutive_failure_escalation() -> None:
-    # Verify tool declarations advertise phone_read_screen and 0..1000 coordinate grid
+    # Verify decoupled intent-level tool declarations expose clean Voice Copilot surface
     decls = {d["name"]: d for d in build_fast_brain_tool_declarations()}
-    assert "phone_read_screen" in decls
-    assert "0..1000" in decls["phone_tap"]["description"]
-    assert "0..1000" in decls["phone_swipe"]["description"]
+    assert "phone_look_screen" in decls
+    assert "phone_quick_tap" in decls
+    assert "phone_scroll" in decls
+    assert "phone_interact" in decls
+    assert "phone_execute_task" in decls
 
     async def _run() -> None:
         ctrl = _RichPhoneCtrl()

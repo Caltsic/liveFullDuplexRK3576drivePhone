@@ -363,6 +363,8 @@ async def _run_daemon(args: argparse.Namespace) -> int:
             "audio_silent_mic_detected",
             "audio_capture_restarting",
             "echo_suspected",
+            "echo_action_suppressed",
+            "specialist_callback",
             "session_resumed",
             "session_closed",
             "session_error",

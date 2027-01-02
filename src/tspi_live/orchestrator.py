@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import contextlib
+from difflib import SequenceMatcher
 import re
 import time
 from typing import Any, Callable
@@ -26,12 +27,14 @@ from .bluetooth_audio import BluetoothAudioDevice, BluetoothAudioManager, discov
 from .config import AppConfig
 from .events import AssistantState, PendingConfirmation, ToolCallItem, UIEvent, VoiceEvent
 from .exceptions import ConfirmationError
-from .phone_bridge import PhoneBridge
+from .execution_agents import ScrollAgent, TapAgent
+from .phone_bridge import PhoneBridge, is_task_cancelled_exception
 from .slow_brain import HeliumSlowBrain, SlowBrainResult
 from .ui_bus import LocalUIEventBus
 from .vision_stream import PhoneScreenSource, PhoneScreenStreamer, VideoSourceMux
 from .voice_transport import GeminiLiveClient, VoiceTransport
 from .wakeword import ManualWakeWordDetector, WakeWordDetector
+from .working_memory import ActionRecord, SessionWorkingMemory, StructuredCallback
 
 DIRECT_HAND_EYE_TOOLS: frozenset[str] = frozenset(
     {
@@ -45,7 +48,61 @@ DIRECT_HAND_EYE_TOOLS: frozenset[str] = frozenset(
     }
 )
 
+SPECIALIST_INTENT_TOOLS: frozenset[str] = frozenset(
+    {
+        "phone_quick_tap",
+        "phone_scroll",
+        "phone_interact",
+        "phone_look_screen",
+    }
+)
+
+_MUTATING_ECHO_GUARD_TOOLS: frozenset[str] = frozenset(
+    {
+        "phone_quick_action",
+        "phone_quick_tap",
+        "phone_scroll",
+        "phone_interact",
+        "phone_execute_task",
+        "delegate_deep_task",
+        "phone_run_task",
+        "phone_tap",
+        "phone_swipe",
+        "phone_type_text",
+        "phone_key",
+        "phone_open_app",
+        "phone_scroll_find",
+    }
+)
+
 _ECHO_NORM_RE = re.compile(r"[\s，。！？!?.,;；:、\"'“”‘’（）()\[\]【】\-—~`]+")
+_DELAYED_ECHO_USER_REPLY_PREFIXES: tuple[str, ...] = (
+    "好",
+    "好的",
+    "嗯",
+    "行",
+    "可以",
+    "没问题",
+    "继续",
+    "是的",
+    "对的",
+    "帮我",
+    "麻烦",
+    "请帮",
+    "我要",
+    "我想",
+    "我确认",
+    "确认",
+    "同意",
+    "不要",
+    "不用",
+    "不是",
+    "别",
+    "那你",
+    "那就",
+    "那好",
+    "算了",
+)
 
 
 def _normalize_transcript_for_echo(text: str) -> str:
@@ -75,24 +132,28 @@ _NON_STOP_PREFIXES: tuple[str, ...] = (
 )
 
 LIVE_VOICE_SYSTEM_INSTRUCTION = (
-    "你是运行在立创·泰山派 RK3576 上的全双工视觉语音手机助手，实时看着通过 USB 连接的安卓手机画面。\n"
-    "画面上可点击控件旁标有彩色数字编号(#ref)，每次直接操作都会同步推送最新画面，并在工具返回中附带结构化 `post_screen`（含当前 `package`、`ime_visible`、`screen_changed`、`diff_summary` 与按阅读顺序排列的 `elements` 清单，每项含 `ref/text/desc/role/id/box[0..1000]`）。\n"
-    "请使用简洁、自然、口语化的中文回复（1-2句话，避免冗长列举或 Markdown 符号）。\n"
-    "严格手眼闭环原则：\n"
-    "1) **先看清再报喜**：绝不可在未核对 `post_screen`、`screen_changed` 或 `submitted` 前提前宣称“已发送/已删除/已完成”！不确定当前界面状态时，先调用 `phone_read_screen` 读取完整控件清单再操作。\n"
-    "2) **精准点击与 0-1000 坐标系**：\n"
-    "   - 点击按钮/列表项调用 `phone_tap`：有清晰文字优先传 `text`（可附 `ref`）；用 `ref` 时必须先对照 `post_screen.elements` 的 `text/desc/role/id`（绝不把头像 `avatar`/`icon` 当作评论正文点击！）。\n"
-    "   - 需要按位置点击或拖动时，坐标 `(x, y)` 严格使用 **`0..1000` 归一化网格**（0=左上，1000=右下，与 `box` 完全一致），严禁猜测物理像素坐标！\n"
-    "3) **防重复发评论与防误滑**：\n"
-    "   - 输入文字调用 `phone_type_text`；若 `submit=true` 返回 `submitted=false`，说明文字已输入但未发出去，**绝不可再次调用 `phone_type_text`**，应根据 `send_buttons` 或 `post_screen.elements` 点击发送按钮。\n"
-    "   - 滑屏调用 `phone_swipe(direction='down'|'up'|'left'|'right')`（`down` 向下浏览更多内容），先看返回的 `screen_changed` 和 `diff_summary` 再决定是否继续滑，避免盲目连滑。\n"
-    "   - 连续快速微调（如连滑/调音量）不需要每次播报时可传 `silent=true`；实时口头纠偏时按最新 `post_screen` 立刻微调并简短确认。\n"
-    "   - 返回/回桌面/音量调用 `phone_key` 或 `phone_quick_action`；打开应用/设置调用 `phone_open_app`；长列表查找调用 `phone_scroll_find`；查电量/状态调用 `phone_get_status(include_sysinfo=true)`。\n"
-    "4) **复杂纠偏果断委派专家**：当直接操作连续失败或偏离目标 2 次以上（如长按撤回评论、多层弹窗、多页整理对比、复杂表单），立刻调用 `delegate_deep_task` 交由后台专家精确完成，不要盲目反复试错。\n"
-    "5) 用户说「停下/别动/取消/不要操作了」时，立刻调用 `phone_interrupt` 急停。\n"
-    "6) 触发安全防护返回 `need_confirm=true` 和 `confirm_token` 时，必须先口头说明风险并征得明确同意，"
-    "仅在用户明确同意后调用 `phone_confirm_action(decision='approve', confirm_token=...)`，拒绝则调用 `decision='deny'`，绝不可擅自确认。\n"
-    "7) 用户明确道别（如「拜拜/退下吧/结束了/再见/不用了」）时，调用 `end_voice_session`，收到工具响应后再说一句简短自然的道别语。"
+    "你是运行在立创·泰山派 RK3576 上的全双工智能视觉语音助手，正在陪用户一起看并操控一部安卓手机。\n"
+    "你的定位是**聪明、自然、有上下文记忆的语音副驾驶（对话与意图路由大脑）**，绝不是死板的机械命令执行器：\n"
+    "- 像懂事的朋友一样用简洁自然的中文口语交流（1-2句话，绝不输出任何 Markdown 符号或英文内部思考过程）。\n"
+    "- 牢记刚才聊过的内容和刚执行过的动作；遇到模糊需求时先简洁反问澄清；操作完成后结合回调结果（`summary`、`what_changed`、`suggestion`）自然反馈，必要时主动给一句贴心建议。\n"
+    "- **只要用户要求操作手机，必须立刻调用对应的意图工具**，绝不可只口头说“好的正在处理”却不调用工具，也绝不可在未看到结构化回调前提前宣称“已发出去/已完成”。\n"
+    "清晰分工与路由原则：\n"
+    "1) **极速反射（`<1 s`）**：\n"
+    "   - 快捷动作（返回/回桌面/亮屏/锁屏/调音量/下一个或上一个视频/双击点赞/下拉通知栏）→ `phone_quick_action`。\n"
+    "   - 屏幕上肉眼清晰可见、无歧义的单个按钮或打开某应用/设置 → `phone_quick_tap`（如本地歧义或未命中会自动交由点击专家接管）。\n"
+    "2) **滑动专家（`phone_scroll`）**：\n"
+    "   - 所有上下/左右滑动、评论区翻页、微调回看，一律交给 `phone_scroll`（它会自动识别半屏评论区、收起遮挡键盘、阻尼防过冲）。\n"
+    "   - 轻滑/回退传 `amount='tiny'|'small'`；正常看评论/列表传 `'half'`；刷短视频翻条传 `'fling'`；若要精准滑到某条特定内容，务必填 `target_description` 让滑动专家带复核停到位。\n"
+    "3) **精准点击/长按/发评论专家（`phone_interact`）**：\n"
+    "   - 密集列表里选某一条、无文字图标、长按评论弹出菜单、输入并发送评论/消息（`action='type_and_send'`）、或收起键盘（`action='dismiss_keyboard'`），直接交给 `phone_interact` 识屏精定位并核验结果。\n"
+    "4) **慢脑规划与复杂多步专家（`phone_execute_task`）**：\n"
+    "   - 任何 **2 步及以上组合任务**（如“收起键盘并退出评论区”“长按撤回刚才发错的评论”“搜商品按销量对比价格”）、弹窗纠偏、连续失败重试，或者用户直接提到“让慢脑来/后台专家处理”时，**立刻调用 `phone_execute_task`**！\n"
+    "   - `phone_execute_task` 会在后台异步执行（此时你仍可随时和用户聊天或响应打断），收到 `[执行回调]` 后再向用户汇报最终结果。\n"
+    "5) **按需看屏与查状态**：不确定画面或想查电量/网络/音量时调 `phone_look_screen`。\n"
+    "6) **安全与急停底线**：\n"
+    "   - 用户说「停下/别动/取消/不要操作了」时，立刻调 `phone_interrupt` 急停。\n"
+    "   - 返回 `need_confirm=true` 和 `confirm_token` 时，必须先口头说明风险并征得明确同意，仅在同意后调 `phone_confirm_action(decision='approve', confirm_token=...)`，拒绝调 `'deny'`，绝不可擅自确认。\n"
+    "   - 用户明确道别（如「拜拜/退下吧/结束了/再见/不用了」）时，调 `end_voice_session`，收到响应后说一句简短自然的道别语。"
 )
 
 
@@ -101,7 +162,7 @@ def build_fast_brain_tool_declarations(
     include_camera: bool = False,
     non_blocking: bool = True,
 ) -> list[dict[str, Any]]:
-    """Preloaded compact function declarations for the live-vision Gemini Live primary pilot."""
+    """Preloaded clean intent-level function declarations for the decoupled Voice Copilot."""
 
     def _nb(decl: dict[str, Any]) -> dict[str, Any]:
         if non_blocking:
@@ -111,138 +172,15 @@ def build_fast_brain_tool_declarations(
     decls: list[dict[str, Any]] = [
         _nb(
             {
-                "name": "phone_tap",
-                "description": (
-                    "Tap, double-tap, or long-press a UI element on the phone screen and synchronously return updated `post_screen`. "
-                    "Prefer visible `text` when readable; cross-check `post_screen.elements` (`text/desc/role/id`) before passing `ref`; "
-                    "when using coordinates, `(x, y)` MUST be on the `0..1000` normalized grid (`0=left/top, 1000=right/bottom`, NEVER raw pixels). Guard-checked."
-                ),
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "text": {"type": "STRING", "description": "Visible label text on the target button or list row."},
-                        "ref": {"type": "INTEGER", "description": "Colored #ref badge number verified against post_screen.elements."},
-                        "x": {"type": "NUMBER", "description": "Normalized x coordinate in 0..1000 (0=left, 1000=right). NEVER raw pixels."},
-                        "y": {"type": "NUMBER", "description": "Normalized y coordinate in 0..1000 (0=top, 1000=bottom). NEVER raw pixels."},
-                        "double_tap": {"type": "BOOLEAN", "description": "Double-tap (e.g. like video)."},
-                        "long_press_ms": {"type": "INTEGER", "description": "Optional long-press hold duration in ms (e.g. 700)."},
-                        "silent": {"type": "BOOLEAN", "description": "Suppress follow-up speech for rapid steering taps."},
-                    },
-                },
-            }
-        ),
-        _nb(
-            {
-                "name": "phone_swipe",
-                "description": (
-                    "Swipe/scroll the phone screen and synchronously return `screen_changed`, `diff_summary`, and `post_screen`. "
-                    "direction='down' scrolls down to reveal lower content; 'up' scrolls up; 'left'/'right' switch pages. "
-                    "Optional endpoints `(x1, y1, x2, y2)` use the `0..1000` normalized grid. Guard-checked."
-                ),
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "direction": {"type": "STRING", "enum": ["down", "up", "left", "right"]},
-                        "x1": {"type": "NUMBER", "description": "Optional start x in 0..1000."},
-                        "y1": {"type": "NUMBER", "description": "Optional start y in 0..1000."},
-                        "x2": {"type": "NUMBER", "description": "Optional end x in 0..1000."},
-                        "y2": {"type": "NUMBER", "description": "Optional end y in 0..1000."},
-                        "distance_ratio": {"type": "NUMBER", "description": "Swipe span ratio 0.15..0.85 (default 0.55)."},
-                        "silent": {"type": "BOOLEAN", "description": "Suppress follow-up speech during rapid scrolling."},
-                    },
-                },
-            }
-        ),
-        _nb(
-            {
-                "name": "phone_type_text",
-                "description": (
-                    "Type Chinese, Unicode, Emoji, or ASCII text into the focused field or target input box, then synchronously verify `post_screen`. "
-                    "When `submit=true`, verifies whether the draft actually submitted and auto-taps a safe visible Send button if Enter did not submit. "
-                    "If `submitted=false`, NEVER re-call `phone_type_text`; tap the send button in `send_buttons`/`post_screen.elements`. Guard-checked."
-                ),
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "text": {"type": "STRING", "description": "Text to type."},
-                        "ref": {"type": "INTEGER", "description": "Optional #ref of the input box to focus first."},
-                        "locator_text": {"type": "STRING", "description": "Optional visible placeholder/label of the input box."},
-                        "clear_first": {"type": "BOOLEAN"},
-                        "submit": {"type": "BOOLEAN", "description": "Submit/send after typing (auto-verifies and taps Send if needed)."},
-                    },
-                    "required": ["text"],
-                },
-            }
-        ),
-        _nb(
-            {
-                "name": "phone_read_screen",
-                "description": (
-                    "Read-only fresh perception: immediately pushes a crisp #ref SoM frame and returns structured `post_screen` "
-                    "(package, ime_visible, focused_input, and Top 26 elements with ref/text/desc/role/id/box[0..1000]). "
-                    "Call this whenever unsure what is on screen or to verify an action before speaking."
-                ),
-                "parameters": {"type": "OBJECT", "properties": {}},
-            }
-        ),
-        _nb(
-            {
-                "name": "phone_key",
-                "description": "Press an Android hardware/navigation key (back|home|recents|enter|volume_up|volume_down|mute|wake|sleep|media_play_pause|next|prev).",
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "key": {"type": "STRING", "description": "Android key alias."},
-                        "long_press": {"type": "BOOLEAN"},
-                        "silent": {"type": "BOOLEAN"},
-                    },
-                    "required": ["key"],
-                },
-            }
-        ),
-        _nb(
-            {
-                "name": "phone_open_app",
-                "description": "Launch an app by Chinese/English name or package, jump directly to an Android setting (wifi|bluetooth|display|sound|battery|apps), open a safe deep-link, or open a URL. Guard-checked.",
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "app": {"type": "STRING", "description": "App name/alias or package (e.g. '微信', '抖音', '设置')."},
-                        "setting": {"type": "STRING", "description": "Direct Android settings page (e.g. 'settings', 'bluetooth', 'wifi', 'battery')."},
-                        "deeplink_route": {"type": "STRING", "description": "Optional allowlisted deep-link route (e.g. 'search')."},
-                        "deeplink_params": {"type": "OBJECT", "description": "Optional deep-link template parameters."},
-                        "url": {"type": "STRING", "description": "Optional HTTP(S) URL."},
-                    },
-                },
-            }
-        ),
-        _nb(
-            {
-                "name": "phone_scroll_find",
-                "description": "Autonomously scroll locally on RK3576 to find a target UI label in a long list and optionally tap it. Guard-checked.",
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "text": {"type": "STRING", "description": "Target visible label to search for."},
-                        "desc": {"type": "STRING"},
-                        "direction": {"type": "STRING", "enum": ["down", "up", "left", "right"]},
-                        "max_swipes": {"type": "INTEGER"},
-                        "tap_on_found": {"type": "BOOLEAN", "description": "Tap the element once found."},
-                    },
-                },
-            }
-        ),
-        _nb(
-            {
                 "name": "phone_quick_action",
                 "description": (
-                    "Execute an immediate L0 deterministic shortcut command (<150ms): "
-                    "返回/回桌面/亮屏/锁屏/大声点/小声点/静音/下一个视频/上一个视频/双击点赞/下拉通知栏等。"
+                    "Execute an immediate L0 deterministic shortcut (<150ms): "
+                    "返回/回桌面/亮屏/锁屏/大声点/小声点/静音/下一个视频/上一个视频/双击点赞/下拉通知栏。"
                 ),
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
-                        "command": {"type": "STRING", "description": "Short Chinese or English L0 action command."},
+                        "command": {"type": "STRING", "description": "Short Chinese or English L0 shortcut command."},
                     },
                     "required": ["command"],
                 },
@@ -250,33 +188,105 @@ def build_fast_brain_tool_declarations(
         ),
         _nb(
             {
-                "name": "phone_get_status",
-                "description": "Fast read-only phone status: screen on/off, lock state, current app, and optional battery/wifi/bt/volume/IME.",
+                "name": "phone_quick_tap",
+                "description": (
+                    "Ultra-fast (<1s) single-step tap on a clear, unambiguous visible button OR direct app/setting launch. "
+                    "If the target is ambiguous or not found locally, TapAgent automatically escalates to Helium grounding. "
+                    "Do NOT use for long-press, ambiguous list rows, or multi-step tasks. Guard-checked."
+                ),
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
-                        "include_sysinfo": {"type": "BOOLEAN", "description": "Include battery, Wi-Fi, Bluetooth, and media volume."},
-                        "include_ime": {"type": "BOOLEAN", "description": "Include IME visibility and focused input info."},
+                        "target": {"type": "STRING", "description": "Clear visible button/label text on screen."},
+                        "ref": {"type": "INTEGER", "description": "Optional visible #ref badge number."},
+                        "app": {"type": "STRING", "description": "Optional app name to launch directly (e.g. '抖音', 'B站', '微信', '设置')."},
+                        "setting": {"type": "STRING", "description": "Optional Android setting page (settings|wifi|bluetooth|display|sound|battery|apps). Use 'settings' for main Settings."},
+                        "double_tap": {"type": "BOOLEAN", "description": "Double-tap (e.g. like video)."},
+                        "silent": {"type": "BOOLEAN", "description": "Suppress follow-up speech for rapid single taps."},
                     },
                 },
             }
         ),
         _nb(
             {
-                "name": "delegate_deep_task",
+                "name": "phone_scroll",
                 "description": (
-                    "Delegate an unattended multi-page batch or complex background task (e.g. collecting/comparing "
-                    "multiple pages of items or multi-step form workflows) to the Helium specialist. Do NOT use for "
-                    "simple single-screen taps, swipes, or text inputs you can do directly."
+                    "Delegate scrolling to the container-aware, physics-damped ScrollAgent. "
+                    "Automatically detects half-screen comment drawers, dismisses blocking keyboards, prevents fling overshoot, "
+                    "and returns quantitative scroll feedback. Provide `target_description` whenever scrolling to find or align "
+                    "specific content so ScrollAgent verifies visually/structurally until on target. Guard-checked."
                 ),
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
-                        "goal": {"type": "STRING", "description": "Clear natural-language goal for the background specialist."},
+                        "direction": {
+                            "type": "STRING",
+                            "enum": ["down", "up", "left", "right"],
+                            "description": "Content direction: 'down' reveals lower content; 'up' reveals upper content; 'right' moves to next page on the right; 'left' moves to previous page on the left.",
+                        },
+                        "amount": {
+                            "type": "STRING",
+                            "enum": ["tiny", "small", "half", "page", "fling"],
+                            "description": "tiny/small = damped micro-scroll; half = normal list reading; page = full page; fling = short-video flip.",
+                        },
+                        "region": {
+                            "type": "STRING",
+                            "enum": ["auto", "lower", "comment_sheet", "upper", "full"],
+                            "description": "Container hint (default 'auto' detects comment sheets and IME automatically).",
+                        },
+                        "target_description": {
+                            "type": "STRING",
+                            "description": "Optional specific item/comment/section to scroll to with Helium verification.",
+                        },
+                        "intent": {"type": "STRING", "description": "Brief human intent summary (e.g. '看下面几条评论')."},
+                        "silent": {"type": "BOOLEAN", "description": "Suppress follow-up speech during continuous browsing."},
+                    },
+                    "required": ["direction"],
+                },
+            }
+        ),
+        _nb(
+            {
+                "name": "phone_interact",
+                "description": (
+                    "Delegate precision tap, long-press, verified comment/message typing & sending, or keyboard dismissal "
+                    "to TapAgent (Helium vision/UI grounding + post-action verification). Use this for dense lists, "
+                    "ambiguous icons, long-press menus, and typing/submitting comments. Guard-checked."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {
+                            "type": "STRING",
+                            "enum": ["tap", "double_tap", "long_press", "type_and_send", "dismiss_keyboard"],
+                            "description": "Interaction kind.",
+                        },
+                        "intent": {"type": "STRING", "description": "Clear Chinese description of the exact target and goal."},
+                        "text": {"type": "STRING", "description": "Text to type (for action='type_and_send')."},
+                        "submit": {"type": "BOOLEAN", "description": "Submit/send after typing (verifies actual submission)."},
+                        "clear_first": {"type": "BOOLEAN", "description": "Clear input field before typing."},
+                        "verify": {"type": "BOOLEAN", "description": "Verify post-action UI diff (default true)."},
+                    },
+                    "required": ["action", "intent"],
+                },
+            }
+        ),
+        _nb(
+            {
+                "name": "phone_execute_task",
+                "description": (
+                    "Delegate ANY multi-step (>=2 steps), cross-app, popup/keyboard recovery, comment recall/delete, "
+                    "list comparison, or user-requested slow-brain task (慢脑/后台专家) to the Helium Planner & Deep Specialist. "
+                    "Runs asynchronously in background while you keep chatting naturally and delivers a structured callback on completion."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "goal": {"type": "STRING", "description": "Complete natural-language task goal in Chinese."},
                         "complexity": {
                             "type": "STRING",
                             "enum": ["normal", "complex"],
-                            "description": "Use 'normal' (gemini-helium-low) by default, 'complex' (gemini-helium-medium) for cross-app verification.",
+                            "description": "Use 'normal' (gemini-helium-low) by default; 'complex' (gemini-helium-medium) for cross-app/deep tasks.",
                         },
                     },
                     "required": ["goal"],
@@ -285,8 +295,23 @@ def build_fast_brain_tool_declarations(
         ),
         _nb(
             {
+                "name": "phone_look_screen",
+                "description": (
+                    "Capture 1 crisp fresh frame of the current phone screen and return a concise structured overview "
+                    "(app, overlay/keyboard state, visible highlights, and optional battery/Wi-Fi/Bluetooth/volume)."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "include_status": {"type": "BOOLEAN", "description": "Also include battery, Wi-Fi, Bluetooth, and volume."},
+                    },
+                },
+            }
+        ),
+        _nb(
+            {
                 "name": "phone_interrupt",
-                "description": "Emergency <2ms preemption of any running smartphone operation or background task.",
+                "description": "Emergency <2ms preemption of any running smartphone operation or background agent.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
@@ -381,6 +406,17 @@ class DualBrainOrchestrator:
             self.phone,
             step_callback=self._on_slow_brain_step_sync,
         )
+        self.working_memory: SessionWorkingMemory = SessionWorkingMemory()
+        self.scroll_agent: ScrollAgent = ScrollAgent(
+            self.phone,
+            self.working_memory,
+            slow_brain=self.slow_brain,
+        )
+        self.tap_agent: TapAgent = TapAgent(
+            self.phone,
+            self.working_memory,
+            slow_brain=self.slow_brain,
+        )
         self.ui_bus: LocalUIEventBus = ui_bus if ui_bus is not None else LocalUIEventBus(
             config.ui_bus,
             runtime_dir=config.runtime_dir,
@@ -417,6 +453,7 @@ class DualBrainOrchestrator:
         self._slow_bg_call_id: str | None = None
         self._direct_tool_lock = asyncio.Lock()
         self._direct_tool_tasks: set[asyncio.Task[None]] = set()
+        self._direct_preempt_before_seq: int = 0
         self._cancelled_call_ids: set[str] = set()
         self._active_direct_tokens: dict[str, Any] = {}
 
@@ -458,6 +495,7 @@ class DualBrainOrchestrator:
         # Software self-echo defense-in-depth & consecutive direct hand-eye failure escalation
         self._recent_assistant_utterances: deque[tuple[float, str]] = deque(maxlen=64)
         self._echo_input_chunks: list[tuple[float, str]] = []
+        self._pending_user_turn_frags: list[str] = []
         self._last_assistant_speech_mono: float = 0.0
         self._last_echo_mono: float = 0.0
         self._last_genuine_user_mono: float = 0.0
@@ -489,6 +527,7 @@ class DualBrainOrchestrator:
             "audio_capture_restarts": 0,
             "suspected_echo_count": 0,
             "echo_suppressed_actions": 0,
+            "specialist_calls": 0,
             "sync_vision_pushes": 0,
             "aec_active": False,
             "farewell_completed": False,
@@ -522,6 +561,10 @@ class DualBrainOrchestrator:
         await self._set_state(AssistantState.SLEEP_KWS, reason="orchestrator_started")
 
     async def _emit_ui(self, event_type: str, payload: dict[str, Any] | None = None) -> None:
+        if event_type in ("vision_frame", "vision_suppressed"):
+            meta = self.phone.get_cached_screen_meta()
+            if isinstance(meta, dict):
+                self.working_memory.update_screen_from_raw(meta)
         ev = UIEvent(type=event_type, state=self._state.value, payload=dict(payload or {}))
         if self._event_listener is not None:
             try:
@@ -896,6 +939,10 @@ class DualBrainOrchestrator:
         if self._ending_session:
             return
         self._touch_activity()
+        now_txt = time.monotonic()
+        self._last_genuine_user_mono = now_txt
+        self._pending_user_turn_frags.clear()
+        self.working_memory.record_turn("user", text, suspected_echo=False, now_mono=now_txt)
         self.vision.notify_user_speech()
         self._turn_sent_mono = time.perf_counter()
         self._turn_saw_audio = False
@@ -1160,37 +1207,107 @@ class DualBrainOrchestrator:
         return matched
 
     def _is_likely_self_echo(self, user_text: str, now_mono: float, *, finished: bool = False) -> bool:
-        """Detect acoustic self-echo fragments (including streamed 1-3 char chunks) within the <1.0s echo window."""
-        cutoff_in = now_mono - 1.8
+        """Detect immediate (`<=1.0s`) and order-preserving delayed BT HFP (`<=5.5s`) acoustic self-echo."""
+        cutoff_in = now_mono - 2.2
         self._echo_input_chunks = [(ts, ch) for ts, ch in self._echo_input_chunks if ts >= cutoff_in]
         norm_u = _normalize_transcript_for_echo(user_text)
         if norm_u:
             self._echo_input_chunks.append((now_mono, norm_u))
-            while len(self._echo_input_chunks) > 1 and sum(len(c) for _, c in self._echo_input_chunks) > 48:
+            while len(self._echo_input_chunks) > 1 and sum(len(c) for _, c in self._echo_input_chunks) > 64:
                 self._echo_input_chunks.pop(0)
         joined_in = "".join(c for _, c in self._echo_input_chunks)
         self._last_echo_input_joined_len = len(joined_in)
         if finished:
             self._echo_input_chunks.clear()
 
-        # Real HFP earcup->mic acoustic echo arrives while speaking or within ~1.0s of playback end;
-        # never flag user replies arriving >1.0s later (e.g. answering an assistant question).
-        if not self._model_speaking and (now_mono - self._last_assistant_speech_mono) > 1.0:
+        since_speech = now_mono - self._last_assistant_speech_mono
+        if not self._model_speaking and since_speech > 5.5:
             return False
-        cutoff = now_mono - 2.2
-        recent_parts = [txt for ts, txt in self._recent_assistant_utterances if ts >= cutoff]
-        if not recent_parts:
+
+        cutoff = now_mono - 6.0
+        recent_items = [(ts, txt) for ts, txt in self._recent_assistant_utterances if ts >= cutoff]
+        if not recent_items:
             return False
+        recent_parts = [txt for _, txt in recent_items]
         joined_assistant = "".join(recent_parts)
 
-        # Match single chunk OR accumulated rolling chunk buffer against recent assistant speech
-        if len(norm_u) >= 2 and any(norm_u == part for part in recent_parts):
-            return True
-        if len(norm_u) >= 4 and norm_u in joined_assistant:
-            return True
-        if len(joined_in) >= 2 and joined_in in joined_assistant:
-            return True
+        # Short utterances (<=5 chars, e.g. "往下滑", "好的", "停下") are ONLY echo-checked within
+        # the tight 1.0s playback tail so genuine user replies arriving later are never false-flagged.
+        in_tight_window = self._model_speaking or since_speech <= 1.0
+        if in_tight_window:
+            if len(norm_u) >= 2 and any(norm_u == part for part in recent_parts):
+                return True
+            if len(norm_u) >= 4 and norm_u in joined_assistant:
+                return True
+            if len(joined_in) >= 2 and joined_in in joined_assistant:
+                return True
+
+        # Delayed BT HFP acoustic echo (1.0s..5.5s): order-preserving matching against grouped assistant
+        # utterances (NEVER order-blind unigram bag-of-chars which false-flags natural user answers!).
+        cand = joined_in if len(joined_in) >= len(norm_u) else norm_u
+        if len(cand) >= 6:
+            starts_like_user_reply = any(cand.startswith(p) for p in _DELAYED_ECHO_USER_REPLY_PREFIXES)
+            # Group streamed assistant output chunks separated by 0..0.8s into coherent utterances
+            grouped_utts: list[str] = []
+            prev_ts: float | None = None
+            for ts, txt in recent_items:
+                if grouped_utts and prev_ts is not None and 0.0 <= (ts - prev_ts) <= 0.8:
+                    grouped_utts[-1] += txt
+                else:
+                    grouped_utts.append(txt)
+                prev_ts = ts
+
+            if starts_like_user_reply:
+                # Natural user confirmations/selections ("好，确认发布这条评论", "继续往下滑看评论")
+                # should only match as echo if they reproduce an assistant utterance with matching opening
+                # (e.g. L423 BT echo "好的马上为您收起键盘并退去评论区" vs assistant "好的马上为您收起键盘并退出评论区").
+                for utt in grouped_utts:
+                    if len(utt) < 6:
+                        continue
+                    if cand == utt:
+                        return True
+                    if len(cand) >= 6 and utt[:2] == cand[:2]:
+                        sm = SequenceMatcher(None, cand, utt)
+                        blocks = sm.get_matching_blocks()
+                        longest = max((b.size for b in blocks), default=0)
+                        if sm.ratio() >= 0.85 and longest >= 6:
+                            return True
+                return any(cand == part for part in recent_parts)
+
+            # Non-prefix delayed BT HFP echo: avoid false-flagging short option substrings inside a long
+            # assistant question; require high utterance coverage or order-preserving fuzzy similarity (M2).
+            for utt in grouped_utts:
+                if len(utt) < 6:
+                    continue
+                if cand == utt:
+                    return True
+                if cand in utt and len(cand) >= 10 and (len(cand) / float(len(utt))) >= 0.60:
+                    return True
+                sm = SequenceMatcher(None, cand, utt)
+                blocks = sm.get_matching_blocks()
+                longest = max((b.size for b in blocks), default=0)
+                if sm.ratio() >= 0.80 and longest >= 6:
+                    return True
+                matched_chars = sum(b.size for b in blocks)
+                if (
+                    len(cand) >= 10
+                    and (matched_chars / float(len(cand))) >= 0.85
+                    and (len(cand) / float(len(utt))) >= 0.60
+                    and longest >= 6
+                ):
+                    return True
         return False
+
+    def _is_echo_triggered_ghost_action(self, name: str, now_mono: float) -> bool:
+        """Return True if a mutating tool call was triggered solely by suspected self-echo."""
+        if name not in _MUTATING_ECHO_GUARD_TOOLS:
+            return False
+        if self._last_echo_mono <= 0.0:
+            return False
+        return (
+            (now_mono - self._last_echo_mono) <= 5.0
+            and self._last_genuine_user_mono < self._last_echo_mono
+        )
 
     async def _handle_voice_event(self, transport: VoiceTransport, ev: VoiceEvent) -> None:
         if ev.kind == "usage":
@@ -1245,13 +1362,24 @@ class DualBrainOrchestrator:
             self.metrics["input_transcripts"].append(ev.text)
             if suspected_echo:
                 self._last_echo_mono = now_tr
+                self._pending_user_turn_frags.clear()
                 self.metrics["suspected_echo_count"] += 1
                 await self._emit_ui("echo_suspected", {"text": ev.text, "final": finished})
             else:
-                # Avoid letting an isolated 1-char streamed echo fragment disarm the duplicate-swipe echo gate
-                # while inside the active echo window; advance once accumulated non-echo text >=2 chars or outside window.
-                if norm_frag and (acc_len >= 2 or not in_echo_window):
-                    self._last_genuine_user_mono = now_tr
+                # Buffer 1-char streamed fragments inside echo window without dropping them (M3),
+                # committing once accumulated non-echo text >=2 chars, outside echo window, or finished.
+                if norm_frag:
+                    self._pending_user_turn_frags.append(ev.text)
+                    if acc_len >= 2 or not in_echo_window or finished:
+                        buffered = "".join(self._pending_user_turn_frags)
+                        self._pending_user_turn_frags.clear()
+                        if acc_len >= 2 or not in_echo_window:
+                            self._last_genuine_user_mono = now_tr
+                        self.working_memory.record_turn("user", buffered, suspected_echo=False, now_mono=now_tr)
+                elif finished and self._pending_user_turn_frags:
+                    buffered = "".join(self._pending_user_turn_frags)
+                    self._pending_user_turn_frags.clear()
+                    self.working_memory.record_turn("user", buffered, suspected_echo=False, now_mono=now_tr)
                 self.vision.notify_user_speech()
             self._user_speaking_until = 0.0 if finished else (now_tr + 1.5)
             await self._emit_ui(
@@ -1292,6 +1420,7 @@ class DualBrainOrchestrator:
             norm_out = _normalize_transcript_for_echo(ev.text)
             if norm_out:
                 self._recent_assistant_utterances.append((now_out, norm_out))
+                self.working_memory.record_turn("assistant", ev.text, suspected_echo=False, now_mono=now_out)
             if self._awaiting_tool_followup:
                 self._saw_post_tool_content = True
             self.metrics["output_transcripts"].append(ev.text)
@@ -1332,6 +1461,7 @@ class DualBrainOrchestrator:
             self._user_speaking_until = 0.0
             self._input_transcript_chunks.clear()
             self._echo_input_chunks.clear()
+            self._pending_user_turn_frags.clear()
             await self.audio.mark_turn_complete()
             await self._emit_ui("turn_complete", {"ending_session": self._ending_session})
             if self._ending_session:
@@ -1390,7 +1520,9 @@ class DualBrainOrchestrator:
         call_seq = self._tool_call_seq
 
         def _needs_bg_dispatch(c: ToolCallItem) -> bool:
-            if c.name in DIRECT_HAND_EYE_TOOLS:
+            if c.name in DIRECT_HAND_EYE_TOOLS or c.name in SPECIALIST_INTENT_TOOLS:
+                return True
+            if c.name in ("phone_execute_task", "delegate_deep_task", "phone_run_task"):
                 return True
             if c.name == "phone_quick_action":
                 cmd = str(c.args.get("command") or "").strip()
@@ -1401,6 +1533,7 @@ class DualBrainOrchestrator:
 
         has_inline_control = any(c.name in ("end_voice_session", "phone_interrupt") for c in calls)
         has_bg = any(_needs_bg_dispatch(c) for c in calls)
+        has_slow_launch = any(c.name in ("phone_execute_task", "delegate_deep_task", "phone_run_task") for c in calls)
         all_req_silent = transport.non_blocking_supported and all(bool(c.args.get("silent", False)) for c in calls)
 
         if not all_req_silent and not self._model_speaking:
@@ -1409,8 +1542,19 @@ class DualBrainOrchestrator:
             self._subturn_pending_seq = call_seq
 
         if has_bg and not has_inline_control:
+            # For non-echo slow-brain launches, immediately mark all strictly earlier queued batches
+            # (`call_seq < this_seq`) preempted and signal `<2 ms` cancellation synchronously on
+            # `_recv_loop`, then serialize ALL launches/specialists/confirms through `_direct_tool_lock` (R2-H1).
+            if has_slow_launch and not self._is_echo_triggered_ghost_action("phone_execute_task", time.monotonic()):
+                self._direct_preempt_before_seq = max(self._direct_preempt_before_seq, call_seq)
+                self._cancel_active_direct_tokens("preempted_by_slow_launch")
+                self.phone.interrupt(reason="preempted_by_slow_launch")
             task = asyncio.create_task(
-                self._run_direct_tool_batch(transport, calls, call_seq=call_seq),
+                self._run_direct_tool_batch(
+                    transport,
+                    calls,
+                    call_seq=call_seq,
+                ),
                 name="tspi-live-direct-tools",
             )
             self._direct_tool_tasks.add(task)
@@ -1418,6 +1562,42 @@ class DualBrainOrchestrator:
             return
 
         await self._execute_and_respond_tool_batch(transport, calls, call_seq=call_seq)
+
+    async def _respond_preempted_batch_silent(
+        self,
+        transport: VoiceTransport,
+        calls: tuple[ToolCallItem, ...],
+        *,
+        call_seq: int,
+    ) -> None:
+        """Respond `SILENT` cancelled for every `call_id` in a preempted queued direct batch (H2/R2-H1)."""
+        responses: list[dict[str, Any]] = []
+        for call in calls:
+            if call.call_id in self._cancelled_call_ids:
+                self._cancelled_call_ids.discard(call.call_id)
+                continue
+            item: dict[str, Any] = {
+                "id": call.call_id,
+                "name": call.name,
+                "response": {
+                    "ok": False,
+                    "status": "cancelled",
+                    "error": "task_cancelled",
+                    "message": "Preempted by a newer smartphone task.",
+                },
+            }
+            if transport.non_blocking_supported and call.name != "end_voice_session":
+                item["scheduling"] = "SILENT"
+            responses.append(item)
+        if not responses:
+            return
+        if self._subturn_pending_seq == call_seq:
+            self._awaiting_tool_followup = False
+            self._saw_post_tool_content = False
+            self._subturn_pending_seq = None
+        if transport.is_connected and self._transport is transport:
+            await transport.send_tool_responses(responses)
+            await self._flush_pending_bg_notices()
 
     async def _run_direct_tool_batch(
         self,
@@ -1429,6 +1609,9 @@ class DualBrainOrchestrator:
         try:
             async with self._direct_tool_lock:
                 if self._transport is not transport or not transport.is_connected or self._ending_session:
+                    return
+                if call_seq < self._direct_preempt_before_seq:
+                    await self._respond_preempted_batch_silent(transport, calls, call_seq=call_seq)
                     return
                 await self._execute_and_respond_tool_batch(transport, calls, call_seq=call_seq)
         except asyncio.CancelledError:
@@ -1550,6 +1733,9 @@ class DualBrainOrchestrator:
             except Exception as exc:
                 return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, "WHEN_IDLE"
 
+        if name in SPECIALIST_INTENT_TOOLS:
+            return await self._dispatch_specialist_tool(name, args, call_id=call.call_id)
+
         if name in DIRECT_HAND_EYE_TOOLS:
             return await self._dispatch_direct_hand_eye_tool(name, args, call_id=call.call_id)
 
@@ -1557,6 +1743,21 @@ class DualBrainOrchestrator:
             cmd = str(args.get("command") or "").strip()
             if not cmd:
                 return {"ok": False, "error": "empty_command"}, "WHEN_IDLE"
+            if not self.phone.is_interrupt_utterance(cmd) and self._is_echo_triggered_ghost_action(name, time.monotonic()):
+                self.metrics["echo_suppressed_actions"] += 1
+                await self._emit_ui("echo_action_suppressed", {"tool": name, "command": cmd})
+                return (
+                    {
+                        "ok": False,
+                        "error": "echo_triggered_action_suppressed",
+                        "message": "Ignored suspected acoustic-echo quick action.",
+                    },
+                    "SILENT",
+                )
+            spoke_already_fp = bool(self._model_speaking or self._turn_saw_audio)
+            if not self.phone.is_interrupt_utterance(cmd):
+                self._abandon_pending_confirmation_for_new_action()
+                await self._preempt_slow_brain_for_single_lane(f"preempted_by_fastpath:{cmd[:20]}")
             prev_state = self._state
             tok = self.phone.create_cancel_token(f"fastpath:{cmd[:20]}")
             tok_key = call.call_id or tok.task_id
@@ -1571,7 +1772,15 @@ class DualBrainOrchestrator:
                     await self._set_state(AssistantState.EXECUTING_PHONE, reason=f"fastpath:{cmd}")
                     res = await self.phone.execute_fastpath(cmd, cancel_token=tok)
                 except Exception as exc:
-                    await self._set_state(prev_state, reason="fastpath_error")
+                    is_cancel = is_task_cancelled_exception(exc)
+                    await self._set_state(
+                        AssistantState.EXECUTING_PHONE
+                        if self._is_slow_brain_running()
+                        else (AssistantState.LISTENING if is_cancel else prev_state),
+                        reason="fastpath_cancelled" if is_cancel else "fastpath_error",
+                    )
+                    if is_cancel:
+                        return {"ok": False, "status": "cancelled", "error": "task_cancelled"}, "SILENT"
                     return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, "WHEN_IDLE"
                 finally:
                     self._active_direct_tokens.pop(tok_key, None)
@@ -1588,24 +1797,57 @@ class DualBrainOrchestrator:
                     reason="fastpath_done",
                 )
                 if res.get("executed"):
+                    self.working_memory.record_action(
+                        ActionRecord(
+                            agent="fast_reflex",
+                            intent=cmd,
+                            status="completed",
+                            elapsed_ms=float(res.get("elapsed_ms") or 0.0),
+                        )
+                    )
                     self.vision.notify_action_completed(f"fastpath:{cmd}")
                 if not res.get("matched"):
-                    res["hint"] = "No L0 quick-action matched; use direct phone_tap/phone_swipe/phone_open_app or delegate_deep_task."
-                return res, "WHEN_IDLE"
+                    res["hint"] = "No L0 quick-action matched; use phone_quick_tap/phone_scroll/phone_interact or phone_execute_task."
+                spoke_any = bool(spoke_already_fp or self._model_speaking or self._turn_saw_audio)
+                return res, ("SILENT" if (res.get("executed") and spoke_any) else "WHEN_IDLE")
             finally:
                 self._vision_end_action()
 
-        if name in ("delegate_deep_task", "phone_run_task"):
+        if name in ("phone_execute_task", "delegate_deep_task", "phone_run_task"):
             goal = str(args.get("goal") or "").strip()
             complexity = str(args.get("complexity") or "normal").strip()
             if not goal:
                 return {"ok": False, "error": "empty_goal"}, "WHEN_IDLE"
+            if self._is_echo_triggered_ghost_action(name, time.monotonic()):
+                self.metrics["echo_suppressed_actions"] += 1
+                await self._emit_ui("echo_action_suppressed", {"tool": name, "goal": goal[:60]})
+                return (
+                    {
+                        "ok": False,
+                        "error": "echo_triggered_action_suppressed",
+                        "message": "Ignored suspected acoustic-echo task delegation.",
+                    },
+                    "SILENT",
+                )
+            self.working_memory.set_active_goal(goal)
             res = await self._start_slow_brain_task(goal=goal, complexity=complexity, call_id=call.call_id)
             return res, "WHEN_IDLE"
 
         if name == "phone_confirm_action":
             decision = str(args.get("decision") or "").strip().lower()
             token = str(args.get("confirm_token") or "").strip()
+            # Never allow an echo-only turn to approve a sensitive ActionGuard prompt (never block 'deny')
+            if decision == "approve" and self._is_echo_triggered_ghost_action("phone_quick_tap", time.monotonic()):
+                self.metrics["echo_suppressed_actions"] += 1
+                await self._emit_ui("echo_action_suppressed", {"tool": name, "decision": decision})
+                return (
+                    {
+                        "ok": False,
+                        "error": "echo_triggered_action_suppressed",
+                        "message": "Ignored suspected acoustic-echo confirmation approval; please await explicit user consent.",
+                    },
+                    "SILENT",
+                )
             res = await self.handle_confirmation(decision=decision, confirm_token=token, call_id=call.call_id)
             return res, ("INTERRUPT" if res.get("need_confirm") else "WHEN_IDLE")
 
@@ -1629,6 +1871,296 @@ class DualBrainOrchestrator:
         if callable(fn):
             fn()
 
+    def _abandon_pending_confirmation_for_new_action(self) -> None:
+        """Clear any abandoned `NEED_CONFIRM` prompt and resume Live Vision when user moves on (M3)."""
+        if self.phone.pending_confirmation is not None:
+            self._clear_pending_confirmation()
+        if self.vision.is_paused and not self._ending_session and self.phone.pending_confirmation is None:
+            self.vision.resume()
+
+    async def _preempt_slow_brain_for_single_lane(self, reason: str, *, timeout_sec: float = 1.5) -> None:
+        """Enforce single physical-phone exclusivity before running a specialist or direct action.
+
+        Signals `cancel_token` via `phone.interrupt()` and awaits clean worker-thread unwinding via
+        `asyncio.wait` BEFORE falling back to `task.cancel()`, preventing concurrent OS-thread overlap
+        on `PhoneController` while propagating caller cancellation cleanly.
+        """
+        task = self._slow_bg_task
+        if task is not None and not task.done():
+            self.phone.interrupt(reason=reason)
+            done, pending = await asyncio.wait({task}, timeout=timeout_sec)
+            for t in done:
+                if not t.cancelled():
+                    with contextlib.suppress(Exception):
+                        t.exception()
+            if pending:
+                for t in pending:
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _preempt_direct_tasks_for_single_lane(self, reason: str, *, timeout_sec: float = 2.0) -> None:
+        """Signal `cancel_token` and await active worker unwinding when called outside `_direct_tool_lock`.
+
+        All direct actions, confirm replays, and slow-brain launches serialize on `_direct_tool_lock`,
+        so when the caller already holds `_direct_tool_lock`, no peer direct task can execute concurrently;
+        only direct API calls invoked outside `_direct_tool_lock` need to mark cutoff & await unwinding.
+        """
+        self._cancel_active_direct_tokens(reason)
+        cur = asyncio.current_task()
+        if self._direct_tool_lock.locked() and cur in self._direct_tool_tasks:
+            return
+        self._direct_preempt_before_seq = max(self._direct_preempt_before_seq, self._tool_call_seq + 1)
+        running = [t for t in list(self._direct_tool_tasks) if t is not cur and not t.done()]
+        if not running:
+            return
+        done, pending = await asyncio.wait(running, timeout=timeout_sec)
+        for t in done:
+            if not t.cancelled():
+                with contextlib.suppress(Exception):
+                    t.exception()
+        if pending:
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _push_specialist_raw_frame(
+        self,
+        raw_frame: dict[str, Any] | None,
+        *,
+        reason: str,
+        tap_xy: tuple[int, int] | None = None,
+    ) -> bool:
+        if raw_frame is None or not self.vision.is_running or self.vision.is_paused:
+            return False
+        push_raw_fn = getattr(self.vision, "push_raw_frame", None)
+        if not callable(push_raw_fn):
+            return False
+        pushed = bool(
+            await push_raw_fn(
+                raw_frame,
+                annotate_som=True,
+                click_echo_xy=tap_xy,
+                reason=reason,
+                force=True,
+            )
+        )
+        if pushed:
+            self.metrics["sync_vision_pushes"] += 1
+        return pushed
+
+    async def _dispatch_specialist_tool(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        call_id: str = "",
+    ) -> tuple[dict[str, Any], str]:
+        """Dispatch clean intent-level Voice Copilot tools through the calibrated specialist pipeline."""
+        self.metrics["specialist_calls"] += 1
+        now_act = time.monotonic()
+
+        if name != "phone_look_screen" and self._is_echo_triggered_ghost_action(name, now_act):
+            self.metrics["echo_suppressed_actions"] += 1
+            await self._emit_ui("echo_action_suppressed", {"tool": name})
+            return (
+                {
+                    "ok": False,
+                    "error": "echo_triggered_action_suppressed",
+                    "message": "Ignored suspected acoustic-echo phone action.",
+                },
+                "SILENT",
+            )
+
+        raw_silent = args.get("silent")
+        want_silent = bool(raw_silent) if raw_silent is not None else False
+        explicit_loud = raw_silent is False
+        spoke_already = bool(self._model_speaking or self._turn_saw_audio)
+
+        if name != "phone_look_screen":
+            self._abandon_pending_confirmation_for_new_action()
+            await self._preempt_slow_brain_for_single_lane(f"preempted_by:{name}")
+
+        prev_state = self._state
+        tok = self.phone.create_cancel_token(f"specialist:{name}")
+        tok_key = call_id or tok.task_id
+        self._vision_begin_action()
+        try:
+            self._direct_actions_in_flight += 1
+            self._active_direct_tokens[tok_key] = tok
+            try:
+                if name != "phone_look_screen":
+                    await self._set_state(AssistantState.EXECUTING_PHONE, reason=f"specialist:{name}")
+
+                if name == "phone_look_screen":
+                    include_status = bool(args.get("include_status", False))
+                    raw_frame = await self.phone.capture_vision_frame(
+                        max_width=self.config.vision.max_width,
+                        max_inline_bytes=self.config.vision.max_jpeg_bytes,
+                        fast_screenshot_only=False,
+                        force_refresh=True,
+                        cancel_token=tok,
+                    )
+                    if raw_frame is None:
+                        cb_fail = StructuredCallback(
+                            status="failed",
+                            agent="vision",
+                            intent="查看当前屏幕",
+                            summary="未能获取当前手机画面，请稍后重试。",
+                            current_view=self.working_memory.current_screen.short_label(),
+                        )
+                        return cb_fail.to_fast_brain_payload(), "WHEN_IDLE"
+                    view = self.working_memory.update_screen_from_raw(raw_frame)
+                    await self._push_specialist_raw_frame(raw_frame, reason="look_screen")
+                    extra_info: dict[str, Any] = {
+                        "package": view.package,
+                        "overlay": view.overlay_hint,
+                        "ime_visible": view.ime_visible,
+                    }
+                    if not view.privacy_redacted and view.top_texts:
+                        extra_info["visible_highlights"] = list(view.top_texts[:8])
+                    if include_status:
+                        st_res = await self.phone.get_status(include_sysinfo=True, include_ime=True, cancel_token=tok)
+                        if isinstance(st_res, dict) and st_res.get("sysinfo"):
+                            extra_info["sysinfo"] = st_res["sysinfo"]
+                    cb = StructuredCallback(
+                        status="completed",
+                        agent="vision",
+                        intent="查看当前屏幕",
+                        summary=(
+                            "当前处于隐私/密码保护页面，画面已屏蔽。"
+                            if view.privacy_redacted
+                            else f"已刷新当前画面：{view.short_label()}。"
+                        ),
+                        current_view=view.short_label(),
+                        extra=extra_info,
+                    )
+                    return cb.to_fast_brain_payload(), "WHEN_IDLE"
+
+                if name == "phone_scroll":
+                    direction = str(args.get("direction") or "down").strip().lower()
+                    amount = str(args.get("amount") or "half").strip().lower()
+                    region = str(args.get("region") or "auto").strip().lower()
+                    target_desc = str(args.get("target_description") or "").strip()
+                    intent_txt = str(args.get("intent") or "").strip() or self.working_memory.last_genuine_user_text
+                    # Honor explicit slow-brain requests or repeated correction streaks even if `intent` was omitted (L3/L4)
+                    force_verify = bool(args.get("verify", False)) or (
+                        bool(target_desc)
+                        or self.working_memory.user_recently_requested_slow_brain()
+                        or self.working_memory.user_correction_streak >= 2
+                    )
+                    cb, raw_frame = await asyncio.to_thread(
+                        self.scroll_agent.execute_sync,
+                        direction,
+                        amount=amount,
+                        region=region,
+                        target_description=target_desc,
+                        intent=intent_txt,
+                        verify=force_verify,
+                        cancel_token=tok,
+                        vision_max_width=self.config.vision.max_width,
+                        vision_max_bytes=self.config.vision.max_jpeg_bytes,
+                    )
+                elif name == "phone_quick_tap":
+                    ref_val = args.get("ref")
+                    try:
+                        ref_int = int(ref_val) if ref_val is not None else None
+                    except (TypeError, ValueError):
+                        ref_int = None
+                    allow_outbound = self.working_memory.user_recently_requested_outbound_send()
+                    cb, raw_frame = await asyncio.to_thread(
+                        self.tap_agent.quick_tap_sync,
+                        str(args.get("target") or ""),
+                        ref=ref_int,
+                        app=str(args.get("app") or ""),
+                        setting=str(args.get("setting") or ""),
+                        double_tap=bool(args.get("double_tap", False)),
+                        allow_outbound_submit=allow_outbound,
+                        cancel_token=tok,
+                        vision_max_width=self.config.vision.max_width,
+                        vision_max_bytes=self.config.vision.max_jpeg_bytes,
+                    )
+                elif name == "phone_interact":
+                    allow_outbound = self.working_memory.user_recently_requested_outbound_send()
+                    act_str = str(args.get("action") or "tap").strip().lower()
+                    raw_sub = args.get("submit")
+                    eff_submit = (act_str == "type_and_send") if raw_sub is None else bool(raw_sub)
+                    cb, raw_frame = await asyncio.to_thread(
+                        self.tap_agent.interact_sync,
+                        act_str,
+                        str(args.get("intent") or ""),
+                        text=str(args.get("text") or ""),
+                        submit=eff_submit,
+                        clear_first=bool(args.get("clear_first", False)),
+                        verify=bool(args.get("verify", True)),
+                        allow_outbound_submit=allow_outbound,
+                        cancel_token=tok,
+                        vision_max_width=self.config.vision.max_width,
+                        vision_max_bytes=self.config.vision.max_jpeg_bytes,
+                    )
+                else:
+                    return {"ok": False, "error": f"unknown_specialist:{name}"}, "WHEN_IDLE"
+            except Exception as exc:
+                is_cancel = is_task_cancelled_exception(exc)
+                if name != "phone_look_screen":
+                    await self._set_state(
+                        AssistantState.EXECUTING_PHONE
+                        if self._is_slow_brain_running()
+                        else (AssistantState.LISTENING if is_cancel else prev_state),
+                        reason="specialist_cancelled" if is_cancel else "specialist_error",
+                    )
+                if is_cancel:
+                    return {"ok": False, "status": "cancelled", "error": "task_cancelled"}, "SILENT"
+                return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, "WHEN_IDLE"
+            finally:
+                self._active_direct_tokens.pop(tok_key, None)
+                self._direct_actions_in_flight = max(0, self._direct_actions_in_flight - 1)
+
+            await self._emit_ui("specialist_callback", cb.to_fast_brain_payload())
+
+            if cb.need_confirm and isinstance(cb.confirmation, dict):
+                self.vision.pause()
+                await self._set_state(AssistantState.NEED_CONFIRM, reason=f"specialist_guard_blocked:{name}")
+                await self._emit_ui("confirm_required", cb.confirmation)
+                payload = cb.to_fast_brain_payload()
+                conf = cb.confirmation
+                payload["instruction"] = (
+                    f"该操作（{conf.get('action_summary')}）触发了安全防护，请立刻口头向用户说明风险并询问是否确认；"
+                    f"仅在用户明确同意后调用 phone_confirm_action(decision='approve', confirm_token='{conf.get('confirm_token')}')。"
+                )
+                return payload, "INTERRUPT"
+
+            if cb.status == "cancelled":
+                await self._set_state(
+                    AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
+                    reason=f"specialist_cancelled:{name}",
+                )
+                return cb.to_fast_brain_payload(), "SILENT"
+
+            await self._set_state(
+                AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else AssistantState.LISTENING,
+                reason=f"specialist_done:{name}",
+            )
+
+            raw_xy = cb.extra.get("tap_xy")
+            tap_xy = (
+                (int(raw_xy[0]), int(raw_xy[1]))
+                if isinstance(raw_xy, (list, tuple)) and len(raw_xy) == 2
+                else None
+            )
+            await self._push_specialist_raw_frame(raw_frame, reason=f"specialist:{name}", tap_xy=tap_xy)
+
+            auto_silent = (
+                not explicit_loud
+                and (spoke_already or self._model_speaking or self._turn_saw_audio)
+                and name == "phone_scroll"
+                and cb.ok
+                and not cb.extra.get("reached_boundary")
+                and not cb.suggestion
+            )
+            return cb.to_fast_brain_payload(), ("SILENT" if (want_silent or auto_silent) else "WHEN_IDLE")
+        finally:
+            self._vision_end_action()
+
     async def _dispatch_direct_hand_eye_tool(
         self,
         name: str,
@@ -1643,9 +2175,9 @@ class DualBrainOrchestrator:
         explicit_loud = raw_silent is False
         spoke_already = bool(self._model_speaking or self._turn_saw_audio)
 
-        # Defense-in-depth echo-duplicate swipe suppression: if the exact same swipe direction arrives
-        # within 2.5s of swipe #1 start AND only suspected assistant self-echo (no genuine user speech)
-        # occurred after swipe #1 started, suppress the ghost duplicate without blocking user swipes.
+        # Defense-in-depth echo suppression:
+        # 1) Exact duplicate swipe within 2.5s (legacy signature preserved for telemetry & tests)
+        # 2) Any other mutating direct tool triggered solely by suspected acoustic self-echo!
         now_act = time.monotonic()
         if name == "phone_swipe":
             dir_sig = str(args.get("direction") or "").strip().lower()
@@ -1667,6 +2199,20 @@ class DualBrainOrchestrator:
                         },
                         "SILENT",
                     )
+        if name != "phone_read_screen" and self._is_echo_triggered_ghost_action(name, now_act):
+            self.metrics["echo_suppressed_actions"] += 1
+            await self._emit_ui("echo_action_suppressed", {"tool": name})
+            return (
+                {
+                    "ok": False,
+                    "error": "echo_triggered_action_suppressed",
+                    "message": "Ignored suspected acoustic-echo phone action.",
+                },
+                "SILENT",
+            )
+        if name != "phone_read_screen":
+            self._abandon_pending_confirmation_for_new_action()
+            await self._preempt_slow_brain_for_single_lane(f"preempted_by:{name}")
 
         prev_state = self._state
         tok = self.phone.create_cancel_token(f"direct:{name}")
@@ -1702,7 +2248,10 @@ class DualBrainOrchestrator:
                 )
             except Exception as exc:
                 if name != "phone_read_screen":
-                    await self._set_state(prev_state, reason="direct_error")
+                    await self._set_state(
+                        AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else prev_state,
+                        reason="direct_error",
+                    )
                 return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, "WHEN_IDLE"
             finally:
                 self._active_direct_tokens.pop(tok_key, None)
@@ -1735,6 +2284,11 @@ class DualBrainOrchestrator:
                 if isinstance(raw_xy, (list, tuple)) and len(raw_xy) == 2
                 else None
             )
+
+            if raw_frame is not None:
+                self.working_memory.update_screen_from_raw(raw_frame)
+            elif isinstance(res.get("post_screen"), dict):
+                self.working_memory.update_screen_from_summary(res.get("post_screen"))
 
             # Push the already-captured raw frame synchronously BEFORE returning `toolResponse` so Live's
             # visual eyes (JPEG + SoM + click-echo) and text eyes (`post_screen.elements`) stay 100% synced
@@ -1823,17 +2377,16 @@ class DualBrainOrchestrator:
 
     async def _start_slow_brain_task(self, *, goal: str, complexity: str, call_id: str) -> dict[str, Any]:
         self._consecutive_direct_failures = 0
-        # Cancel any previous slow-brain background task before launching the new one
-        if self._is_slow_brain_running():
-            self.phone.interrupt(reason=f"preempted_by:{goal[:24]}")
-            if self._slow_bg_task is not None:
-                self._slow_bg_task.cancel()
-                await asyncio.gather(self._slow_bg_task, return_exceptions=True)
+        self._abandon_pending_confirmation_for_new_action()
+        # Enforce single-phone exclusivity: cancel & await in-flight direct/specialist tasks AND prior slow task (H2/H5)
+        await self._preempt_direct_tasks_for_single_lane(f"preempted_by_slow:{goal[:24]}")
+        await self._preempt_slow_brain_for_single_lane(f"preempted_by:{goal[:24]}")
 
         tok = self.phone.tasks.begin_task(f"slow:{goal[:32]}", preempt_current=True)
         self._slow_bg_call_id = call_id
+        context_text = self.working_memory.build_execution_context_text()
         self._slow_bg_task = asyncio.create_task(
-            self._run_slow_brain_bg(goal=goal, complexity=complexity, cancel_token=tok),
+            self._run_slow_brain_bg(goal=goal, complexity=complexity, cancel_token=tok, context_text=context_text),
             name=f"tspi-slow-{tok.task_id}",
         )
         await self._set_state(AssistantState.EXECUTING_PHONE, reason=f"slow_task:{tok.task_id}")
@@ -1841,18 +2394,40 @@ class DualBrainOrchestrator:
             "phone_task",
             {"task_id": tok.task_id, "status": "started", "goal": goal, "complexity": complexity},
         )
-        return {
-            "ok": True,
-            "status": "started",
-            "task_id": tok.task_id,
-            "goal": goal,
-            "complexity": complexity,
-            "instruction": "后台专家已开始执行，请简短口头告知用户正在处理，不要编造尚未完成的结果。",
-        }
+        cb = StructuredCallback(
+            status="started",
+            agent="task_agent",
+            intent=goal,
+            summary="已交给慢脑专家在后台规划执行，您可以继续和我聊天或随时打断。",
+            current_view=self.working_memory.current_screen.short_label(),
+            extra={
+                "task_id": tok.task_id,
+                "goal": goal,
+                "complexity": complexity,
+                "instruction": "后台专家已开始执行，请简短口头告知用户正在处理，不要编造尚未完成的结果。",
+            },
+        )
+        return cb.to_fast_brain_payload()
 
-    async def _run_slow_brain_bg(self, *, goal: str, complexity: str, cancel_token: Any) -> None:
+    async def _run_slow_brain_bg(
+        self,
+        *,
+        goal: str,
+        complexity: str,
+        cancel_token: Any,
+        context_text: str = "",
+    ) -> None:
         try:
-            res = await self.slow_brain.run_task(goal, complexity=complexity, cancel_token=cancel_token)
+            try:
+                res = await self.slow_brain.run_task(
+                    goal,
+                    complexity=complexity,
+                    cancel_token=cancel_token,
+                    context_text=context_text,
+                )
+            except TypeError:
+                # Backward compatibility with custom test doubles overriding `run_task(goal, complexity=..., cancel_token=...)`
+                res = await self.slow_brain.run_task(goal, complexity=complexity, cancel_token=cancel_token)
         except asyncio.CancelledError:
             self.phone.tasks.finish_task(cancel_token, status="cancelled")
             await self._emit_ui("phone_task", {"task_id": cancel_token.task_id, "status": "cancelled", "goal": goal})
@@ -1919,19 +2494,45 @@ class DualBrainOrchestrator:
             await self._notify_live_background(notice)
             return
 
+        cur_task = asyncio.current_task()
+        other_slow_running = (
+            self._slow_bg_task is not None
+            and self._slow_bg_task is not cur_task
+            and not self._slow_bg_task.done()
+        )
         if self.is_session_active and not self._ending_session:
             if self.phone.pending_confirmation is None:
                 self.vision.resume()
-            if self._state == AssistantState.EXECUTING_PHONE:
+            if (
+                self._state == AssistantState.EXECUTING_PHONE
+                and not self._direct_action_in_flight
+                and not other_slow_running
+            ):
                 await self._set_state(AssistantState.LISTENING, reason=f"slow_brain_{res.status}")
-            self.vision.notify_action_completed("slow_brain_done")
+            if res.status != "cancelled":
+                self.vision.notify_action_completed("slow_brain_done")
 
-        if res.status == "completed":
-            notice = f"[系统通知·后台手机任务已完成] 目标：{res.goal}；结果：{res.summary}。请用一两句简短口语告知用户。"
-            await self._notify_live_background(notice)
-        elif res.status == "failed":
-            notice = f"[系统通知·后台手机任务失败] 目标：{res.goal}；原因：{res.summary}。请简短告知用户。"
-            await self._notify_live_background(notice)
+        self.working_memory.record_action(
+            ActionRecord(
+                agent="task_agent",
+                intent=res.goal,
+                status=res.status,
+                what_changed=res.summary[:100],
+                elapsed_ms=res.elapsed_ms,
+            )
+        )
+        cb = StructuredCallback(
+            status=res.status,
+            agent="task_agent",
+            intent=res.goal,
+            summary=res.summary,
+            current_view=self.working_memory.current_screen.short_label(),
+            elapsed_ms=res.elapsed_ms,
+            steps=res.steps,
+        )
+        await self._emit_ui("specialist_callback", cb.to_fast_brain_payload())
+        if res.status in ("completed", "failed"):
+            await self._notify_live_background(cb.to_bg_notice_text())
 
     def _can_deliver_bg_notice_now(self) -> bool:
         transport = self._transport
@@ -2145,6 +2746,7 @@ class DualBrainOrchestrator:
 
     async def interrupt_all(self, *, reason: str = "user_interrupt") -> dict[str, Any]:
         """Preempt any in-flight phone task (<2ms) and flush outgoing TTS playback immediately."""
+        self._direct_preempt_before_seq = max(self._direct_preempt_before_seq, self._tool_call_seq + 1)
         self._cancel_active_direct_tokens(reason)
         phone_res = self.phone.interrupt(reason=reason)
         dropped = await self.audio.flush_playback()
@@ -2195,6 +2797,7 @@ class DualBrainOrchestrator:
         await self._emit_ui("confirm_resolved", {"decision": "approve", "action_summary": pending.action_summary})
 
         if pending.source == "direct":
+            await self._preempt_slow_brain_for_single_lane(f"preempted_by_confirm:{pending.replay_kind}")
             self._vision_begin_action()
             try:
                 self._direct_actions_in_flight += 1
@@ -2264,6 +2867,18 @@ class DualBrainOrchestrator:
                     raw_frame is not None and (raw_frame.get("flag_secure") or raw_frame.get("has_password"))
                 )
                 pushed_sync = False
+                if raw_frame is not None:
+                    self.working_memory.update_screen_from_raw(raw_frame)
+                elif isinstance(res.get("post_screen"), dict):
+                    self.working_memory.update_screen_from_summary(res.get("post_screen"))
+                if res.get("ok"):
+                    self.working_memory.record_action(
+                        ActionRecord(
+                            agent="direct",
+                            intent=f"confirm:{pending.replay_kind}",
+                            status="completed",
+                        )
+                    )
                 if raw_frame is not None and self.vision.is_running and not self.vision.is_paused and not self._ending_session:
                     push_raw_fn = getattr(self.vision, "push_raw_frame", None)
                     if callable(push_raw_fn):
@@ -2297,6 +2912,7 @@ class DualBrainOrchestrator:
                 self._vision_end_action()
 
         if pending.source == "fastpath":
+            await self._preempt_slow_brain_for_single_lane("preempted_by_confirm:fastpath")
             self._direct_actions_in_flight += 1
             tok = self.phone.create_cancel_token("confirm:fastpath")
             tok_key = call_id or tok.task_id
@@ -2352,6 +2968,8 @@ class DualBrainOrchestrator:
             return {"ok": bool(res.get("executed", False)), "decision": "approved", "source": "fastpath", "result": res}
 
         if pending.source == "slow_brain":
+            await self._preempt_direct_tasks_for_single_lane("preempted_by_confirm_resume")
+            await self._preempt_slow_brain_for_single_lane("preempted_by_confirm_resume")
             self._slow_bg_call_id = call_id or self._slow_bg_call_id
             self._slow_bg_task = asyncio.create_task(
                 self._run_slow_brain_resume_bg(pending=pending),
@@ -2390,10 +3008,12 @@ class DualBrainOrchestrator:
                 await asyncio.sleep(poll)
                 if not self.is_session_active or self._ending_session:
                     break
-                if self._state == AssistantState.NEED_CONFIRM and self.phone.pending_confirmation is None:
-                    # Confirmation TTL expired: resume Live Vision and exit NEED_CONFIRM cleanly (H3)
-                    self.vision.resume()
-                    await self._set_state(AssistantState.LISTENING, reason="confirm_expired")
+                if self.phone.pending_confirmation is None:
+                    if self.vision.is_paused:
+                        self.vision.resume()
+                    if self._state == AssistantState.NEED_CONFIRM:
+                        # Confirmation TTL expired: resume Live Vision and exit NEED_CONFIRM cleanly (H3/M3)
+                        await self._set_state(AssistantState.LISTENING, reason="confirm_expired")
                 if self._is_slow_brain_running() or self._direct_action_in_flight:
                     self._touch_activity()
                     continue
@@ -2425,6 +3045,9 @@ class DualBrainOrchestrator:
             self._direct_actions_in_flight = 0
             self._pending_bg_notices.clear()
             self._input_transcript_chunks.clear()
+            self._echo_input_chunks.clear()
+            self._pending_user_turn_frags.clear()
+            self.working_memory.clear()
             self._user_speaking_until = 0.0
 
             cur = asyncio.current_task()
@@ -2519,6 +3142,7 @@ class DualBrainOrchestrator:
     async def shutdown(self) -> None:
         """Unconditional zero-residue shutdown of all subsystems."""
         self._stop_requested = True
+        self._direct_preempt_before_seq = max(self._direct_preempt_before_seq, self._tool_call_seq + 1)
         self._cancel_active_direct_tokens("orchestrator_shutdown")
         self.phone.interrupt("orchestrator_shutdown")
         if self._slow_bg_task is not None and not self._slow_bg_task.done():

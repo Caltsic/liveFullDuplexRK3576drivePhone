@@ -331,7 +331,7 @@ def test_orchestrator_l0_slow_brain_guard_barge_in_and_graceful_hangup() -> None
         tr.push_event(VoiceEvent(kind="turn_complete"))
         await asyncio.sleep(0.1)
         assert slow.resumed_tokens == ["tok_pay_42"]
-        assert any("后台手机任务已完成" in t for t in tr.sent_text_turns)
+        assert any("[执行回调·task_agent·completed]" in t for t in tr.sent_text_turns)
 
         # 4) Graceful end_voice_session:
         # Real `models/gemini-4-live` emits `toolCall(end_voice_session)` (audio=0) followed by a
