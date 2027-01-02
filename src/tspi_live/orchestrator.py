@@ -453,8 +453,7 @@ class DualBrainOrchestrator:
         self._slow_bg_call_id: str | None = None
         self._direct_tool_lock = asyncio.Lock()
         self._direct_tool_tasks: set[asyncio.Task[None]] = set()
-        self._slow_launch_tasks: set[asyncio.Task[None]] = set()
-        self._direct_preempt_seq: int = 0
+        self._direct_preempt_before_seq: int = 0
         self._cancelled_call_ids: set[str] = set()
         self._active_direct_tokens: dict[str, Any] = {}
 
@@ -1523,6 +1522,8 @@ class DualBrainOrchestrator:
         def _needs_bg_dispatch(c: ToolCallItem) -> bool:
             if c.name in DIRECT_HAND_EYE_TOOLS or c.name in SPECIALIST_INTENT_TOOLS:
                 return True
+            if c.name in ("phone_execute_task", "delegate_deep_task", "phone_run_task"):
+                return True
             if c.name == "phone_quick_action":
                 cmd = str(c.args.get("command") or "").strip()
                 return not self.phone.is_interrupt_utterance(cmd)
@@ -1541,13 +1542,18 @@ class DualBrainOrchestrator:
             self._subturn_pending_seq = call_seq
 
         if has_bg and not has_inline_control:
-            batch_preempt_seq = self._direct_preempt_seq
+            # For non-echo slow-brain launches, immediately mark all strictly earlier queued batches
+            # (`call_seq < this_seq`) preempted and signal `<2 ms` cancellation synchronously on
+            # `_recv_loop`, then serialize ALL launches/specialists/confirms through `_direct_tool_lock` (R2-H1).
+            if has_slow_launch and not self._is_echo_triggered_ghost_action("phone_execute_task", time.monotonic()):
+                self._direct_preempt_before_seq = max(self._direct_preempt_before_seq, call_seq)
+                self._cancel_active_direct_tokens("preempted_by_slow_launch")
+                self.phone.interrupt(reason="preempted_by_slow_launch")
             task = asyncio.create_task(
                 self._run_direct_tool_batch(
                     transport,
                     calls,
                     call_seq=call_seq,
-                    preempt_seq=batch_preempt_seq,
                 ),
                 name="tspi-live-direct-tools",
             )
@@ -1555,34 +1561,7 @@ class DualBrainOrchestrator:
             task.add_done_callback(self._direct_tool_tasks.discard)
             return
 
-        if has_slow_launch and not has_inline_control:
-            # Dispatch slow-brain launch off `_recv_loop` so preemption unwinding never stalls
-            # `<2 ms` barge-in (`interrupted` / ASR stop / `tool_call_cancellation`) (H2).
-            task = asyncio.create_task(
-                self._run_slow_launch_batch(transport, calls, call_seq=call_seq),
-                name="tspi-live-slow-launch",
-            )
-            self._slow_launch_tasks.add(task)
-            task.add_done_callback(self._slow_launch_tasks.discard)
-            return
-
         await self._execute_and_respond_tool_batch(transport, calls, call_seq=call_seq)
-
-    async def _run_slow_launch_batch(
-        self,
-        transport: VoiceTransport,
-        calls: tuple[ToolCallItem, ...],
-        *,
-        call_seq: int,
-    ) -> None:
-        try:
-            if self._transport is not transport or not transport.is_connected or self._ending_session:
-                return
-            await self._execute_and_respond_tool_batch(transport, calls, call_seq=call_seq)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            await self._emit_ui("session_error", {"error": f"slow_launch_batch_error: {exc}"})
 
     async def _respond_preempted_batch_silent(
         self,
@@ -1591,7 +1570,7 @@ class DualBrainOrchestrator:
         *,
         call_seq: int,
     ) -> None:
-        """Respond `SILENT` cancelled for every `call_id` in a preempted queued direct batch (H2)."""
+        """Respond `SILENT` cancelled for every `call_id` in a preempted queued direct batch (H2/R2-H1)."""
         responses: list[dict[str, Any]] = []
         for call in calls:
             if call.call_id in self._cancelled_call_ids:
@@ -1626,13 +1605,12 @@ class DualBrainOrchestrator:
         calls: tuple[ToolCallItem, ...],
         *,
         call_seq: int,
-        preempt_seq: int = 0,
     ) -> None:
         try:
             async with self._direct_tool_lock:
                 if self._transport is not transport or not transport.is_connected or self._ending_session:
                     return
-                if preempt_seq < self._direct_preempt_seq:
+                if call_seq < self._direct_preempt_before_seq:
                     await self._respond_preempted_batch_silent(transport, calls, call_seq=call_seq)
                     return
                 await self._execute_and_respond_tool_batch(transport, calls, call_seq=call_seq)
@@ -1921,20 +1899,17 @@ class DualBrainOrchestrator:
                 await asyncio.gather(*pending, return_exceptions=True)
 
     async def _preempt_direct_tasks_for_single_lane(self, reason: str, *, timeout_sec: float = 2.0) -> None:
-        """Signal `cancel_token` + bump preemption epoch and await active worker unwinding (H2/R2-1).
+        """Signal `cancel_token` and await active worker unwinding when called outside `_direct_tool_lock`.
 
-        - Increments `_direct_preempt_seq` so queued batches waiting on `_direct_tool_lock` never
-          touch `PhoneController` after lock release and still deliver `SILENT` cancelled `toolResponse`s.
-        - Never awaits other `_direct_tool_tasks` while the caller itself holds `_direct_tool_lock`
-          (avoiding a 2.0s self-deadlock on confirm replay or mixed batches).
+        All direct actions, confirm replays, and slow-brain launches serialize on `_direct_tool_lock`,
+        so when the caller already holds `_direct_tool_lock`, no peer direct task can execute concurrently;
+        only direct API calls invoked outside `_direct_tool_lock` need to mark cutoff & await unwinding.
         """
-        self._direct_preempt_seq += 1
         self._cancel_active_direct_tokens(reason)
         cur = asyncio.current_task()
         if self._direct_tool_lock.locked() and cur in self._direct_tool_tasks:
-            # Caller holds `_direct_tool_lock`: queued tasks cannot run until we release the lock,
-            # and they will immediately emit SILENT cancelled responses via `_direct_preempt_seq`.
             return
+        self._direct_preempt_before_seq = max(self._direct_preempt_before_seq, self._tool_call_seq + 1)
         running = [t for t in list(self._direct_tool_tasks) if t is not cur and not t.done()]
         if not running:
             return
@@ -2771,14 +2746,10 @@ class DualBrainOrchestrator:
 
     async def interrupt_all(self, *, reason: str = "user_interrupt") -> dict[str, Any]:
         """Preempt any in-flight phone task (<2ms) and flush outgoing TTS playback immediately."""
-        self._direct_preempt_seq += 1
+        self._direct_preempt_before_seq = max(self._direct_preempt_before_seq, self._tool_call_seq + 1)
         self._cancel_active_direct_tokens(reason)
         phone_res = self.phone.interrupt(reason=reason)
         dropped = await self.audio.flush_playback()
-        cur = asyncio.current_task()
-        for t in list(self._slow_launch_tasks):
-            if t is not cur and not t.done():
-                t.cancel()
         if self._is_slow_brain_running() and self._slow_bg_task is not None:
             self._slow_bg_task.cancel()
         self._clear_pending_confirmation()
@@ -3095,12 +3066,11 @@ class DualBrainOrchestrator:
             self._clear_pending_confirmation()
             self._cancel_active_direct_tokens(f"session_closed:{reason}")
 
-            for task in list(self._direct_tool_tasks) + list(self._slow_launch_tasks):
+            for task in list(self._direct_tool_tasks):
                 if task is not cur and not task.done():
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
             self._direct_tool_tasks.clear()
-            self._slow_launch_tasks.clear()
             self._cancelled_call_ids.clear()
             self._active_direct_tokens.clear()
 
@@ -3172,14 +3142,9 @@ class DualBrainOrchestrator:
     async def shutdown(self) -> None:
         """Unconditional zero-residue shutdown of all subsystems."""
         self._stop_requested = True
-        self._direct_preempt_seq += 1
+        self._direct_preempt_before_seq = max(self._direct_preempt_before_seq, self._tool_call_seq + 1)
         self._cancel_active_direct_tokens("orchestrator_shutdown")
         self.phone.interrupt("orchestrator_shutdown")
-        for t in list(self._slow_launch_tasks):
-            if not t.done():
-                t.cancel()
-                await asyncio.gather(t, return_exceptions=True)
-        self._slow_launch_tasks.clear()
         if self._slow_bg_task is not None and not self._slow_bg_task.done():
             self._slow_bg_task.cancel()
             await asyncio.gather(self._slow_bg_task, return_exceptions=True)

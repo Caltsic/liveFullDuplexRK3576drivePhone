@@ -1048,8 +1048,8 @@ def test_pr7_stage1_regressions_h1_to_h5_m1_to_m4_l1_to_l4() -> None:
             ov_tr,  # type: ignore[arg-type]
             (ToolCallItem(call_id="c_task", name="phone_execute_task", args={"goal": "接管复杂任务"}),),
         )
-        if ov_orch._slow_launch_tasks:
-            await asyncio.gather(*list(ov_orch._slow_launch_tasks), return_exceptions=True)
+        if ov_orch._direct_tool_tasks:
+            await asyncio.gather(*list(ov_orch._direct_tool_tasks), return_exceptions=True)
         if ov_orch._slow_bg_task is not None:
             await ov_orch._slow_bg_task
         assert overlap_flag is False
@@ -1210,8 +1210,6 @@ def test_pr7_stage2_regressions_h1_to_h4_m1_to_m4_l1_to_l3() -> None:
         t_recv = time.perf_counter()
         await q_orch._handle_tool_calls(q_tr, (ToolCallItem(call_id="q3_task", name="phone_execute_task", args={"goal": "接管"}),))  # type: ignore[arg-type]
         assert (time.perf_counter() - t_recv) < 0.2
-        if q_orch._slow_launch_tasks:
-            await asyncio.gather(*list(q_orch._slow_launch_tasks), return_exceptions=True)
         if q_orch._direct_tool_tasks:
             await asyncio.gather(*list(q_orch._direct_tool_tasks), return_exceptions=True)
         if q_orch._slow_bg_task is not None:
@@ -1413,5 +1411,175 @@ def test_pr7_stage2_regressions_h1_to_h4_m1_to_m4_l1_to_l3() -> None:
         res_r = l2_sb.resume_after_confirmation_sync(res_p.confirmation.confirm_token)
         assert res_r.status == "completed"
         assert len(l2_ctrl.swipe_calls) == 1 and l2_ctrl.swipe_calls[0]["y1"] == pinned_y1
+
+        # R2-H1 (all 3 serialization races) + R2-M1 (polite clause-prefixed denials)
+        # Race 1: Back-to-back phone_execute_task launches while a0 runs MUST NEVER overlap!
+        r2_lock = threading.Lock()
+        r2_active = 0
+        r2_overlap = False
+        a0_started = threading.Event()
+
+        class _SerialSlowBrain(_RecordingSlowBrain):
+            def run_task_sync(self, goal: str, *, cancel_token: Any = None, **kw: Any) -> SlowBrainResult:
+                nonlocal r2_active, r2_overlap
+                with r2_lock:
+                    r2_active += 1
+                    if r2_active > 1:
+                        r2_overlap = True
+                if goal == "a0":
+                    a0_started.set()
+                try:
+                    for _ in range(30):
+                        if cancel_token is not None and bool(getattr(cancel_token, "is_cancelled", False)):
+                            break
+                        time.sleep(0.01)
+                    if cancel_token is not None and bool(getattr(cancel_token, "is_cancelled", False)):
+                        return SlowBrainResult(
+                            status="cancelled",
+                            task_id="c",
+                            goal=goal,
+                            model="gemini-helium-low",
+                            summary="cancelled",
+                            steps=0,
+                            elapsed_ms=10.0,
+                        )
+                    return super().run_task_sync(goal, cancel_token=cancel_token, **kw)
+                finally:
+                    with r2_lock:
+                        r2_active -= 1
+
+            async def run_task(self, goal: str, *, cancel_token: Any = None, **kw: Any) -> SlowBrainResult:
+                return await asyncio.to_thread(self.run_task_sync, goal, cancel_token=cancel_token, **kw)
+
+        s_tr = _Tr()
+        s_orch = DualBrainOrchestrator(
+            cfg,
+            audio_io=NullAudioIO(),
+            phone_bridge=PhoneBridge(controller=_FakeCtrl(), fastpath=_NoopFastPath()),
+            slow_brain=_SerialSlowBrain(),  # type: ignore[arg-type]
+        )
+        s_orch._transport = s_tr  # type: ignore[assignment]
+        await s_orch._handle_tool_calls(s_tr, (ToolCallItem(call_id="a0", name="phone_execute_task", args={"goal": "a0"}),))  # type: ignore[arg-type]
+        await asyncio.to_thread(a0_started.wait, 2.0)
+        assert a0_started.is_set()
+        await s_orch._handle_tool_calls(s_tr, (ToolCallItem(call_id="a1", name="phone_execute_task", args={"goal": "a1"}),))  # type: ignore[arg-type]
+        await s_orch._handle_tool_calls(s_tr, (ToolCallItem(call_id="a2", name="phone_execute_task", args={"goal": "a2"}),))  # type: ignore[arg-type]
+        if s_orch._direct_tool_tasks:
+            await asyncio.gather(*list(s_orch._direct_tool_tasks), return_exceptions=True)
+        if s_orch._slow_bg_task is not None:
+            await s_orch._slow_bg_task
+        assert r2_overlap is False
+        s_ids = {r["id"]: r for r in s_tr.responses}
+        assert {"a0", "a1", "a2"}.issubset(s_ids.keys())
+
+        # Race 2: b1_scroll -> b2_slow -> b3_scroll MUST NEVER overlap on PhoneController!
+        b_lock = threading.Lock()
+        b_active = 0
+        b_overlap = False
+        b1_entered = threading.Event()
+
+        class _BCheckCtrl(_FakeCtrl):
+            def swipe(self, **kw: Any) -> dict[str, Any]:
+                nonlocal b_active, b_overlap
+                tok = kw.get("cancel_token")
+                with b_lock:
+                    b_active += 1
+                    if b_active > 1:
+                        b_overlap = True
+                if not b1_entered.is_set():
+                    b1_entered.set()
+                    for _ in range(30):
+                        if tok is not None and bool(getattr(tok, "is_cancelled", False)):
+                            break
+                        time.sleep(0.01)
+                    time.sleep(0.02)
+                try:
+                    if tok is not None and hasattr(tok, "check"):
+                        tok.check()
+                    return {"ok": True}
+                finally:
+                    with b_lock:
+                        b_active -= 1
+
+        class _BCheckSB(_RecordingSlowBrain):
+            def run_task_sync(self, goal: str, *, cancel_token: Any = None, **kw: Any) -> SlowBrainResult:
+                nonlocal b_active, b_overlap
+                with b_lock:
+                    b_active += 1
+                    if b_active > 1:
+                        b_overlap = True
+                try:
+                    for _ in range(20):
+                        if cancel_token is not None and bool(getattr(cancel_token, "is_cancelled", False)):
+                            break
+                        time.sleep(0.01)
+                    return super().run_task_sync(goal, cancel_token=cancel_token, **kw)
+                finally:
+                    with b_lock:
+                        b_active -= 1
+
+            async def run_task(self, goal: str, *, cancel_token: Any = None, **kw: Any) -> SlowBrainResult:
+                return await asyncio.to_thread(self.run_task_sync, goal, cancel_token=cancel_token, **kw)
+
+        b_tr = _Tr()
+        b_orch = DualBrainOrchestrator(
+            cfg,
+            audio_io=NullAudioIO(),
+            phone_bridge=PhoneBridge(controller=_BCheckCtrl(), fastpath=_NoopFastPath()),
+            slow_brain=_BCheckSB(),  # type: ignore[arg-type]
+        )
+        b_orch._transport = b_tr  # type: ignore[assignment]
+        await b_orch._handle_tool_calls(b_tr, (ToolCallItem(call_id="b1", name="phone_scroll", args={"direction": "down"}),))  # type: ignore[arg-type]
+        await asyncio.to_thread(b1_entered.wait, 2.0)
+        await b_orch._handle_tool_calls(b_tr, (ToolCallItem(call_id="b2", name="phone_execute_task", args={"goal": "b2"}),))  # type: ignore[arg-type]
+        await b_orch._handle_tool_calls(b_tr, (ToolCallItem(call_id="b3", name="phone_scroll", args={"direction": "up"}),))  # type: ignore[arg-type]
+        if b_orch._direct_tool_tasks:
+            await asyncio.gather(*list(b_orch._direct_tool_tasks), return_exceptions=True)
+        if b_orch._slow_bg_task is not None:
+            await b_orch._slow_bg_task
+        assert b_overlap is False
+        b_ids = {r["id"]: r for r in b_tr.responses}
+        assert {"b1", "b2", "b3"}.issubset(b_ids.keys())
+
+        # Race 3: interrupt_all while c2_slow is queued behind c1_scroll MUST NOT drop c2_slow's toolResponse!
+        c1_entered = threading.Event()
+
+        class _C1Ctrl(_FakeCtrl):
+            def swipe(self, **kw: Any) -> dict[str, Any]:
+                tok = kw.get("cancel_token")
+                c1_entered.set()
+                for _ in range(30):
+                    if tok is not None and bool(getattr(tok, "is_cancelled", False)):
+                        break
+                    time.sleep(0.01)
+                if tok is not None and hasattr(tok, "check"):
+                    tok.check()
+                return {"ok": True}
+
+        c_tr = _Tr()
+        c_orch = DualBrainOrchestrator(
+            cfg,
+            audio_io=NullAudioIO(),
+            phone_bridge=PhoneBridge(controller=_C1Ctrl(), fastpath=_NoopFastPath()),
+            slow_brain=h1_sb,  # type: ignore[arg-type]
+        )
+        c_orch._transport = c_tr  # type: ignore[assignment]
+        await c_orch._handle_tool_calls(c_tr, (ToolCallItem(call_id="c1", name="phone_scroll", args={"direction": "down"}),))  # type: ignore[arg-type]
+        await asyncio.to_thread(c1_entered.wait, 2.0)
+        await c_orch._handle_tool_calls(c_tr, (ToolCallItem(call_id="c2", name="phone_execute_task", args={"goal": "c2"}),))  # type: ignore[arg-type]
+        await c_orch.interrupt_all(reason="user_stop")
+        if c_orch._direct_tool_tasks:
+            await asyncio.gather(*list(c_orch._direct_tool_tasks), return_exceptions=True)
+        c_ids = {r["id"]: r for r in c_tr.responses}
+        assert "c1" in c_ids and "c2" in c_ids
+        assert c_ids["c2"]["scheduling"] == "SILENT" and c_ids["c2"]["response"]["status"] == "cancelled"
+
+        # R2-M1: Polite clause-prefixed denials MUST clear pending outbound confirmation (NEVER unlock send!)
+        for deny_phrase in ("嗯，算了", "好的，不用了", "行，取消吧", "对，不要"):
+            m_deny = SessionWorkingMemory()
+            m_deny.mark_outbound_confirmation_pending()
+            sig_d = m_deny.record_turn("user", deny_phrase)
+            assert sig_d["outbound_send_intent"] is False, f"polite denial unlocked send: {deny_phrase!r}"
+            assert m_deny.user_recently_requested_outbound_send() is False, f"still unlocked after {deny_phrase!r}"
 
     asyncio.run(_run())

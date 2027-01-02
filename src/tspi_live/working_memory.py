@@ -42,7 +42,11 @@ _AFFIRMATIVE_OUTBOUND_CONFIRM_RE = re.compile(
     re.IGNORECASE,
 )
 _NEGATIVE_OUTBOUND_DENY_RE = re.compile(
-    r"^(?:不要|别|不用|算了|取消|不是|不行|先不|no|cancel|stop|don'?t)",
+    r"^(?:不要|别|不用|算了|取消|不是|不行|先不|不发|no|cancel|stop|don'?t)",
+    re.IGNORECASE,
+)
+_INLINE_OUTBOUND_DENY_RE = re.compile(
+    r"(不用了|不要了|算了|取消吧|不发了|别发了|先不发|先不要|don'?t\s+(?:send|post|publish))",
     re.IGNORECASE,
 )
 _COMMENT_DRAWER_HINT_RE = re.compile(
@@ -437,10 +441,14 @@ class SessionWorkingMemory:
                     self._last_outbound_send_intent_mono = ts
                     self._pending_outbound_confirm_mono = 0.0
                 elif self._pending_outbound_confirm_mono > 0.0 and (ts - self._pending_outbound_confirm_mono) <= 20.0:
-                    # Unlock pending outbound-submit prompt on natural affirmative confirmation (H3).
-                    # Inspect the incoming utterance `clean` (not just the merged prefix) so rapid user
-                    # turns within 1.8s still recognize "是的"/"好的，发吧".
-                    if _NEGATIVE_OUTBOUND_DENY_RE.search(clean):
+                    # Unlock pending outbound-submit prompt on natural affirmative confirmation (H3),
+                    # while checking EVERY clause for polite denials ("嗯，算了", "好的，不用了", R2-M1) FIRST!
+                    clean_clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(clean) if c.strip()] or [clean]
+                    has_deny_clause = any(
+                        _NEGATIVE_OUTBOUND_DENY_RE.search(c) or _INLINE_OUTBOUND_DENY_RE.search(c)
+                        for c in clean_clauses
+                    )
+                    if has_deny_clause:
                         self._pending_outbound_confirm_mono = 0.0
                         self._last_outbound_send_intent_mono = 0.0
                     elif _AFFIRMATIVE_OUTBOUND_CONFIRM_RE.search(clean):
