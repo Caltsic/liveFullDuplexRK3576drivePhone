@@ -137,7 +137,11 @@ SLOW_BRAIN_TOOL_DECLARATIONS: list[dict[str, Any]] = [
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "direction": {"type": "STRING", "enum": ["down", "up", "left", "right"]},
+                "direction": {
+                    "type": "STRING",
+                    "enum": ["down", "up", "left", "right"],
+                    "description": "Content direction aligned with tspi_phone: down=lower, up=upper, right=next page on right, left=previous page on left.",
+                },
                 "amount": {
                     "type": "STRING",
                     "enum": ["tiny", "small", "half", "page", "fling"],
@@ -1470,6 +1474,7 @@ class PhoneBridge:
                         "package": pkg,
                         "activity": act,
                         "ui_epoch": getattr(ctrl, "ui_epoch", None),
+                        "ime_visible": bool(getattr(st, "ime_visible", False)),
                         "privacy_redacted": True,
                     }
                 return {
@@ -1496,6 +1501,7 @@ class PhoneBridge:
                             "package": pkg,
                             "activity": act,
                             "ui_epoch": getattr(ctrl, "ui_epoch", None),
+                            "ime_visible": bool(getattr(st, "ime_visible", False)),
                             "privacy_redacted": True,
                         }
                     return {
@@ -1539,6 +1545,7 @@ class PhoneBridge:
                     "package": pre_pkg,
                     "activity": pre_act,
                     "ui_epoch": pre_epoch,
+                    "ime_visible": bool(getattr(pre_st, "ime_visible", False)),
                     "privacy_redacted": True,
                 }
             return {
@@ -1572,6 +1579,7 @@ class PhoneBridge:
                         "package": pre_pkg,
                         "activity": pre_act,
                         "ui_epoch": pre_epoch,
+                        "ime_visible": bool(getattr(pre_st, "ime_visible", False)),
                         "privacy_redacted": True,
                     }
                 return {
@@ -1625,6 +1633,7 @@ class PhoneBridge:
                     "package": pkg,
                     "activity": act,
                     "ui_epoch": ui_epoch,
+                    "ime_visible": ime_visible,
                     "privacy_redacted": True,
                 }
             return {
@@ -2599,6 +2608,7 @@ class PhoneBridge:
         if eff_token is None:
             a.pop("_resume_step_index", None)
             a.pop("_resume_tap_kwargs", None)
+            a.pop("_resume_swipe_kwargs", None)
         post_obs = _optional_post_observe_kwargs(a)
 
         if name == "phone_status":
@@ -2738,6 +2748,22 @@ class PhoneBridge:
             direction = str(a.get("direction") or "down").strip().lower()
             amount = str(a.get("amount") or "half").strip().lower()
             region = str(a.get("region") or "auto").strip().lower()
+            resume_swipe_kw = a.get("_resume_swipe_kwargs") if eff_token is not None else None
+            if eff_token is not None and isinstance(resume_swipe_kw, dict) and resume_swipe_kw:
+                res = ctrl.swipe(
+                    confirm_token=eff_token,
+                    cancel_token=cancel_token,
+                    **resume_swipe_kw,
+                )
+                self.invalidate_screen_meta()
+                out_smart = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
+                out_smart["smart_scroll"] = {
+                    "direction": direction,
+                    "amount": amount,
+                    "resumed_pinned_swipe": True,
+                }
+                return out_smart, None
+
             meta = self._get_cached_screen_meta()
             if (meta is None or (not meta.get("elements") and not meta.get("privacy_redacted"))) and hasattr(ctrl, "observe"):
                 try:
@@ -2779,17 +2805,26 @@ class PhoneBridge:
             eff_post = dict(post_obs)
             eff_post.setdefault("observe_after", "diff")
             eff_post.setdefault("settle_sec", plan.settle_sec)
-            res = ctrl.swipe(
-                x1=plan.x1 / 1000.0,
-                y1=plan.y1 / 1000.0,
-                x2=plan.x2 / 1000.0,
-                y2=plan.y2 / 1000.0,
-                normalized=True,
-                duration_ms=plan.duration_ms,
-                confirm_token=eff_token,
-                cancel_token=cancel_token,
+            swipe_kw: dict[str, Any] = {
+                "x1": plan.x1 / 1000.0,
+                "y1": plan.y1 / 1000.0,
+                "x2": plan.x2 / 1000.0,
+                "y2": plan.y2 / 1000.0,
+                "normalized": True,
+                "duration_ms": plan.duration_ms,
                 **eff_post,
-            )
+            }
+            try:
+                res = ctrl.swipe(
+                    confirm_token=eff_token,
+                    cancel_token=cancel_token,
+                    **swipe_kw,
+                )
+            except Exception as exc:
+                if is_guard_blocked_exception(exc):
+                    # Pin exact swipe endpoints so ActionGuard token fingerprint matches on resume (L2)
+                    setattr(exc, "_tspi_live_resume_swipe_kwargs", dict(swipe_kw))
+                raise
             self.invalidate_screen_meta()
             out_smart = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
             out_smart["smart_scroll"] = {

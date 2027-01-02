@@ -28,7 +28,7 @@ from .config import AppConfig
 from .events import AssistantState, PendingConfirmation, ToolCallItem, UIEvent, VoiceEvent
 from .exceptions import ConfirmationError
 from .execution_agents import ScrollAgent, TapAgent
-from .phone_bridge import PhoneBridge
+from .phone_bridge import PhoneBridge, is_task_cancelled_exception
 from .slow_brain import HeliumSlowBrain, SlowBrainResult
 from .ui_bus import LocalUIEventBus
 from .vision_stream import PhoneScreenSource, PhoneScreenStreamer, VideoSourceMux
@@ -77,6 +77,13 @@ _MUTATING_ECHO_GUARD_TOOLS: frozenset[str] = frozenset(
 
 _ECHO_NORM_RE = re.compile(r"[\s，。！？!?.,;；:、\"'“”‘’（）()\[\]【】\-—~`]+")
 _DELAYED_ECHO_USER_REPLY_PREFIXES: tuple[str, ...] = (
+    "好",
+    "好的",
+    "嗯",
+    "行",
+    "可以",
+    "没问题",
+    "继续",
     "是的",
     "对的",
     "帮我",
@@ -93,6 +100,7 @@ _DELAYED_ECHO_USER_REPLY_PREFIXES: tuple[str, ...] = (
     "别",
     "那你",
     "那就",
+    "那好",
     "算了",
 )
 
@@ -214,7 +222,7 @@ def build_fast_brain_tool_declarations(
                         "direction": {
                             "type": "STRING",
                             "enum": ["down", "up", "left", "right"],
-                            "description": "Content direction: 'down' reveals lower/more content; 'up' scrolls back up to earlier content.",
+                            "description": "Content direction: 'down' reveals lower content; 'up' reveals upper content; 'right' moves to next page on the right; 'left' moves to previous page on the left.",
                         },
                         "amount": {
                             "type": "STRING",
@@ -445,6 +453,8 @@ class DualBrainOrchestrator:
         self._slow_bg_call_id: str | None = None
         self._direct_tool_lock = asyncio.Lock()
         self._direct_tool_tasks: set[asyncio.Task[None]] = set()
+        self._slow_launch_tasks: set[asyncio.Task[None]] = set()
+        self._direct_preempt_seq: int = 0
         self._cancelled_call_ids: set[str] = set()
         self._active_direct_tokens: dict[str, Any] = {}
 
@@ -552,7 +562,7 @@ class DualBrainOrchestrator:
         await self._set_state(AssistantState.SLEEP_KWS, reason="orchestrator_started")
 
     async def _emit_ui(self, event_type: str, payload: dict[str, Any] | None = None) -> None:
-        if event_type == "vision_frame":
+        if event_type in ("vision_frame", "vision_suppressed"):
             meta = self.phone.get_cached_screen_meta()
             if isinstance(meta, dict):
                 self.working_memory.update_screen_from_raw(meta)
@@ -1248,26 +1258,44 @@ class DualBrainOrchestrator:
                     grouped_utts.append(txt)
                 prev_ts = ts
 
-            if not starts_like_user_reply and cand in joined_assistant:
-                return True
             if starts_like_user_reply:
-                # Natural user reply ("是的，我确认要发布这条评论" / "帮我往下滑看更多评论吧")
-                # should only match as echo if it reproduces a whole assistant sentence verbatim
-                return any(cand == utt for utt in grouped_utts) or any(cand == part for part in recent_parts)
+                # Natural user confirmations/selections ("好，确认发布这条评论", "继续往下滑看评论")
+                # should only match as echo if they reproduce an assistant utterance with matching opening
+                # (e.g. L423 BT echo "好的马上为您收起键盘并退去评论区" vs assistant "好的马上为您收起键盘并退出评论区").
+                for utt in grouped_utts:
+                    if len(utt) < 6:
+                        continue
+                    if cand == utt:
+                        return True
+                    if len(cand) >= 6 and utt[:2] == cand[:2]:
+                        sm = SequenceMatcher(None, cand, utt)
+                        blocks = sm.get_matching_blocks()
+                        longest = max((b.size for b in blocks), default=0)
+                        if sm.ratio() >= 0.85 and longest >= 6:
+                            return True
+                return any(cand == part for part in recent_parts)
 
-            # Order-preserving fuzzy match against recent assistant utterances (handles 1-2 ASR slips
-            # in a verbatim delayed BT HFP echo, even inside a multi-sentence assistant turn)
+            # Non-prefix delayed BT HFP echo: avoid false-flagging short option substrings inside a long
+            # assistant question; require high utterance coverage or order-preserving fuzzy similarity (M2).
             for utt in grouped_utts:
                 if len(utt) < 6:
                     continue
+                if cand == utt:
+                    return True
+                if cand in utt and len(cand) >= 10 and (len(cand) / float(len(utt))) >= 0.60:
+                    return True
                 sm = SequenceMatcher(None, cand, utt)
                 blocks = sm.get_matching_blocks()
                 longest = max((b.size for b in blocks), default=0)
-                matched_chars = sum(b.size for b in blocks)
-                cand_cov = matched_chars / float(len(cand))
-                if cand_cov >= 0.85 and longest >= 6:
+                if sm.ratio() >= 0.80 and longest >= 6:
                     return True
-                if sm.ratio() >= 0.80 and longest >= 5:
+                matched_chars = sum(b.size for b in blocks)
+                if (
+                    len(cand) >= 10
+                    and (matched_chars / float(len(cand))) >= 0.85
+                    and (len(cand) / float(len(utt))) >= 0.60
+                    and longest >= 6
+                ):
                     return True
         return False
 
@@ -1504,6 +1532,7 @@ class DualBrainOrchestrator:
 
         has_inline_control = any(c.name in ("end_voice_session", "phone_interrupt") for c in calls)
         has_bg = any(_needs_bg_dispatch(c) for c in calls)
+        has_slow_launch = any(c.name in ("phone_execute_task", "delegate_deep_task", "phone_run_task") for c in calls)
         all_req_silent = transport.non_blocking_supported and all(bool(c.args.get("silent", False)) for c in calls)
 
         if not all_req_silent and not self._model_speaking:
@@ -1512,17 +1541,34 @@ class DualBrainOrchestrator:
             self._subturn_pending_seq = call_seq
 
         if has_bg and not has_inline_control:
+            batch_preempt_seq = self._direct_preempt_seq
             task = asyncio.create_task(
-                self._run_direct_tool_batch(transport, calls, call_seq=call_seq),
+                self._run_direct_tool_batch(
+                    transport,
+                    calls,
+                    call_seq=call_seq,
+                    preempt_seq=batch_preempt_seq,
+                ),
                 name="tspi-live-direct-tools",
             )
             self._direct_tool_tasks.add(task)
             task.add_done_callback(self._direct_tool_tasks.discard)
             return
 
+        if has_slow_launch and not has_inline_control:
+            # Dispatch slow-brain launch off `_recv_loop` so preemption unwinding never stalls
+            # `<2 ms` barge-in (`interrupted` / ASR stop / `tool_call_cancellation`) (H2).
+            task = asyncio.create_task(
+                self._run_slow_launch_batch(transport, calls, call_seq=call_seq),
+                name="tspi-live-slow-launch",
+            )
+            self._slow_launch_tasks.add(task)
+            task.add_done_callback(self._slow_launch_tasks.discard)
+            return
+
         await self._execute_and_respond_tool_batch(transport, calls, call_seq=call_seq)
 
-    async def _run_direct_tool_batch(
+    async def _run_slow_launch_batch(
         self,
         transport: VoiceTransport,
         calls: tuple[ToolCallItem, ...],
@@ -1530,8 +1576,64 @@ class DualBrainOrchestrator:
         call_seq: int,
     ) -> None:
         try:
+            if self._transport is not transport or not transport.is_connected or self._ending_session:
+                return
+            await self._execute_and_respond_tool_batch(transport, calls, call_seq=call_seq)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self._emit_ui("session_error", {"error": f"slow_launch_batch_error: {exc}"})
+
+    async def _respond_preempted_batch_silent(
+        self,
+        transport: VoiceTransport,
+        calls: tuple[ToolCallItem, ...],
+        *,
+        call_seq: int,
+    ) -> None:
+        """Respond `SILENT` cancelled for every `call_id` in a preempted queued direct batch (H2)."""
+        responses: list[dict[str, Any]] = []
+        for call in calls:
+            if call.call_id in self._cancelled_call_ids:
+                self._cancelled_call_ids.discard(call.call_id)
+                continue
+            item: dict[str, Any] = {
+                "id": call.call_id,
+                "name": call.name,
+                "response": {
+                    "ok": False,
+                    "status": "cancelled",
+                    "error": "task_cancelled",
+                    "message": "Preempted by a newer smartphone task.",
+                },
+            }
+            if transport.non_blocking_supported and call.name != "end_voice_session":
+                item["scheduling"] = "SILENT"
+            responses.append(item)
+        if not responses:
+            return
+        if self._subturn_pending_seq == call_seq:
+            self._awaiting_tool_followup = False
+            self._saw_post_tool_content = False
+            self._subturn_pending_seq = None
+        if transport.is_connected and self._transport is transport:
+            await transport.send_tool_responses(responses)
+            await self._flush_pending_bg_notices()
+
+    async def _run_direct_tool_batch(
+        self,
+        transport: VoiceTransport,
+        calls: tuple[ToolCallItem, ...],
+        *,
+        call_seq: int,
+        preempt_seq: int = 0,
+    ) -> None:
+        try:
             async with self._direct_tool_lock:
                 if self._transport is not transport or not transport.is_connected or self._ending_session:
+                    return
+                if preempt_seq < self._direct_preempt_seq:
+                    await self._respond_preempted_batch_silent(transport, calls, call_seq=call_seq)
                     return
                 await self._execute_and_respond_tool_batch(transport, calls, call_seq=call_seq)
         except asyncio.CancelledError:
@@ -1676,6 +1778,7 @@ class DualBrainOrchestrator:
                 )
             spoke_already_fp = bool(self._model_speaking or self._turn_saw_audio)
             if not self.phone.is_interrupt_utterance(cmd):
+                self._abandon_pending_confirmation_for_new_action()
                 await self._preempt_slow_brain_for_single_lane(f"preempted_by_fastpath:{cmd[:20]}")
             prev_state = self._state
             tok = self.phone.create_cancel_token(f"fastpath:{cmd[:20]}")
@@ -1691,10 +1794,15 @@ class DualBrainOrchestrator:
                     await self._set_state(AssistantState.EXECUTING_PHONE, reason=f"fastpath:{cmd}")
                     res = await self.phone.execute_fastpath(cmd, cancel_token=tok)
                 except Exception as exc:
+                    is_cancel = is_task_cancelled_exception(exc)
                     await self._set_state(
-                        AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else prev_state,
-                        reason="fastpath_error",
+                        AssistantState.EXECUTING_PHONE
+                        if self._is_slow_brain_running()
+                        else (AssistantState.LISTENING if is_cancel else prev_state),
+                        reason="fastpath_cancelled" if is_cancel else "fastpath_error",
                     )
+                    if is_cancel:
+                        return {"ok": False, "status": "cancelled", "error": "task_cancelled"}, "SILENT"
                     return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, "WHEN_IDLE"
                 finally:
                     self._active_direct_tokens.pop(tok_key, None)
@@ -1785,6 +1893,13 @@ class DualBrainOrchestrator:
         if callable(fn):
             fn()
 
+    def _abandon_pending_confirmation_for_new_action(self) -> None:
+        """Clear any abandoned `NEED_CONFIRM` prompt and resume Live Vision when user moves on (M3)."""
+        if self.phone.pending_confirmation is not None:
+            self._clear_pending_confirmation()
+        if self.vision.is_paused and not self._ending_session and self.phone.pending_confirmation is None:
+            self.vision.resume()
+
     async def _preempt_slow_brain_for_single_lane(self, reason: str, *, timeout_sec: float = 1.5) -> None:
         """Enforce single physical-phone exclusivity before running a specialist or direct action.
 
@@ -1806,14 +1921,20 @@ class DualBrainOrchestrator:
                 await asyncio.gather(*pending, return_exceptions=True)
 
     async def _preempt_direct_tasks_for_single_lane(self, reason: str, *, timeout_sec: float = 2.0) -> None:
-        """Signal `cancel_token` and await active specialist/direct worker unwinding before slow tasks (R2-1).
+        """Signal `cancel_token` + bump preemption epoch and await active worker unwinding (H2/R2-1).
 
-        Never calls `t.cancel()` prematurely so worker threads exit cleanly before a new task touches
-        `PhoneController` AND `_execute_and_respond_tool_batch` still delivers the `SILENT` `toolResponse`
-        for every preempted `call_id`.
+        - Increments `_direct_preempt_seq` so queued batches waiting on `_direct_tool_lock` never
+          touch `PhoneController` after lock release and still deliver `SILENT` cancelled `toolResponse`s.
+        - Never awaits other `_direct_tool_tasks` while the caller itself holds `_direct_tool_lock`
+          (avoiding a 2.0s self-deadlock on confirm replay or mixed batches).
         """
+        self._direct_preempt_seq += 1
         self._cancel_active_direct_tokens(reason)
         cur = asyncio.current_task()
+        if self._direct_tool_lock.locked() and cur in self._direct_tool_tasks:
+            # Caller holds `_direct_tool_lock`: queued tasks cannot run until we release the lock,
+            # and they will immediately emit SILENT cancelled responses via `_direct_preempt_seq`.
+            return
         running = [t for t in list(self._direct_tool_tasks) if t is not cur and not t.done()]
         if not running:
             return
@@ -1881,6 +2002,7 @@ class DualBrainOrchestrator:
         spoke_already = bool(self._model_speaking or self._turn_saw_audio)
 
         if name != "phone_look_screen":
+            self._abandon_pending_confirmation_for_new_action()
             await self._preempt_slow_brain_for_single_lane(f"preempted_by:{name}")
 
         prev_state = self._state
@@ -1984,12 +2106,15 @@ class DualBrainOrchestrator:
                     )
                 elif name == "phone_interact":
                     allow_outbound = self.working_memory.user_recently_requested_outbound_send()
+                    act_str = str(args.get("action") or "tap").strip().lower()
+                    raw_sub = args.get("submit")
+                    eff_submit = (act_str == "type_and_send") if raw_sub is None else bool(raw_sub)
                     cb, raw_frame = await asyncio.to_thread(
                         self.tap_agent.interact_sync,
-                        str(args.get("action") or "tap"),
+                        act_str,
                         str(args.get("intent") or ""),
                         text=str(args.get("text") or ""),
-                        submit=bool(args.get("submit", False)),
+                        submit=eff_submit,
                         clear_first=bool(args.get("clear_first", False)),
                         verify=bool(args.get("verify", True)),
                         allow_outbound_submit=allow_outbound,
@@ -2000,11 +2125,16 @@ class DualBrainOrchestrator:
                 else:
                     return {"ok": False, "error": f"unknown_specialist:{name}"}, "WHEN_IDLE"
             except Exception as exc:
+                is_cancel = is_task_cancelled_exception(exc)
                 if name != "phone_look_screen":
                     await self._set_state(
-                        AssistantState.EXECUTING_PHONE if self._is_slow_brain_running() else prev_state,
-                        reason="specialist_error",
+                        AssistantState.EXECUTING_PHONE
+                        if self._is_slow_brain_running()
+                        else (AssistantState.LISTENING if is_cancel else prev_state),
+                        reason="specialist_cancelled" if is_cancel else "specialist_error",
                     )
+                if is_cancel:
+                    return {"ok": False, "status": "cancelled", "error": "task_cancelled"}, "SILENT"
                 return {"ok": False, "error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, "WHEN_IDLE"
             finally:
                 self._active_direct_tokens.pop(tok_key, None)
@@ -2106,6 +2236,7 @@ class DualBrainOrchestrator:
                 "SILENT",
             )
         if name != "phone_read_screen":
+            self._abandon_pending_confirmation_for_new_action()
             await self._preempt_slow_brain_for_single_lane(f"preempted_by:{name}")
 
         prev_state = self._state
@@ -2271,7 +2402,8 @@ class DualBrainOrchestrator:
 
     async def _start_slow_brain_task(self, *, goal: str, complexity: str, call_id: str) -> dict[str, Any]:
         self._consecutive_direct_failures = 0
-        # Enforce single-phone exclusivity: cancel & await in-flight direct/specialist tasks AND prior slow task (H5)
+        self._abandon_pending_confirmation_for_new_action()
+        # Enforce single-phone exclusivity: cancel & await in-flight direct/specialist tasks AND prior slow task (H2/H5)
         await self._preempt_direct_tasks_for_single_lane(f"preempted_by_slow:{goal[:24]}")
         await self._preempt_slow_brain_for_single_lane(f"preempted_by:{goal[:24]}")
 
@@ -2387,13 +2519,19 @@ class DualBrainOrchestrator:
             await self._notify_live_background(notice)
             return
 
+        cur_task = asyncio.current_task()
+        other_slow_running = (
+            self._slow_bg_task is not None
+            and self._slow_bg_task is not cur_task
+            and not self._slow_bg_task.done()
+        )
         if self.is_session_active and not self._ending_session:
             if self.phone.pending_confirmation is None:
                 self.vision.resume()
             if (
                 self._state == AssistantState.EXECUTING_PHONE
                 and not self._direct_action_in_flight
-                and not self._is_slow_brain_running()
+                and not other_slow_running
             ):
                 await self._set_state(AssistantState.LISTENING, reason=f"slow_brain_{res.status}")
             if res.status != "cancelled":
@@ -2633,9 +2771,14 @@ class DualBrainOrchestrator:
 
     async def interrupt_all(self, *, reason: str = "user_interrupt") -> dict[str, Any]:
         """Preempt any in-flight phone task (<2ms) and flush outgoing TTS playback immediately."""
+        self._direct_preempt_seq += 1
         self._cancel_active_direct_tokens(reason)
         phone_res = self.phone.interrupt(reason=reason)
         dropped = await self.audio.flush_playback()
+        cur = asyncio.current_task()
+        for t in list(self._slow_launch_tasks):
+            if t is not cur and not t.done():
+                t.cancel()
         if self._is_slow_brain_running() and self._slow_bg_task is not None:
             self._slow_bg_task.cancel()
         self._clear_pending_confirmation()
@@ -2683,6 +2826,7 @@ class DualBrainOrchestrator:
         await self._emit_ui("confirm_resolved", {"decision": "approve", "action_summary": pending.action_summary})
 
         if pending.source == "direct":
+            await self._preempt_slow_brain_for_single_lane(f"preempted_by_confirm:{pending.replay_kind}")
             self._vision_begin_action()
             try:
                 self._direct_actions_in_flight += 1
@@ -2797,6 +2941,7 @@ class DualBrainOrchestrator:
                 self._vision_end_action()
 
         if pending.source == "fastpath":
+            await self._preempt_slow_brain_for_single_lane("preempted_by_confirm:fastpath")
             self._direct_actions_in_flight += 1
             tok = self.phone.create_cancel_token("confirm:fastpath")
             tok_key = call_id or tok.task_id
@@ -2892,10 +3037,12 @@ class DualBrainOrchestrator:
                 await asyncio.sleep(poll)
                 if not self.is_session_active or self._ending_session:
                     break
-                if self._state == AssistantState.NEED_CONFIRM and self.phone.pending_confirmation is None:
-                    # Confirmation TTL expired: resume Live Vision and exit NEED_CONFIRM cleanly (H3)
-                    self.vision.resume()
-                    await self._set_state(AssistantState.LISTENING, reason="confirm_expired")
+                if self.phone.pending_confirmation is None:
+                    if self.vision.is_paused:
+                        self.vision.resume()
+                    if self._state == AssistantState.NEED_CONFIRM:
+                        # Confirmation TTL expired: resume Live Vision and exit NEED_CONFIRM cleanly (H3/M3)
+                        await self._set_state(AssistantState.LISTENING, reason="confirm_expired")
                 if self._is_slow_brain_running() or self._direct_action_in_flight:
                     self._touch_activity()
                     continue
@@ -2948,11 +3095,12 @@ class DualBrainOrchestrator:
             self._clear_pending_confirmation()
             self._cancel_active_direct_tokens(f"session_closed:{reason}")
 
-            for task in list(self._direct_tool_tasks):
+            for task in list(self._direct_tool_tasks) + list(self._slow_launch_tasks):
                 if task is not cur and not task.done():
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
             self._direct_tool_tasks.clear()
+            self._slow_launch_tasks.clear()
             self._cancelled_call_ids.clear()
             self._active_direct_tokens.clear()
 
@@ -3024,8 +3172,14 @@ class DualBrainOrchestrator:
     async def shutdown(self) -> None:
         """Unconditional zero-residue shutdown of all subsystems."""
         self._stop_requested = True
+        self._direct_preempt_seq += 1
         self._cancel_active_direct_tokens("orchestrator_shutdown")
         self.phone.interrupt("orchestrator_shutdown")
+        for t in list(self._slow_launch_tasks):
+            if not t.done():
+                t.cancel()
+                await asyncio.gather(t, return_exceptions=True)
+        self._slow_launch_tasks.clear()
         if self._slow_bg_task is not None and not self._slow_bg_task.done():
             self._slow_bg_task.cancel()
             await asyncio.gather(self._slow_bg_task, return_exceptions=True)

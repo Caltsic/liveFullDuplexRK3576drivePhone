@@ -455,6 +455,7 @@ class HeliumSlowBrain:
                         if use_tok is None:
                             replay_fn_args.pop("_resume_step_index", None)
                             replay_fn_args.pop("_resume_tap_kwargs", None)
+                            replay_fn_args.pop("_resume_swipe_kwargs", None)
                             resume_calls_copy[idx] = {**call, "args": replay_fn_args}
                         if fn_name == "phone_plan":
                             conf_dict = getattr(exc, "confirmation", {}) or {}
@@ -465,6 +466,11 @@ class HeliumSlowBrain:
                             resume_tap_kw = getattr(exc, "_tspi_live_resume_tap_kwargs", None)
                             if isinstance(resume_tap_kw, dict) and resume_tap_kw:
                                 replay_fn_args["_resume_tap_kwargs"] = dict(resume_tap_kw)
+                                resume_calls_copy[idx] = {**call, "args": replay_fn_args}
+                        elif fn_name == "phone_smart_scroll":
+                            resume_swipe_kw = getattr(exc, "_tspi_live_resume_swipe_kwargs", None)
+                            if isinstance(resume_swipe_kw, dict) and resume_swipe_kw:
+                                replay_fn_args["_resume_swipe_kwargs"] = dict(resume_swipe_kw)
                                 resume_calls_copy[idx] = {**call, "args": replay_fn_args}
                         pending = self.phone.register_guard_block(
                             exc,

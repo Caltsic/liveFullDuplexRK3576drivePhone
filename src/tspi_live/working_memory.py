@@ -27,7 +27,22 @@ _USER_CORRECTION_RE = re.compile(
     re.IGNORECASE,
 )
 _OUTBOUND_SEND_INTENT_RE = re.compile(
-    r"(发送|发布|发表|提交|发出去|发评论|发一条|评论|回复|留言|发消息|send|post|publish|comment|reply)",
+    r"(发送|发布|发表|提交|发出去|发评论|发条评论|发一条|写评论|留个言|发消息|发弹幕|帮我发|给我发"
+    r"|\bsend\s+(?:it|this|message|comment)\b|\bpost\s+(?:it|this|comment)\b|\bpublish\b)",
+    re.IGNORECASE,
+)
+_OUTBOUND_NEGATION_RE = re.compile(
+    r"(不要发|别发|不用发|别提交|不要提交|取消发|别评|不要评|不发了|先不发|don'?t\s+(?:send|post|publish))",
+    re.IGNORECASE,
+)
+_CLAUSE_SPLIT_RE = re.compile(r"[，。！？!?.,;；\n]+")
+_AFFIRMATIVE_OUTBOUND_CONFIRM_RE = re.compile(
+    r"^(?:是的|对的?|好的?|行|可以|确认|同意|嗯|没问题|发吧|点吧|发出去吧|确认发布|确认发送"
+    r"|yes|ok|sure|confirm|go\s+ahead)",
+    re.IGNORECASE,
+)
+_NEGATIVE_OUTBOUND_DENY_RE = re.compile(
+    r"^(?:不要|别|不用|算了|取消|不是|不行|先不|no|cancel|stop|don'?t)",
     re.IGNORECASE,
 )
 _COMMENT_DRAWER_HINT_RE = re.compile(
@@ -37,18 +52,30 @@ _COMMENT_DRAWER_HINT_RE = re.compile(
 
 
 def detect_user_signals(text: str) -> dict[str, bool]:
-    """Detect lightweight routing/safety cues from a genuine user utterance."""
+    """Detect lightweight routing/safety cues from a genuine user utterance (clause-ordered)."""
     s = (text or "").strip()
     if not s:
         return {
             "explicit_slow_brain": False,
             "correction": False,
             "outbound_send_intent": False,
+            "outbound_negated": False,
         }
+    outbound = False
+    negated = False
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(s) if c.strip()] or [s]
+    for clause in clauses:
+        if _OUTBOUND_NEGATION_RE.search(clause):
+            outbound = False
+            negated = True
+        elif _OUTBOUND_SEND_INTENT_RE.search(clause):
+            outbound = True
+            negated = False
     return {
         "explicit_slow_brain": bool(_SLOW_BRAIN_TRIGGER_RE.search(s)),
         "correction": bool(_USER_CORRECTION_RE.search(s)),
-        "outbound_send_intent": bool(_OUTBOUND_SEND_INTENT_RE.search(s)),
+        "outbound_send_intent": outbound,
+        "outbound_negated": negated,
     }
 
 
@@ -185,6 +212,7 @@ class ActionRecord:
     status: str
     what_changed: str = ""
     elapsed_ms: float = 0.0
+    verified: bool = False
     timestamp: float = field(default_factory=time.time)
 
 
@@ -296,9 +324,11 @@ class SessionWorkingMemory:
         self._scroll: ScrollCalibrationState = ScrollCalibrationState()
         self._active_goal: str = ""
         self._user_correction_streak: int = 0
+        self._last_correction_mono: float = 0.0
         self._current_user_turn_counted_correction: bool = False
         self._explicit_slow_brain_mono: float = 0.0
         self._last_outbound_send_intent_mono: float = 0.0
+        self._pending_outbound_confirm_mono: float = 0.0
         self._last_genuine_user_text: str = ""
         self._last_genuine_user_mono: float = 0.0
 
@@ -310,9 +340,11 @@ class SessionWorkingMemory:
             self._scroll = ScrollCalibrationState()
             self._active_goal = ""
             self._user_correction_streak = 0
+            self._last_correction_mono = 0.0
             self._current_user_turn_counted_correction = False
             self._explicit_slow_brain_mono = 0.0
             self._last_outbound_send_intent_mono = 0.0
+            self._pending_outbound_confirm_mono = 0.0
             self._last_genuine_user_text = ""
             self._last_genuine_user_mono = 0.0
 
@@ -350,12 +382,14 @@ class SessionWorkingMemory:
                 "explicit_slow_brain": False,
                 "correction": False,
                 "outbound_send_intent": False,
+                "outbound_negated": False,
             }
         ts = time.monotonic() if now_mono is None else float(now_mono)
         signals = detect_user_signals(clean) if role == "user" else {
             "explicit_slow_brain": False,
             "correction": False,
             "outbound_send_intent": False,
+            "outbound_negated": False,
         }
         with self._lock:
             # Merge streaming fragments from the same role within 1.8s into one turn entry
@@ -364,7 +398,11 @@ class SessionWorkingMemory:
             )
             if merged_with_prev:
                 prev_role, prev_txt, _ = self._turns[-1]
-                merged = (prev_txt + clean) if (not prev_txt.endswith(" ") and len(clean) <= 12) else f"{prev_txt} {clean}"
+                # Preserve clause boundaries when merging multi-char complete sentences within 1.8s
+                if len(prev_txt) >= 3 and len(clean) >= 4 and prev_txt[-1] not in "，。！？!?.,;； ":
+                    merged = f"{prev_txt}，{clean}"
+                else:
+                    merged = (prev_txt + clean) if (not prev_txt.endswith(" ") and len(clean) <= 12) else f"{prev_txt} {clean}"
                 self._turns[-1] = (prev_role, merged[:180], ts)
                 eval_text = merged
             else:
@@ -381,11 +419,42 @@ class SessionWorkingMemory:
                     self._explicit_slow_brain_mono = ts
                 if merged_sig["correction"] and not self._current_user_turn_counted_correction:
                     self._user_correction_streak = min(6, self._user_correction_streak + 1)
+                    self._last_correction_mono = ts
                     self._current_user_turn_counted_correction = True
-                if merged_sig["outbound_send_intent"]:
+                elif (
+                    not merged_sig["correction"]
+                    and not merged_with_prev
+                    and self._user_correction_streak > 0
+                    and self._last_correction_mono > 0.0
+                    and (ts - self._last_correction_mono) > 30.0
+                ):
+                    self._user_correction_streak = 0
+
+                if merged_sig["outbound_negated"]:
+                    self._last_outbound_send_intent_mono = 0.0
+                    self._pending_outbound_confirm_mono = 0.0
+                elif merged_sig["outbound_send_intent"]:
                     self._last_outbound_send_intent_mono = ts
+                    self._pending_outbound_confirm_mono = 0.0
+                elif self._pending_outbound_confirm_mono > 0.0 and (ts - self._pending_outbound_confirm_mono) <= 20.0:
+                    # Unlock pending outbound-submit prompt on natural affirmative confirmation (H3).
+                    # Inspect the incoming utterance `clean` (not just the merged prefix) so rapid user
+                    # turns within 1.8s still recognize "是的"/"好的，发吧".
+                    if _NEGATIVE_OUTBOUND_DENY_RE.search(clean):
+                        self._pending_outbound_confirm_mono = 0.0
+                        self._last_outbound_send_intent_mono = 0.0
+                    elif _AFFIRMATIVE_OUTBOUND_CONFIRM_RE.search(clean):
+                        self._last_outbound_send_intent_mono = ts
+                        self._pending_outbound_confirm_mono = 0.0
+                        merged_sig["outbound_send_intent"] = True
                 signals = merged_sig
         return signals
+
+    def mark_outbound_confirmation_pending(self, *, now_mono: float | None = None) -> None:
+        """Arm a short-TTL confirmation window so natural user replies ('是的'/'发吧') unlock once."""
+        ts = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            self._pending_outbound_confirm_mono = ts
 
     def reset_correction_streak(self) -> None:
         with self._lock:
@@ -504,7 +573,7 @@ class SessionWorkingMemory:
     def record_action(self, record: ActionRecord) -> None:
         with self._lock:
             self._actions.append(record)
-            if record.status == "completed" and record.agent == "task_agent":
+            if record.status == "completed" and (record.agent == "task_agent" or record.verified):
                 self._user_correction_streak = 0
 
     def inspect_scroll_state(

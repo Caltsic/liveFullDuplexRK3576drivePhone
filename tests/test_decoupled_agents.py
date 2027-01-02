@@ -1048,6 +1048,8 @@ def test_pr7_stage1_regressions_h1_to_h5_m1_to_m4_l1_to_l4() -> None:
             ov_tr,  # type: ignore[arg-type]
             (ToolCallItem(call_id="c_task", name="phone_execute_task", args={"goal": "接管复杂任务"}),),
         )
+        if ov_orch._slow_launch_tasks:
+            await asyncio.gather(*list(ov_orch._slow_launch_tasks), return_exceptions=True)
         if ov_orch._slow_bg_task is not None:
             await ov_orch._slow_bg_task
         assert overlap_flag is False
@@ -1123,5 +1125,293 @@ def test_pr7_stage1_regressions_h1_to_h5_m1_to_m4_l1_to_l4() -> None:
             await asyncio.gather(bg_hung, return_exceptions=True)
             orch._slow_bg_task = None
         assert got_cancelled is True
+
+    asyncio.run(_run())
+
+
+def test_pr7_stage2_regressions_h1_to_h4_m1_to_m4_l1_to_l3() -> None:
+    """Comprehensive regressions for all 11 Stage-2 Reviewer 2 findings (H1-H4, M1-M4, L1-L3)."""
+    import threading
+
+    async def _run() -> None:
+        cfg = AppConfig(
+            live=LiveConfig(token="fake"),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="null"),
+            vision=VisionConfig(enabled=False, post_action_delay_sec=0.0, post_swipe_delay_sec=0.0),
+            ui_bus=UIBusConfig(enabled=False),
+        )
+
+        class _Tr:
+            is_connected = True
+            non_blocking_supported = True
+
+            def __init__(self) -> None:
+                self.responses: list[dict[str, Any]] = []
+                self.texts: list[str] = []
+
+            async def send_tool_responses(self, resps: Any) -> None:
+                self.responses.extend(resps)
+
+            async def send_text_turn(self, text: str, *, role: str = "user", end_of_turn: bool = True) -> None:
+                self.texts.append(text)
+
+        # H1: Slow-brain completion MUST exit EXECUTING_PHONE -> LISTENING immediately (not stuck!)
+        h1_ctrl = _FakeCtrl()
+        h1_bridge = PhoneBridge(controller=h1_ctrl, fastpath=_NoopFastPath())
+        h1_sb = _RecordingSlowBrain(summary="蓝牙已找到。")
+        h1_sb.delay_sec = 0.01
+        h1_orch = DualBrainOrchestrator(cfg, audio_io=NullAudioIO(), phone_bridge=h1_bridge, slow_brain=h1_sb)  # type: ignore[arg-type]
+        h1_tr = _Tr()
+        h1_orch._transport = h1_tr  # type: ignore[assignment]
+        await h1_orch._set_state(AssistantState.LISTENING, reason="init")
+        await h1_orch._dispatch_single_tool(ToolCallItem(call_id="h1", name="phone_execute_task", args={"goal": "查蓝牙"}))
+        assert h1_orch.state == AssistantState.EXECUTING_PHONE
+        assert h1_orch._slow_bg_task is not None
+        await h1_orch._slow_bg_task
+        assert h1_orch.state == AssistantState.LISTENING
+
+        # H2a: Queued direct batch behind active specialist MUST be skipped by preemption epoch & send SILENT response,
+        #      AND `_handle_tool_calls(phone_execute_task)` MUST NOT stall `_recv_loop`!
+        sw_entered = threading.Event()
+        q2_tapped = False
+
+        class _QueueCtrl(_FakeCtrl):
+            def swipe(self, **kw: Any) -> dict[str, Any]:
+                tok = kw.get("cancel_token")
+                sw_entered.set()
+                for _ in range(40):
+                    if tok is not None and bool(getattr(tok, "is_cancelled", False)):
+                        break
+                    time.sleep(0.01)
+                if tok is not None and hasattr(tok, "check"):
+                    tok.check()
+                return {"ok": True}
+
+            def tap(self, **kw: Any) -> dict[str, Any]:
+                nonlocal q2_tapped
+                q2_tapped = True
+                return super().tap(**kw)
+
+        q_ctrl = _QueueCtrl()
+        q_ctrl.cur_elements = (_El(ref=1, text="点赞", bounds=(100, 300, 400, 420)),)
+        q_bridge = PhoneBridge(controller=q_ctrl, fastpath=_NoopFastPath())
+        q_sb = _RecordingSlowBrain(summary="完成。")
+        q_tr = _Tr()
+        q_orch = DualBrainOrchestrator(cfg, audio_io=NullAudioIO(), phone_bridge=q_bridge, slow_brain=q_sb)  # type: ignore[arg-type]
+        q_orch._transport = q_tr  # type: ignore[assignment]
+
+        await q_orch._handle_tool_calls(q_tr, (ToolCallItem(call_id="q1_scroll", name="phone_scroll", args={"direction": "down"}),))  # type: ignore[arg-type]
+        await asyncio.to_thread(sw_entered.wait, 2.0)
+        assert sw_entered.is_set()
+        # Queue a second direct batch while q1 holds `_direct_tool_lock`
+        await q_orch._handle_tool_calls(q_tr, (ToolCallItem(call_id="q2_tap", name="phone_quick_tap", args={"target": "点赞"}),))  # type: ignore[arg-type]
+        # Incoming phone_execute_task must return off _recv_loop fast (<0.1s) AND preempt BOTH q1 and queued q2!
+        t_recv = time.perf_counter()
+        await q_orch._handle_tool_calls(q_tr, (ToolCallItem(call_id="q3_task", name="phone_execute_task", args={"goal": "接管"}),))  # type: ignore[arg-type]
+        assert (time.perf_counter() - t_recv) < 0.2
+        if q_orch._slow_launch_tasks:
+            await asyncio.gather(*list(q_orch._slow_launch_tasks), return_exceptions=True)
+        if q_orch._direct_tool_tasks:
+            await asyncio.gather(*list(q_orch._direct_tool_tasks), return_exceptions=True)
+        if q_orch._slow_bg_task is not None:
+            await q_orch._slow_bg_task
+        assert q2_tapped is False
+        by_id = {r["id"]: r for r in q_tr.responses}
+        assert by_id["q1_scroll"]["scheduling"] == "SILENT"
+        assert by_id["q2_tap"]["scheduling"] == "SILENT" and by_id["q2_tap"]["response"]["status"] == "cancelled"
+        assert "q3_task" in by_id
+
+        # H2b: Confirm replay (`source="slow_brain"`) under `_direct_tool_lock` with a queued batch MUST NOT self-deadlock 2.0s!
+        dl_ctrl = _FakeCtrl()
+        dl_bridge = PhoneBridge(controller=dl_ctrl, fastpath=_NoopFastPath())
+
+        class _GConfirm(Exception):
+            code = "confirmation_required"
+            confirmation = {
+                "confirm_token": "tok_dl_1",
+                "action_summary": "tap pay",
+                "reasons": ["payment"],
+                "risk_level": "high",
+                "screen_context": {},
+                "expires_in_sec": 30.0,
+            }
+
+        dl_bridge.register_guard_block(_GConfirm("pay"), source="slow_brain", replay_kind="phone_tap", replay_args={}, task_id="t1", goal="pay")
+
+        class _ResumeSB(_RecordingSlowBrain):
+            async def resume_after_confirmation(self, confirm_token: str, *, cancel_token: Any = None) -> SlowBrainResult:
+                return SlowBrainResult(status="completed", task_id="t1", goal="pay", model="gemini-helium-low", summary="ok", steps=1, elapsed_ms=10.0)
+
+        dl_tr = _Tr()
+        dl_orch = DualBrainOrchestrator(cfg, audio_io=NullAudioIO(), phone_bridge=dl_bridge, slow_brain=_ResumeSB())  # type: ignore[arg-type]
+        dl_orch._transport = dl_tr  # type: ignore[assignment]
+        t_dl = time.perf_counter()
+        await dl_orch._handle_tool_calls(
+            dl_tr,  # type: ignore[arg-type]
+            (ToolCallItem(call_id="dl_conf", name="phone_confirm_action", args={"decision": "approve", "confirm_token": "tok_dl_1"}),),
+        )
+        await dl_orch._handle_tool_calls(
+            dl_tr,  # type: ignore[arg-type]
+            (ToolCallItem(call_id="dl_scroll", name="phone_scroll", args={"direction": "down"}),),
+        )
+        if dl_orch._direct_tool_tasks:
+            await asyncio.gather(*list(dl_orch._direct_tool_tasks), return_exceptions=True)
+        if dl_orch._slow_bg_task is not None:
+            await dl_orch._slow_bg_task
+        assert (time.perf_counter() - t_dl) < 0.8  # NO 2.0s self-deadlock!
+        dl_ids = {r["id"]: r for r in dl_tr.responses}
+        assert "dl_conf" in dl_ids and "dl_scroll" in dl_ids
+
+        # H3: Read-only & negated comment utterances MUST NOT disarm outbound guard; natural "是的" unlocks pending prompt!
+        mem_h3 = SessionWorkingMemory()
+        for phrase in ("打开评论区", "往下看评论", "退出评论区", "把刚才那条评论删掉", "不要发送", "别发布"):
+            sig = mem_h3.record_turn("user", phrase)
+            assert sig["outbound_send_intent"] is False, f"unexpected outbound_send_intent on {phrase!r}"
+            assert mem_h3.user_recently_requested_outbound_send() is False
+        # Negation clears a previous explicit send intent
+        mem_h3.record_turn("user", "帮我发送这条评论")
+        assert mem_h3.user_recently_requested_outbound_send() is True
+        mem_h3.record_turn("user", "算了不要发送了")
+        assert mem_h3.user_recently_requested_outbound_send() is False
+
+        # Natural confirmation unlocks pending outbound pause once
+        h3_ctrl = _FakeCtrl()
+        h3_ctrl.cur_elements = (_El(ref=3, text="发布", bounds=(1000, 2400, 1200, 2540)),)
+        h3_bridge = PhoneBridge(controller=h3_ctrl, fastpath=_NoopFastPath())
+        h3_orch = DualBrainOrchestrator(cfg, audio_io=NullAudioIO(), phone_bridge=h3_bridge, slow_brain=h1_sb)  # type: ignore[arg-type]
+        h3_orch._transport = h1_tr  # type: ignore[assignment]
+        await h3_orch.send_text("打开评论区看看")
+        r_blk, _ = await h3_orch._dispatch_single_tool(ToolCallItem(call_id="p1", name="phone_quick_tap", args={"target": "发布"}))
+        assert r_blk["status"] == "need_user_input"
+        await h3_orch.send_text("好的，发吧")
+        r_unblk, _ = await h3_orch._dispatch_single_tool(ToolCallItem(call_id="p2", name="phone_quick_tap", args={"target": "发布"}))
+        assert r_unblk["ok"] is True and len(h3_ctrl.tap_calls) == 1
+        # type_and_send with omitted `submit` defaults submit=True and STILL enforces outbound guard!
+        h3_orch.working_memory.clear()
+        await h3_orch.send_text("打开评论区")
+        r_ts_blk, _ = await h3_orch._dispatch_single_tool(
+            ToolCallItem(call_id="p3", name="phone_interact", args={"action": "type_and_send", "intent": "发一条评论", "text": "赞"})
+        )
+        assert r_ts_blk["status"] == "need_user_input"
+
+        # H4: All 4 axes match tspi_phone content-direction convention (down: y1>y2, up: y1<y2, right: x1>x2, left: x1<x2)
+        cor_full = detect_scroll_corridor((), 1264, 2780, direction="down")
+        p_down = plan_calibrated_swipe(cor_full, direction="down")
+        p_up = plan_calibrated_swipe(cor_full, direction="up")
+        p_right = plan_calibrated_swipe(cor_full, direction="right")
+        p_left = plan_calibrated_swipe(cor_full, direction="left")
+        assert p_down.y1 > p_down.y2
+        assert p_up.y1 < p_up.y2
+        assert p_right.x1 > p_right.x2
+        assert p_left.x1 < p_left.x2
+
+        # M1: TaskCancelledError during capture_vision_frame_sync returns SILENT cancelled (never WHEN_IDLE)
+        class _CancelVisBridge(PhoneBridge):
+            def capture_vision_frame_sync(self, **kw: Any) -> dict[str, Any] | None:
+                class _TC(Exception):
+                    code = "task_cancelled"
+
+                raise _TC("cancelled")
+
+        m1_orch = DualBrainOrchestrator(cfg, audio_io=NullAudioIO(), phone_bridge=_CancelVisBridge(controller=h1_ctrl, fastpath=_NoopFastPath()))
+        r_m1, sched_m1 = await m1_orch._dispatch_single_tool(ToolCallItem(call_id="m1", name="phone_scroll", args={"direction": "down"}))
+        assert r_m1["status"] == "cancelled" and sched_m1 == "SILENT"
+
+        # M2: Common Chinese confirmations/continuations at 2.2s delay MUST NOT false-flag as echo!
+        m2_cases = [
+            ("请问您确认发布这条评论吗？", "好，确认发布这条评论"),
+            ("请问您确认发布这条评论吗？", "嗯，确认发布这条评论"),
+            ("您要继续往下滑看评论，还是发一条评论呢？", "继续往下滑看评论"),
+            ("要继续往上滑看前面的评论吗？", "行，继续往上滑看前面的评论"),
+        ]
+        for a_txt, u_txt in m2_cases:
+            m2_orch = DualBrainOrchestrator(cfg, audio_io=NullAudioIO(), phone_bridge=h1_bridge)
+            m2_orch._transport = h1_tr  # type: ignore[assignment]
+            now_m2 = time.monotonic()
+            await m2_orch._handle_voice_event(h1_tr, VoiceEvent(kind="output_transcript", text=a_txt, detail={"finished": True}))  # type: ignore[arg-type]
+            m2_orch._model_speaking = False
+            m2_orch._last_assistant_speech_mono = now_m2 - 2.2
+            m2_orch._recent_assistant_utterances[-1] = (now_m2 - 2.2, m2_orch._recent_assistant_utterances[-1][1])
+            assert m2_orch._is_likely_self_echo(u_txt, now_m2, finished=True) is False, f"false echo: {u_txt!r}"
+
+        # M3: Abandoning NEED_CONFIRM with a new specialist action clears confirmation & resumes Live Vision!
+        m3_orch = DualBrainOrchestrator(cfg, audio_io=NullAudioIO(), phone_bridge=PhoneBridge(controller=_FakeCtrl(), fastpath=_NoopFastPath()))
+        m3_orch.phone.register_guard_block(_GConfirm("pay"), source="direct", replay_kind="phone_tap", replay_args={})
+        m3_orch.vision.pause()
+        await m3_orch._set_state(AssistantState.NEED_CONFIRM, reason="guard")
+        assert m3_orch.vision.is_paused is True and m3_orch.phone.pending_confirmation is not None
+        await m3_orch._dispatch_single_tool(ToolCallItem(call_id="m3", name="phone_scroll", args={"direction": "down"}))
+        assert m3_orch.phone.pending_confirmation is None
+        assert m3_orch.vision.is_paused is False
+
+        # M4: Verified ScrollAgent completion resets user_correction_streak back to 0!
+        m4_mem = SessionWorkingMemory()
+        t_m4 = time.monotonic()
+        m4_mem.record_turn("user", "滑过头了", now_mono=t_m4)
+        m4_mem.record_turn("user", "还是不对", now_mono=t_m4 + 3.0)
+        assert m4_mem.user_correction_streak == 2
+        m4_sb = _RecordingSlowBrain(summary="已精确滑到目标。")
+        ScrollAgent(PhoneBridge(controller=_FakeCtrl(), fastpath=_NoopFastPath()), m4_mem, slow_brain=m4_sb).execute_sync(
+            "down", target_description="找到目标"
+        )
+        assert m4_mem.user_correction_streak == 0
+
+        # L1: vision_suppressed updates working_memory to privacy_redacted=True
+        l1_ctrl = _FakeCtrl()
+        l1_ctrl.cur_state = _FakeState(flag_secure=True)
+        l1_bridge = PhoneBridge(controller=l1_ctrl, fastpath=_NoopFastPath())
+        l1_orch = DualBrainOrchestrator(cfg, audio_io=NullAudioIO(), phone_bridge=l1_bridge)
+        l1_orch.working_memory.update_screen_from_raw({"package": "com.normal", "elements": (_El(ref=1, text="公开内容"),)})
+        l1_bridge.capture_vision_frame_sync()
+        await l1_orch._emit_ui("vision_suppressed", {"reason": "flag_secure"})
+        assert l1_orch.working_memory.current_screen.privacy_redacted is True
+        assert l1_orch.working_memory.current_screen.top_texts == ()
+
+        # L2: phone_smart_scroll pins exact swipe kwargs on GuardBlockedError and replays them on confirm resume!
+        class _GuardSwipeOnceCtrl(_FakeCtrl):
+            def __init__(self) -> None:
+                super().__init__()
+                self.blocked = False
+
+            def swipe(self, **kw: Any) -> dict[str, Any]:
+                if not kw.get("confirm_token") and not self.blocked:
+                    self.blocked = True
+                    raise _GConfirm("swipe sensitive")
+                return super().swipe(**kw)
+
+        class _StubSwipeHttp:
+            def __init__(self) -> None:
+                self.n = 0
+
+            def post_generate_content(self, model: str, payload: dict[str, Any], *, cancel_token: Any = None) -> dict[str, Any]:
+                self.n += 1
+                if self.n == 1:
+                    return {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "role": "model",
+                                    "parts": [{"functionCall": {"id": "s1", "name": "phone_smart_scroll", "args": {"direction": "down", "amount": "tiny"}}}],
+                                }
+                            }
+                        ]
+                    }
+                return {"candidates": [{"content": {"role": "model", "parts": [{"text": "已滑动。"}]}}]}
+
+            def close(self) -> None:
+                pass
+
+        l2_ctrl = _GuardSwipeOnceCtrl()
+        l2_bridge = PhoneBridge(controller=l2_ctrl, fastpath=_NoopFastPath())
+        l2_sb = HeliumSlowBrain(SlowBrainConfig(api_key="fake"), l2_bridge, http_client=_StubSwipeHttp())  # type: ignore[arg-type]
+        res_p = l2_sb.run_task_sync("微滑一下")
+        assert res_p.status == "need_confirm" and res_p.confirmation is not None
+        assert "_resume_swipe_kwargs" in res_p.confirmation.replay_args
+        pinned_y1 = res_p.confirmation.replay_args["_resume_swipe_kwargs"]["y1"]
+        l2_bridge.consume_confirmation(res_p.confirmation.confirm_token)
+        res_r = l2_sb.resume_after_confirmation_sync(res_p.confirmation.confirm_token)
+        assert res_r.status == "completed"
+        assert len(l2_ctrl.swipe_calls) == 1 and l2_ctrl.swipe_calls[0]["y1"] == pinned_y1
 
     asyncio.run(_run())

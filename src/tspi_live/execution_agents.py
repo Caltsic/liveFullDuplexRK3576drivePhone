@@ -349,9 +349,11 @@ def plan_calibrated_swipe(
         seg_x_hi = min(x_hi, seg_x_lo + delta_x)
         if seg_x_hi - seg_x_lo < delta_x:
             seg_x_lo = max(x_lo, seg_x_hi - delta_x)
-        if d == "left":
+        if d == "right":
+            # Reveal content / next page on the right -> finger drags right-to-left (aligned with tspi_phone, H4)
             x1, y1, x2, y2 = seg_x_hi, cy, seg_x_lo, cy
         else:
+            # Reveal content / previous page on the left -> finger drags left-to-right (aligned with tspi_phone, H4)
             x1, y1, x2, y2 = seg_x_lo, cy, seg_x_hi, cy
 
     return SwipePlan(
@@ -506,11 +508,25 @@ class ScrollAgent:
                 started_perf=t0,
             )
 
-        meta = self._get_fresh_elements_meta(
-            cancel_token=cancel_token,
-            vision_max_width=vision_max_width,
-            vision_max_bytes=vision_max_bytes,
-        )
+        try:
+            meta = self._get_fresh_elements_meta(
+                cancel_token=cancel_token,
+                vision_max_width=vision_max_width,
+                vision_max_bytes=vision_max_bytes,
+            )
+        except Exception as exc:
+            if is_task_cancelled_exception(exc):
+                return (
+                    StructuredCallback(
+                        status="cancelled",
+                        agent="scroll_agent",
+                        intent=clean_intent,
+                        summary="滑动操作已按您的要求立即取消。",
+                        elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                    ),
+                    None,
+                )
+            raise
         elements = meta.get("elements") or ()
         orig_w = int(meta.get("orig_width") or meta.get("width") or 0)
         orig_h = int(meta.get("orig_height") or meta.get("height") or 0)
@@ -786,7 +802,16 @@ class ScrollAgent:
                 )
             except Exception as exc:
                 if is_task_cancelled_exception(exc):
-                    raise
+                    return (
+                        StructuredCallback(
+                            status="cancelled",
+                            agent="scroll_agent",
+                            intent=intent,
+                            summary="滑动操作已按您的要求立即取消。",
+                            elapsed_ms=round((time.perf_counter() - started_perf) * 1000.0, 1),
+                        ),
+                        None,
+                    )
                 raw_frame = None
 
         view = self.memory.update_screen_from_raw(raw_frame) if raw_frame is not None else self.memory.current_screen
@@ -797,6 +822,7 @@ class ScrollAgent:
                 status=res.status,
                 what_changed=res.summary[:100],
                 elapsed_ms=elapsed_ms,
+                verified=True,
             )
         )
         return (
@@ -1030,10 +1056,11 @@ class TapAgent:
 
         intent_str = clean_target or (f"点击#{ref}" if ref is not None else "点击目标")
 
-        # Check outbound send safety BEFORE local resolution OR Helium auto-escalation (H2)
+        # Check outbound send safety BEFORE local resolution OR Helium auto-escalation (H2/H3)
         if not allow_outbound_submit and (
             _label_looks_like_outbound_submit(clean_target) or _intent_looks_like_outbound_submit(clean_target)
         ):
+            self.memory.mark_outbound_confirmation_pending()
             return (
                 StructuredCallback(
                     status="need_user_input",
@@ -1063,7 +1090,16 @@ class TapAgent:
                 )
             except Exception as exc:
                 if is_task_cancelled_exception(exc):
-                    raise
+                    return (
+                        StructuredCallback(
+                            status="cancelled",
+                            agent="fast_reflex",
+                            intent=intent_str,
+                            summary="点击操作已取消。",
+                            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                        ),
+                        None,
+                    )
                 raw_pre = None
             if isinstance(raw_pre, dict):
                 self.memory.update_screen_from_raw(raw_pre)
@@ -1074,7 +1110,11 @@ class TapAgent:
         orig_w = int((meta or {}).get("orig_width") or (meta or {}).get("width") or 0)
         orig_h = int((meta or {}).get("orig_height") or (meta or {}).get("height") or 0)
         ui_epoch = (meta or {}).get("ui_epoch")
-        redacted = bool((meta or {}).get("privacy_redacted"))
+        redacted = bool(
+            (meta or {}).get("privacy_redacted")
+            or (meta or {}).get("flag_secure")
+            or (meta or {}).get("has_password")
+        )
 
         status, matched_el, cands = (
             ("not_found", None, [])
@@ -1094,7 +1134,16 @@ class TapAgent:
                 )
             except Exception as exc:
                 if is_task_cancelled_exception(exc):
-                    raise
+                    return (
+                        StructuredCallback(
+                            status="cancelled",
+                            agent="fast_reflex",
+                            intent=intent_str,
+                            summary="点击操作已取消。",
+                            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                        ),
+                        None,
+                    )
                 raw_pre2 = None
             if isinstance(raw_pre2, dict):
                 self.memory.update_screen_from_raw(raw_pre2)
@@ -1103,7 +1152,11 @@ class TapAgent:
                 orig_w = int((meta or {}).get("orig_width") or (meta or {}).get("width") or 0)
                 orig_h = int((meta or {}).get("orig_height") or (meta or {}).get("height") or 0)
                 ui_epoch = (meta or {}).get("ui_epoch")
-                redacted = bool((meta or {}).get("privacy_redacted"))
+                redacted = bool(
+                    (meta or {}).get("privacy_redacted")
+                    or (meta or {}).get("flag_secure")
+                    or (meta or {}).get("has_password")
+                )
                 status, matched_el, cands = (
                     ("not_found", None, [])
                     if redacted
@@ -1114,6 +1167,7 @@ class TapAgent:
         if status == "matched" and matched_el is not None and not allow_outbound_submit:
             matched_lbl = str(getattr(matched_el, "text", "") or getattr(matched_el, "desc", "") or "").strip()
             if _label_looks_like_outbound_submit(matched_lbl):
+                self.memory.mark_outbound_confirmation_pending()
                 return (
                     StructuredCallback(
                         status="need_user_input",
@@ -1249,6 +1303,17 @@ class TapAgent:
                     ),
                     None,
                 )
+            if res.get("error") == "task_cancelled":
+                return (
+                    StructuredCallback(
+                        status="cancelled",
+                        agent="fast_reflex",
+                        intent=intent_str,
+                        summary="点击操作已取消。",
+                        elapsed_ms=elapsed_ms,
+                    ),
+                    None,
+                )
             ok = bool(res.get("ok"))
             view = self.memory.update_screen_from_raw(raw_frame) if raw_frame is not None else self.memory.current_screen
             return (
@@ -1306,15 +1371,17 @@ class TapAgent:
                 None,
             )
 
-        # Outbound publish/send protection across ALL phone_interact actions (H2),
-        # while exempting local read-only search submissions (R2-2).
+        # Outbound publish/send protection across ALL phone_interact actions (H2/H3),
+        # while exempting local read-only search submissions (R2-2/R3-1/L3).
         is_readonly_search = False
-        if act in ("type_and_send", "type", "input") and bool(submit) and not _intent_looks_like_outbound_submit(clean_intent):
+        if act in ("type_and_send", "type", "input") and not _intent_looks_like_outbound_submit(clean_intent):
             if _READONLY_SEARCH_INTENT_RE.search(clean_intent):
                 is_readonly_search = True
             else:
+                scr_mono = self.memory.current_screen.updated_mono
+                cache_fresh = (scr_mono > 0.0) and ((time.monotonic() - scr_mono) <= 3.5)
                 cached_meta = self.phone.get_cached_screen_meta() or {}
-                if any(
+                if cache_fresh and not cached_meta.get("privacy_redacted") and any(
                     bool(getattr(el, "focused", False))
                     and (bool(getattr(el, "editable", False)) or "edittext" in str(getattr(el, "cls", "") or "").lower())
                     and _is_search_input_widget(el)
@@ -1322,10 +1389,14 @@ class TapAgent:
                 ):
                     is_readonly_search = True
 
+        outbound_input_action = act in ("type_and_send", "type", "input") and (
+            bool(submit) or _intent_looks_like_outbound_submit(clean_intent)
+        )
         if not allow_outbound_submit and (
-            (act in ("type_and_send", "type", "input") and bool(submit) and not is_readonly_search)
+            (outbound_input_action and not is_readonly_search)
             or (act in ("tap", "double_tap", "long_press") and _intent_looks_like_outbound_submit(clean_intent))
         ):
+            self.memory.mark_outbound_confirmation_pending()
             return (
                 StructuredCallback(
                     status="need_user_input",
@@ -1436,7 +1507,16 @@ class TapAgent:
                     )
                 except Exception as exc:
                     if is_task_cancelled_exception(exc):
-                        raise
+                        return (
+                            StructuredCallback(
+                                status="cancelled",
+                                agent="tap_agent",
+                                intent=clean_intent,
+                                summary="输入操作已取消。",
+                                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                            ),
+                            None,
+                        )
                     raw_pre = None
                 if isinstance(raw_pre, dict):
                     self.memory.update_screen_from_raw(raw_pre)
@@ -1611,7 +1691,16 @@ class TapAgent:
                 )
             except Exception as exc:
                 if is_task_cancelled_exception(exc):
-                    raise
+                    return (
+                        StructuredCallback(
+                            status="cancelled",
+                            agent="tap_agent",
+                            intent=clean_intent,
+                            summary="操作已取消。",
+                            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                        ),
+                        None,
+                    )
                 raw_frame = None
 
         view = self.memory.update_screen_from_raw(raw_frame) if raw_frame is not None else self.memory.current_screen
@@ -1622,6 +1711,7 @@ class TapAgent:
                 status=res.status,
                 what_changed=res.summary[:100],
                 elapsed_ms=elapsed_ms,
+                verified=bool(verify),
             )
         )
         return (
