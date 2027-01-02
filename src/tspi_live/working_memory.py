@@ -70,6 +70,7 @@ def _infer_overlay_hint(
     total_labeled = 0
     lower_labeled = 0
     has_comment_cue = False
+    has_top_toolbar = False
     for el in els:
         bounds = getattr(el, "bounds", None)
         if not bounds or len(bounds) != 4:
@@ -89,12 +90,14 @@ def _infer_overlay_hint(
         if txt or desc:
             total_labeled += 1
             cy_norm = ((t + b) * 500.0) / float(orig_h)
+            if 60.0 <= cy_norm <= 200.0:
+                has_top_toolbar = True
             if cy_norm >= 380.0:
                 lower_labeled += 1
 
     if has_comment_cue and total_labeled >= 3 and (lower_labeled / max(1, total_labeled)) >= 0.55:
         return "comment_sheet"
-    if total_labeled >= 6 and (lower_labeled / max(1, total_labeled)) >= 0.72:
+    if not has_top_toolbar and total_labeled >= 6 and (lower_labeled / max(1, total_labeled)) >= 0.72:
         return "bottom_sheet"
     return "normal"
 

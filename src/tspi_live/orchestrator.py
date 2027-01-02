@@ -199,7 +199,7 @@ def build_fast_brain_tool_declarations(
                         "target": {"type": "STRING", "description": "Clear visible button/label text on screen."},
                         "ref": {"type": "INTEGER", "description": "Optional visible #ref badge number."},
                         "app": {"type": "STRING", "description": "Optional app name to launch directly (e.g. '抖音', 'B站', '微信', '设置')."},
-                        "setting": {"type": "STRING", "description": "Optional Android setting page (wifi|bluetooth|display|sound|battery|apps)."},
+                        "setting": {"type": "STRING", "description": "Optional Android setting page (settings|wifi|bluetooth|display|sound|battery|apps). Use 'settings' for main Settings."},
                         "double_tap": {"type": "BOOLEAN", "description": "Double-tap (e.g. like video)."},
                         "silent": {"type": "BOOLEAN", "description": "Suppress follow-up speech for rapid single taps."},
                     },
@@ -558,6 +558,10 @@ class DualBrainOrchestrator:
         await self._set_state(AssistantState.SLEEP_KWS, reason="orchestrator_started")
 
     async def _emit_ui(self, event_type: str, payload: dict[str, Any] | None = None) -> None:
+        if event_type == "vision_frame":
+            meta = self.phone.get_cached_screen_meta()
+            if isinstance(meta, dict):
+                self.working_memory.update_screen_from_raw(meta)
         ev = UIEvent(type=event_type, state=self._state.value, payload=dict(payload or {}))
         if self._event_listener is not None:
             try:
@@ -1669,8 +1673,9 @@ class DualBrainOrchestrator:
                 if res.get("executed"):
                     self.vision.notify_action_completed(f"fastpath:{cmd}")
                 if not res.get("matched"):
-                    res["hint"] = "No L0 quick-action matched; use direct phone_tap/phone_swipe/phone_open_app or delegate_deep_task."
-                return res, "WHEN_IDLE"
+                    res["hint"] = "No L0 quick-action matched; use phone_quick_tap/phone_scroll/phone_interact or phone_execute_task."
+                spoke_already = bool(self._model_speaking or self._turn_saw_audio)
+                return res, ("SILENT" if (res.get("executed") and spoke_already) else "WHEN_IDLE")
             finally:
                 self._vision_end_action()
 

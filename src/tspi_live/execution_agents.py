@@ -223,12 +223,14 @@ def detect_scroll_corridor(
         if is_scrollable and w >= 420 and h >= 200:
             scroll_boxes.append((w * h, l, t, r, b))
 
-    # Detect half-screen comment / bottom sheet even when a full-screen background feed exists
+    # Detect half-screen comment / bottom sheet even when a full-screen background feed exists,
+    # while avoiding false positives on full-screen large-title pages (e.g. ColorOS Settings with top toolbar).
+    has_top_toolbar = any(60 <= ((bx[1] + bx[3]) // 2) <= 200 for bx in labeled_boxes)
     lower_labeled = [bx for bx in labeled_boxes if ((bx[1] + bx[3]) // 2) >= 390]
     bottom_sheet_detected = (
         len(labeled_boxes) >= 4
         and (len(lower_labeled) / max(1, len(labeled_boxes))) >= 0.65
-        and (comment_cues >= 1 or len(labeled_boxes) >= 6)
+        and (comment_cues >= 1 or (not has_top_toolbar and len(labeled_boxes) >= 6))
     )
 
     if scroll_boxes:
