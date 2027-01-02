@@ -48,11 +48,13 @@ Stage-2 **Skydive-Class Native Full-Duplex Audio + Live Vision Smartphone Contro
 ```
 
 ### Core Engineering Principles
-- **Live Eyes + Direct Hand-Eye Pilot**: Streams event-driven `540px` phone frames (`0 FPS` when idle/static, `1–2 FPS` when active, `+120 ms` / `+420 ms` async Push-on-Change after actions) with leaf-only `#ref` SoM badges and faint click-echo circles directly into `models/gemini-4-live` via `realtimeInput.video`.
-- **Zero-Wait `NON_BLOCKING` Execution**: Direct hand-eye primitives (`phone_tap`, `phone_swipe`, `phone_type_text`, `phone_key`, `phone_open_app`, `phone_scroll_find`) execute immediately through `PhoneBridge` with `SILENT`/`WHEN_IDLE`/`INTERRUPT` scheduling and automatic `1007` compat fallback.
-- **Unattended Deep Batch Specialist**: `HeliumSlowBrain` handles complex multi-page tasks (`delegate_deep_task`) using the full `tspi_phone v0.3.0` toolkit (`observe_after="diff"`, `ui_epoch`, `phone_plan`, `phone_scroll_find`, `phone_collect_list`, `phone_observe_roi`, `open_deeplink`, UI-tree first).
+- **Decoupled Voice Copilot + Shared Working Memory**: `models/gemini-4-live` (`thinkingLevel="MINIMAL"`) focuses on natural full-duplex Chinese conversation, screen Q&A, clarifying questions, proactive suggestions, and clean intent routing across 9 intent-level tools — backed by privacy-safe `SessionWorkingMemory` and strict event-driven vision (`0 FPS` default, crisp on-demand frames).
+- **Calibrated Specialist Execution Pipeline**:
+  - **`ScrollAgent`**: Container-aware, physics-damped local scrolling (`0` LLM calls, auto-detects half-screen comment drawers, dismisses blocking IME, dampens direction reversals) with optional Helium closed-loop target verification.
+  - **`TapAgent`**: Sub-second local deterministic `phone_quick_tap` (`0` LLM calls, avatar & outbound-publish guards) with seamless auto-escalation to Helium precision grounding (`phone_interact`) for ambiguous targets, long-presses, and verified comment submission.
+  - **`HeliumSlowBrain` (Unified Planner & Deep Specialist)**: Single persistent HTTP/1.1 Keep-Alive `gemini-helium-low/medium` loop with full `tspi_phone v0.3.0` primitives + calibrated `phone_smart_scroll`, returning compact `StructuredCallback` updates on completion.
 - **Zero External Runtime Dependencies**: Pure Python 3.10+ stdlib + `tspi_phone` (Pillow optional for SoM/echo drawing; `tspi_cam` strictly optional via `VideoSourceMux`).
-- **Strict Secret Isolation & Mandatory `ActionGuard`**: Credentials live strictly in `0600` board `.env` files; `FLAG_SECURE` and password screens are never streamed to video; sensitive/payment actions always pause into `NEED_CONFIRM` requiring an explicit single-use `confirm_token`.
+- **Strict Secret Isolation & Mandatory `ActionGuard`**: Credentials live strictly in `0600` board `.env` files; `FLAG_SECURE` and password screens are never streamed or stored in working memory; sensitive/payment actions always pause into `NEED_CONFIRM` requiring an explicit single-use `confirm_token`.
 
 ## Quick Start (TaishanPi RK3576, non-root `lckfb`)
 

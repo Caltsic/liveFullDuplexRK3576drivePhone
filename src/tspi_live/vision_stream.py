@@ -517,6 +517,7 @@ class PhoneScreenStreamer:
         self._loop_task: asyncio.Task[None] | None = None
         self._post_action_task: asyncio.Task[None] | None = None
         self._active_until: float = 0.0
+        self._speech_snapshot_pending: bool = False
 
         self._last_frame_hash: str = ""
         self._last_luma_grid: bytes | None = None
@@ -570,6 +571,7 @@ class PhoneScreenStreamer:
         self._last_sent_mono = 0.0
         self._last_poll_mono = 0.0
         self._active_until = 0.0
+        self._speech_snapshot_pending = False
         self._wake_evt.clear()
 
         if push_initial:
@@ -629,14 +631,23 @@ class PhoneScreenStreamer:
         return False
 
     def notify_user_speech(self) -> None:
-        """Elevate frame rate to `active_fps` for `active_burst_sec` while user is speaking."""
+        """Schedule either a debounced 1-shot speech snapshot (`active_fps <= 0`) or periodic burst (`active_fps > 0`)."""
         if not self._running or not self.config.enabled:
             return
-        self._active_until = max(self._active_until, time.monotonic() + self.config.active_burst_sec)
-        self._wake_evt.set()
+        if float(self.config.active_fps) > 0.0:
+            self._active_until = max(self._active_until, time.monotonic() + self.config.active_burst_sec)
+            self._wake_evt.set()
+            return
+        now = time.monotonic()
+        min_gap = max(0.0, float(getattr(self.config, "speech_snapshot_min_interval_sec", 2.5)))
+        if (now - self._last_poll_mono) >= min_gap and now >= self._post_action_cooldown_until:
+            self._speech_snapshot_pending = True
+            self._wake_evt.set()
 
     def notify_activity(self, *, burst_sec: float | None = None) -> None:
         if not self._running or not self.config.enabled:
+            return
+        if float(self.config.active_fps) <= 0.0:
             return
         dur = self.config.active_burst_sec if burst_sec is None else max(0.2, float(burst_sec))
         self._active_until = max(self._active_until, time.monotonic() + dur)
@@ -791,6 +802,7 @@ class PhoneScreenStreamer:
             self._last_window_key = (frame.screen_package, frame.screen_activity)
             self._last_sent_mono = now_sent
             self._last_poll_mono = now_sent
+            self._speech_snapshot_pending = False
             cooldown = max(0.0, float(self.config.post_action_cooldown_sec))
             self._post_action_cooldown_until = max(
                 self._post_action_cooldown_until,
@@ -856,7 +868,7 @@ class PhoneScreenStreamer:
             transport = self._transport
             if transport is None or not transport.is_connected:
                 return False
-            is_bg_poll = reason in ("active_stream", "idle_keepalive")
+            is_bg_poll = reason in ("active_stream", "idle_keepalive", "speech_snapshot")
             is_post_action = reason.startswith("post_action:")
             if is_bg_poll and self._should_gate_background_poll():
                 if self.config.pause_active_while_speaking and self._model_speaking:
@@ -947,6 +959,7 @@ class PhoneScreenStreamer:
             self._last_window_key = (frame.screen_package, frame.screen_activity)
             self._last_sent_mono = time.monotonic()
             self._last_poll_mono = self._last_sent_mono
+            self._speech_snapshot_pending = False
             if reason.startswith("post_action:"):
                 cooldown = max(0.0, float(self.config.post_action_cooldown_sec))
                 self._post_action_cooldown_until = max(
@@ -983,7 +996,21 @@ class PhoneScreenStreamer:
                     await self._wake_evt.wait()
                     continue
 
-                if now < self._active_until:
+                if self._speech_snapshot_pending and float(self.config.active_fps) <= 0.0:
+                    self._speech_snapshot_pending = False
+                    min_gap = max(0.0, float(getattr(self.config, "speech_snapshot_min_interval_sec", 2.5)))
+                    if (now - self._last_poll_mono) >= min_gap and now >= self._post_action_cooldown_until:
+                        await self.push_now(
+                            force=False,
+                            annotate_som=True,
+                            click_echo_xy=None,
+                            fast_screenshot_only=False,
+                            reason="speech_snapshot",
+                            expected_gen=gen,
+                        )
+                    continue
+
+                if float(self.config.active_fps) > 0.0 and now < self._active_until:
                     interval = 1.0 / max(0.2, float(self.config.active_fps))
                     elapsed = now - self._last_poll_mono
                     cooldown_rem = max(0.0, self._post_action_cooldown_until - now)

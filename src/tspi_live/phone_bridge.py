@@ -128,6 +128,33 @@ SLOW_BRAIN_TOOL_DECLARATIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "phone_smart_scroll",
+        "description": (
+            "Container-aware, physics-damped scroll that auto-detects half-screen comment drawers, "
+            "scrollable containers, and IME keyboards to eliminate fling overshoot. Prefer this over raw "
+            "phone_swipe whenever scrolling lists or comment sheets. Supports observe_after='diff'. Guard-checked."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "direction": {"type": "STRING", "enum": ["down", "up", "left", "right"]},
+                "amount": {
+                    "type": "STRING",
+                    "enum": ["tiny", "small", "half", "page", "fling"],
+                    "description": "tiny/small = zero-inertia damped fine scroll; half = reading scroll; fling = short-video flip.",
+                },
+                "region": {
+                    "type": "STRING",
+                    "enum": ["auto", "lower", "comment_sheet", "upper", "full"],
+                    "description": "Container region hint (default 'auto' detects comment sheets and IME automatically).",
+                },
+                "observe_after": {"type": "STRING", "enum": ["none", "diff", "full"]},
+                "settle_sec": {"type": "NUMBER"},
+            },
+            "required": ["direction"],
+        },
+    },
+    {
         "name": "phone_input",
         "description": "Input Chinese, Unicode, Emoji, or ASCII text into focused field or target ref/locator. Supports expected_epoch & observe_after='diff'. Guard-checked.",
         "parameters": {
@@ -1730,6 +1757,10 @@ class PhoneBridge:
         with self._meta_lock:
             return dict(self._last_screen_meta) if self._last_screen_meta is not None else None
 
+    def get_cached_screen_meta(self) -> dict[str, Any] | None:
+        """Public snapshot of the latest privacy-safe cached screen metadata."""
+        return self._get_cached_screen_meta()
+
     @staticmethod
     def _lookup_element_at_xy(meta: dict[str, Any] | None, tap_xy: tuple[int, int] | None) -> dict[str, Any] | None:
         if not meta or meta.get("privacy_redacted") or tap_xy is None:
@@ -1995,6 +2026,15 @@ class PhoneBridge:
                             _attach_post(err_out, default_settle=0.0)
                             err_out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                             return err_out
+                    dist_ratio = float(a.get("distance_ratio") or 0.55)
+                    raw_dur = a.get("duration_ms")
+                    if raw_dur is not None:
+                        eff_dur = int(raw_dur)
+                    elif dist_ratio <= 0.35:
+                        # Auto-damp fine directional swipes to eliminate high-inertia RecyclerView overshoot
+                        eff_dur = 650
+                    else:
+                        eff_dur = 280
                     res = ctrl.swipe(
                         direction=a.get("direction"),
                         x1=sx1,
@@ -2002,8 +2042,8 @@ class PhoneBridge:
                         x2=sx2,
                         y2=sy2,
                         normalized=use_norm,
-                        distance_ratio=float(a.get("distance_ratio") or 0.55),
-                        duration_ms=int(a.get("duration_ms") or 280),
+                        distance_ratio=dist_ratio,
+                        duration_ms=eff_dur,
                         confirm_token=eff_token,
                         cancel_token=cancel_token,
                     )
@@ -2594,6 +2634,8 @@ class PhoneBridge:
                     **post_obs,
                 )
             else:
+                dist_ratio = float(a.get("distance_ratio") or 0.55)
+                eff_dur = int(a["duration_ms"]) if a.get("duration_ms") is not None else (650 if dist_ratio <= 0.35 else 280)
                 res = ctrl.swipe(
                     direction=a.get("direction"),
                     x1=a.get("x1"),
@@ -2601,13 +2643,57 @@ class PhoneBridge:
                     x2=a.get("x2"),
                     y2=a.get("y2"),
                     normalized=bool(a.get("normalized", False)),
-                    distance_ratio=float(a.get("distance_ratio") or 0.55),
-                    duration_ms=int(a.get("duration_ms") or 280),
+                    distance_ratio=dist_ratio,
+                    duration_ms=eff_dur,
                     confirm_token=eff_token,
                     cancel_token=cancel_token,
                     **post_obs,
                 )
             return res, None
+
+        if name == "phone_smart_scroll":
+            from .execution_agents import detect_scroll_corridor, plan_calibrated_swipe
+
+            direction = str(a.get("direction") or "down").strip().lower()
+            amount = str(a.get("amount") or "half").strip().lower()
+            region = str(a.get("region") or "auto").strip().lower()
+            meta = self._get_cached_screen_meta() or {}
+            els = meta.get("elements") or ()
+            orig_w = int(meta.get("orig_width") or 0)
+            orig_h = int(meta.get("orig_height") or 0)
+            ime_vis = bool(meta.get("ime_visible", False))
+            corridor = detect_scroll_corridor(
+                els,
+                orig_w,
+                orig_h,
+                direction=direction,
+                region=region,
+                ime_visible=ime_vis,
+            )
+            plan = plan_calibrated_swipe(corridor, direction=direction, amount=amount)
+            eff_post = dict(post_obs)
+            eff_post.setdefault("observe_after", "diff")
+            eff_post.setdefault("settle_sec", plan.settle_sec)
+            res = ctrl.swipe(
+                x1=plan.x1 / 1000.0,
+                y1=plan.y1 / 1000.0,
+                x2=plan.x2 / 1000.0,
+                y2=plan.y2 / 1000.0,
+                normalized=True,
+                duration_ms=plan.duration_ms,
+                confirm_token=eff_token,
+                cancel_token=cancel_token,
+                **eff_post,
+            )
+            out_smart = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
+            out_smart["smart_scroll"] = {
+                "direction": plan.direction,
+                "amount": plan.amount,
+                "container": plan.corridor_kind,
+                "duration_ms": plan.duration_ms,
+                "corridor_1000": [plan.x1, plan.y1, plan.x2, plan.y2],
+            }
+            return out_smart, None
 
         if name == "phone_input":
             extra = dict(post_obs)
