@@ -11,6 +11,7 @@ from .audio_io import (
     detect_pw_cat_supports_raw,
     generate_sine_pcm16,
     make_fade_ramp_from_sample,
+    pcm16_peak_and_clips,
     pcm16_rms,
     read_wav_as_pcm16_mono,
     resample_pcm16_mono,
@@ -55,7 +56,12 @@ from .orchestrator import (
     SPECIALIST_INTENT_TOOLS,
     build_fast_brain_tool_declarations,
 )
-from .phone_bridge import PhoneBridge, SLOW_BRAIN_TOOL_DECLARATIONS
+from .phone_bridge import (
+    EXTENDED_APP_ALIASES,
+    PhoneBridge,
+    SLOW_BRAIN_TOOL_DECLARATIONS,
+    resolve_app_alias_candidates,
+)
 from .slow_brain import HeliumSlowBrain, KeepAliveGeminiHttpClient, SlowBrainResult
 from .ui_bus import LocalUIEventBus
 from .vision_stream import (
@@ -129,6 +135,7 @@ __all__ = [
     "BluetoothAudioManager",
     "probe_bluetooth_audio_sync",
     "pcm16_rms",
+    "pcm16_peak_and_clips",
     "resample_pcm16_mono",
     "read_wav_as_pcm16_mono",
     "write_pcm16_to_wav",
@@ -140,6 +147,8 @@ __all__ = [
     "RknnWakeWordDetector",
     "probe_rk3576_npu",
     "PhoneBridge",
+    "EXTENDED_APP_ALIASES",
+    "resolve_app_alias_candidates",
     "SLOW_BRAIN_TOOL_DECLARATIONS",
     "HeliumSlowBrain",
     "KeepAliveGeminiHttpClient",

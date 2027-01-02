@@ -184,6 +184,36 @@ def pcm16_rms(pcm: bytes) -> float:
     return min(1.0, math.sqrt(acc / n_samples) / 32768.0)
 
 
+def pcm16_peak_and_clips(pcm: bytes, *, clip_threshold: int = 32000) -> tuple[int, int]:
+    """Return `(peak_abs_sample, clipped_sample_count)` for signed 16-bit LE PCM.
+
+    Uses C-speed `audioop.max` fast path so non-clipping frames incur near-zero Python overhead.
+    """
+    n_bytes = len(pcm) - (len(pcm) % 2)
+    if n_bytes <= 0:
+        return 0, 0
+    thr = max(1, min(32768, int(clip_threshold)))
+    aligned = pcm if n_bytes == len(pcm) else pcm[:n_bytes]
+    if _audioop is not None and sys.byteorder == "little":
+        peak = int(_audioop.max(aligned, 2))
+        if peak < thr:
+            return peak, 0
+    samples = array.array("h")
+    samples.frombytes(aligned)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    peak = 0
+    clips = 0
+    neg_thr = -thr
+    for s in samples:
+        mag = -s if s < 0 else s
+        if mag > peak:
+            peak = mag
+        if s >= thr or s <= neg_thr:
+            clips += 1
+    return peak, clips
+
+
 def _resample_pcm16_mono_python(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
     n_in = len(pcm) // 2
     src = array.array("h")
@@ -771,10 +801,10 @@ class _SubprocessAudioIO(AudioIO):
         short_bytes = max(bytes_per_sample * 160, int(round(bytes_per_sec * 0.02)))
         short_bytes -= short_bytes % bytes_per_sample
         short_silence = b"\x00" * short_bytes
-        jitter_sec = max(0.0, min(0.40, float(self.config.jitter_buffer_ms) / 1000.0))
+        jitter_sec = max(0.0, min(0.80, float(self.config.jitter_buffer_ms) / 1000.0))
         jitter_target_bytes = int(round(bytes_per_sec * jitter_sec))
         jitter_target_bytes -= jitter_target_bytes % bytes_per_sample
-        jitter_max_wait_sec = min(0.45, jitter_sec + 0.04) if jitter_sec > 0.0 else 0.0
+        jitter_max_wait_sec = min(0.90, jitter_sec + 0.05) if jitter_sec > 0.0 else 0.0
         speech_end_hold_sec = max(0.0, min(1.5, float(self.config.speech_end_hold_ms) / 1000.0))
         next_write_mono = time.monotonic()
         applied_flush_gen = self._flush_gen

@@ -22,7 +22,7 @@ import re
 import time
 from typing import Any, Callable
 
-from .audio_io import AudioIO, PipeWireAudioIO, create_audio_io, pcm16_rms
+from .audio_io import AudioIO, PipeWireAudioIO, create_audio_io, pcm16_peak_and_clips, pcm16_rms
 from .bluetooth_audio import BluetoothAudioDevice, BluetoothAudioManager, discover_pipewire_aec_nodes
 from .config import AppConfig
 from .events import AssistantState, PendingConfirmation, ToolCallItem, UIEvent, VoiceEvent
@@ -34,7 +34,7 @@ from .ui_bus import LocalUIEventBus
 from .vision_stream import PhoneScreenSource, PhoneScreenStreamer, VideoSourceMux
 from .voice_transport import GeminiLiveClient, VoiceTransport
 from .wakeword import ManualWakeWordDetector, WakeWordDetector
-from .working_memory import ActionRecord, SessionWorkingMemory, StructuredCallback
+from .working_memory import ActionRecord, SessionWorkingMemory, StructuredCallback, detect_user_signals
 
 DIRECT_HAND_EYE_TOOLS: frozenset[str] = frozenset(
     {
@@ -109,6 +109,9 @@ def _normalize_transcript_for_echo(text: str) -> str:
     return _ECHO_NORM_RE.sub("", (text or "").strip().lower())
 
 _CLAUSE_SPLIT_RE = re.compile(r"[，。！？!?.,;；:\n]+")
+_SLOW_GOAL_CHANGE_RE = re.compile(
+    r"(?:不是|不对|错了|查错了|听错了|我说的是|我要查|我要找|我要看|换成|改成|改查|改为|别查|不要查|重新查|换个)"
+)
 _NON_STOP_PREFIXES: tuple[str, ...] = (
     "不要",
     "别",
@@ -137,10 +140,11 @@ LIVE_VOICE_SYSTEM_INSTRUCTION = (
     "- 像懂事的朋友一样用简洁自然的中文口语交流（1-2句话，绝不输出任何 Markdown 符号或英文内部思考过程）。\n"
     "- 牢记刚才聊过的内容和刚执行过的动作；遇到模糊需求时先简洁反问澄清；操作完成后结合回调结果（`summary`、`what_changed`、`suggestion`）自然反馈，必要时主动给一句贴心建议。\n"
     "- **只要用户要求操作手机，必须立刻调用对应的意图工具**，绝不可只口头说“好的正在处理”却不调用工具，也绝不可在未看到结构化回调前提前宣称“已发出去/已完成”。\n"
+    "- **后台任务运行中收到用户纠正/改目标时**：如果用户说“不是XX，是YY”“改查ZZ”“我说的是…”，**严禁只嘴上答应“收到我这就重新查”而不调工具**！必须**立刻调用 `phone_execute_task(goal=<更新后的完整新目标>)`**（系统会自动急停旧任务并按新目标重启），否则后台仍会继续执行旧的错误目标！\n"
     "清晰分工与路由原则：\n"
     "1) **极速反射（`<1 s`）**：\n"
     "   - 快捷动作（返回/回桌面/亮屏/锁屏/调音量/下一个或上一个视频/双击点赞/下拉通知栏）→ `phone_quick_action`。\n"
-    "   - 屏幕上肉眼清晰可见、无歧义的单个按钮或打开某应用/设置 → `phone_quick_tap`（如本地歧义或未命中会自动交由点击专家接管）。\n"
+    "   - 屏幕上肉眼清晰可见、无歧义的单个按钮或打开某应用/设置 → `phone_quick_tap`（仅用于当前屏明确可见元素或直接启动应用；若当前屏找不到会立刻快速失败并提示改派 `phone_execute_task`，切勿反复用 `phone_quick_tap` 盲点）。\n"
     "2) **滑动专家（`phone_scroll`）**：\n"
     "   - 所有上下/左右滑动、评论区翻页、微调回看，一律交给 `phone_scroll`（它会自动识别半屏评论区、收起遮挡键盘、阻尼防过冲）。\n"
     "   - 轻滑/回退传 `amount='tiny'|'small'`；正常看评论/列表传 `'half'`；刷短视频翻条传 `'fling'`；若要精准滑到某条特定内容，务必填 `target_description` 让滑动专家带复核停到位。\n"
@@ -190,9 +194,9 @@ def build_fast_brain_tool_declarations(
             {
                 "name": "phone_quick_tap",
                 "description": (
-                    "Ultra-fast (<1s) single-step tap on a clear, unambiguous visible button OR direct app/setting launch. "
-                    "If the target is ambiguous or not found locally, TapAgent automatically escalates to Helium grounding. "
-                    "Do NOT use for long-press, ambiguous list rows, or multi-step tasks. Guard-checked."
+                    "Ultra-fast (<1s) single-step tap on a clear visible button ON THE CURRENT SCREEN OR direct app/setting launch. "
+                    "Fails fast (<0.5s) if the target is not currently on screen (use phone_execute_task for searching/navigation). "
+                    "Do NOT use for long-press, hidden targets, or multi-step tasks. Guard-checked."
                 ),
                 "parameters": {
                     "type": "OBJECT",
@@ -275,8 +279,9 @@ def build_fast_brain_tool_declarations(
             {
                 "name": "phone_execute_task",
                 "description": (
-                    "Delegate ANY multi-step (>=2 steps), cross-app, popup/keyboard recovery, comment recall/delete, "
+                    "Delegate ANY multi-step (>=2 steps), cross-app, search/query, popup/keyboard recovery, comment recall/delete, "
                     "list comparison, or user-requested slow-brain task (慢脑/后台专家) to the Helium Planner & Deep Specialist. "
+                    "Calling this while an older background task is running immediately preempts and replaces the old task with the new goal. "
                     "Runs asynchronously in background while you keep chatting naturally and delivers a structured callback on completion."
                 ),
                 "parameters": {
@@ -393,6 +398,7 @@ class DualBrainOrchestrator:
                 auto_reconnect=config.audio.bt_auto_reconnect,
                 reconnect_interval_sec=config.audio.bt_reconnect_interval_sec,
                 fallback_poll_interval_sec=config.audio.bt_fallback_poll_sec,
+                mic_volume=config.audio.bt_mic_volume,
             )
         else:
             self.bt_audio = None
@@ -451,6 +457,18 @@ class DualBrainOrchestrator:
         self._bg_flush_task: asyncio.Task[None] | None = None
         self._slow_bg_task: asyncio.Task[None] | None = None
         self._slow_bg_call_id: str | None = None
+        self._active_slow_goal: str = ""
+        self._active_slow_task_id: str = ""
+        self._pending_slow_correction_text: str = ""
+        self._pending_slow_correction_action_seq: int = 0
+        self._pending_slow_correction_wait_new_turn: bool = False
+        self._saw_assistant_reply_after_correction: bool = False
+        self._action_tool_call_seq: int = 0
+        self._last_tool_call_mono: float = 0.0
+        self._nudged_slow_correction_keys: set[tuple[str, str]] = set()
+        self._last_audio_chunk_mono: float = 0.0
+        self._model_turn_audio_start_mono: float = 0.0
+        self._last_user_speech_mono: float = 0.0
         self._direct_tool_lock = asyncio.Lock()
         self._direct_tool_tasks: set[asyncio.Task[None]] = set()
         self._direct_preempt_before_seq: int = 0
@@ -524,6 +542,9 @@ class DualBrainOrchestrator:
             "bt_reconnects": 0,
             "bt_hfp_resets": 0,
             "silent_mic_alerts": 0,
+            "mic_clipping_alerts": 0,
+            "playback_wan_stalls": 0,
+            "slow_correction_nudges": 0,
             "audio_capture_restarts": 0,
             "suspected_echo_count": 0,
             "echo_suppressed_actions": 0,
@@ -673,6 +694,15 @@ class DualBrainOrchestrator:
                             self._session_closed_evt.clear()
                             self._turn_sent_mono = None
                             self._turn_saw_audio = False
+                            self._last_audio_chunk_mono = 0.0
+                            self._model_turn_audio_start_mono = 0.0
+                            self._last_user_speech_mono = 0.0
+                            self._last_tool_call_mono = 0.0
+                            self._active_slow_goal = ""
+                            self._active_slow_task_id = ""
+                            self._clear_pending_slow_correction()
+                            self._action_tool_call_seq = 0
+                            self._nudged_slow_correction_keys.clear()
                             self._resumption_handle = None
                             self._input_transcript_chunks.clear()
                             self._pending_bg_notices.clear()
@@ -942,7 +972,9 @@ class DualBrainOrchestrator:
         now_txt = time.monotonic()
         self._last_genuine_user_mono = now_txt
         self._pending_user_turn_frags.clear()
+        self._last_user_speech_mono = 0.0
         self.working_memory.record_turn("user", text, suspected_echo=False, now_mono=now_txt)
+        self._arm_slow_correction_if_needed(self.working_memory.last_genuine_user_text or text, now_mono=now_txt)
         self.vision.notify_user_speech()
         self._turn_sent_mono = time.perf_counter()
         self._turn_saw_audio = False
@@ -1044,8 +1076,26 @@ class DualBrainOrchestrator:
                 saw_frame = False
                 saw_nonzero = False
                 zero_bytes_acc = 0
+                aec_dither_bytes_acc = 0
+                aec_probe_checked = False
+                aec_probe_attempts = 0
+                aec_probe_next_mono = 0.0
+                aec_probe_task: asyncio.Task[tuple[BluetoothAudioDevice, float, bool | None]] | None = None
                 silent_alerted = False
                 needs_bt_hfp_reset = False
+                clip_window_start = 0.0
+                clip_window_count = 0
+                clip_window_peak = 0
+                last_clip_alert_mono = 0.0
+
+                async def _run_raw_bt_probe(
+                    dev_obj: BluetoothAudioDevice,
+                    dither_sec_val: float,
+                ) -> tuple[BluetoothAudioDevice, float, bool | None]:
+                    assert self.bt_audio is not None and dev_obj.source_name is not None
+                    res_z = await self.bt_audio.probe_raw_source_is_zero(dev_obj.source_name)
+                    return dev_obj, dither_sec_val, res_z
+
                 try:
                     async with contextlib.aclosing(self.audio.capture_frames()) as frames:
                         async for frame in frames:
@@ -1056,12 +1106,69 @@ class DualBrainOrchestrator:
                             if self._ending_session:
                                 # Stop sending mic audio during farewell so room noise cannot interrupt goodbye
                                 continue
+                            rms = pcm16_rms(frame)
+                            peak, clips = pcm16_peak_and_clips(frame)
+                            if aec_probe_task is not None and aec_probe_task.done():
+                                try:
+                                    p_dev, p_dither_sec, raw_is_zero = aec_probe_task.result()
+                                except asyncio.CancelledError:
+                                    p_dev, p_dither_sec, raw_is_zero = None, 0.0, None
+                                except Exception:
+                                    p_dev, p_dither_sec, raw_is_zero = None, 0.0, None
+                                aec_probe_task = None
+                                if raw_is_zero is False:
+                                    saw_nonzero = True
+                                    aec_probe_checked = True
+                                    aec_dither_bytes_acc = 0
+                                elif raw_is_zero is True and p_dev is not None and not silent_alerted:
+                                    aec_probe_checked = True
+                                    silent_alerted = True
+                                    self.metrics["silent_mic_alerts"] += 1
+                                    can_auto_reset = (
+                                        not self._bt_silent_reset_attempted
+                                        and bool(self.config.audio.bt_auto_reconnect)
+                                    )
+                                    await self._emit_ui(
+                                        "audio_silent_mic_detected",
+                                        {
+                                            "zero_sec": round(p_dither_sec, 2),
+                                            "bt_mac": p_dev.mac,
+                                            "auto_reset": can_auto_reset,
+                                            "aec_dither_masked": True,
+                                            "hint": (
+                                                "Raw Bluetooth HFP mic is all-zero behind WebRTC AEC dither "
+                                                "(stale eSCO link or headset mic muted)"
+                                            ),
+                                        },
+                                    )
+                                    if can_auto_reset:
+                                        self._bt_silent_reset_attempted = True
+                                        needs_bt_hfp_reset = True
+                                        break
+                                else:
+                                    # Transient inconclusive probe (`None`): allow bounded retry after cooldown (M2)
+                                    if aec_probe_attempts >= 2:
+                                        aec_probe_checked = True
+                                    else:
+                                        aec_probe_next_mono = time.monotonic() + 3.0
                             if not saw_nonzero:
-                                if frame and frame.strip(b"\x00"):
+                                is_pure_zero = not (frame and frame.strip(b"\x00"))
+                                is_aec_dither_only = (
+                                    not is_pure_zero
+                                    and self._aec_active
+                                    and peak <= 160
+                                    and rms < 0.0012
+                                )
+                                if not is_pure_zero and not is_aec_dither_only:
                                     saw_nonzero = True
                                     zero_bytes_acc = 0
-                                elif not self._model_speaking:
+                                    aec_dither_bytes_acc = 0
+                                    if aec_probe_task is not None and not aec_probe_task.done():
+                                        aec_probe_task.cancel()
+                                elif is_pure_zero and not self._model_speaking:
                                     zero_bytes_acc += len(frame)
+                                    if self._aec_active:
+                                        aec_dither_bytes_acc += len(frame)
                                     zero_sec = zero_bytes_acc / bytes_per_sec
                                     if zero_sec >= self._silent_mic_threshold_sec and not silent_alerted:
                                         bt_dev = self._is_capture_backed_by_bt_hfp()
@@ -1078,6 +1185,7 @@ class DualBrainOrchestrator:
                                                     "zero_sec": round(zero_sec, 2),
                                                     "bt_mac": bt_dev.mac,
                                                     "auto_reset": can_auto_reset,
+                                                    "aec_dither_masked": False,
                                                     "hint": (
                                                         "Bluetooth HFP mic produced all-zero PCM "
                                                         "(stale eSCO after PipeWire restart or headset mic muted)"
@@ -1088,9 +1196,65 @@ class DualBrainOrchestrator:
                                                 self._bt_silent_reset_attempted = True
                                                 needs_bt_hfp_reset = True
                                                 break
-                            if pcm16_rms(frame) >= self._speech_rms_threshold:
+                                elif (
+                                    is_aec_dither_only
+                                    and not self._model_speaking
+                                    and not aec_probe_checked
+                                    and aec_probe_task is None
+                                ):
+                                    # WebRTC AEC emits tiny comfort-noise dither (~peak<=115, rms~0.0005) even when
+                                    # the underlying BlueZ HFP eSCO uplink is dead (all-zero). Probe raw `bluez_input`
+                                    # in a background task so live capture forwarding is never stalled (M2).
+                                    aec_dither_bytes_acc += len(frame)
+                                    dither_sec = aec_dither_bytes_acc / bytes_per_sec
+                                    if (
+                                        dither_sec >= self._silent_mic_threshold_sec
+                                        and not silent_alerted
+                                        and time.monotonic() >= aec_probe_next_mono
+                                    ):
+                                        bt_dev = self._is_capture_backed_by_bt_hfp()
+                                        if bt_dev is not None and bt_dev.source_name and self.bt_audio is not None:
+                                            aec_probe_attempts += 1
+                                            aec_probe_task = asyncio.create_task(
+                                                _run_raw_bt_probe(bt_dev, dither_sec),
+                                                name="tspi-live-raw-bt-probe",
+                                            )
+                                            # Yield once so immediate/in-memory probes settle without stalling real PipeWire
+                                            await asyncio.sleep(0)
+                            if clips > 0:
+                                now_clip = time.monotonic()
+                                if clip_window_start <= 0.0 or (now_clip - clip_window_start) > 2.0:
+                                    clip_window_start = now_clip
+                                    clip_window_count = clips
+                                    clip_window_peak = peak
+                                else:
+                                    clip_window_count += clips
+                                    clip_window_peak = max(clip_window_peak, peak)
+                                if clip_window_count >= 15 and (
+                                    last_clip_alert_mono <= 0.0 or (now_clip - last_clip_alert_mono) >= 15.0
+                                ):
+                                    last_clip_alert_mono = now_clip
+                                    self.metrics["mic_clipping_alerts"] += 1
+                                    bt_dev_c = self._is_capture_backed_by_bt_hfp()
+                                    await self._emit_ui(
+                                        "audio_mic_clipping",
+                                        {
+                                            "peak": clip_window_peak,
+                                            "clipped_samples": clip_window_count,
+                                            "rms": round(rms, 4),
+                                            "bt_mac": bt_dev_c.mac if bt_dev_c is not None else None,
+                                            "hint": (
+                                                "Microphone PCM clipping detected (distorts Chinese ASR sibilants); "
+                                                "lower BT HFP mic gain e.g. --bt-mic-volume 0.60."
+                                            ),
+                                        },
+                                    )
+                                    clip_window_count = 0
+                                    clip_window_peak = 0
+                            if rms >= self._speech_rms_threshold:
                                 self._touch_activity()
                                 if not self._model_speaking:
+                                    self._last_user_speech_mono = time.monotonic()
                                     self.vision.notify_user_speech()
                             await transport.send_audio_pcm16(frame)
                             self.metrics["audio_bytes_sent"] += len(frame)
@@ -1100,6 +1264,12 @@ class DualBrainOrchestrator:
                     await self._emit_ui("audio_error", {"error": str(exc)})
                     if not self.audio.is_live_stream or "not found" in str(exc).lower():
                         break
+                finally:
+                    if aec_probe_task is not None:
+                        if not aec_probe_task.done():
+                            aec_probe_task.cancel()
+                        await asyncio.gather(aec_probe_task, return_exceptions=True)
+                        aec_probe_task = None
 
                 if needs_bt_hfp_reset:
                     if (
@@ -1327,7 +1497,11 @@ class DualBrainOrchestrator:
             self.metrics["barge_in_count"] += 1
             dropped = await self.audio.flush_playback()
             self._turn_saw_audio = False
+            self._last_audio_chunk_mono = 0.0
+            self._model_turn_audio_start_mono = 0.0
             self._model_speaking = False
+            if self._pending_slow_correction_wait_new_turn:
+                self._pending_slow_correction_wait_new_turn = False
             self._set_vision_speaking(False)
             self._awaiting_tool_followup = False
             self._saw_post_tool_content = False
@@ -1368,6 +1542,7 @@ class DualBrainOrchestrator:
             else:
                 # Buffer 1-char streamed fragments inside echo window without dropping them (M3),
                 # committing once accumulated non-echo text >=2 chars, outside echo window, or finished.
+                committed_user_text = ""
                 if norm_frag:
                     self._pending_user_turn_frags.append(ev.text)
                     if acc_len >= 2 or not in_echo_window or finished:
@@ -1376,10 +1551,15 @@ class DualBrainOrchestrator:
                         if acc_len >= 2 or not in_echo_window:
                             self._last_genuine_user_mono = now_tr
                         self.working_memory.record_turn("user", buffered, suspected_echo=False, now_mono=now_tr)
+                        committed_user_text = self.working_memory.last_genuine_user_text or buffered
                 elif finished and self._pending_user_turn_frags:
                     buffered = "".join(self._pending_user_turn_frags)
                     self._pending_user_turn_frags.clear()
                     self.working_memory.record_turn("user", buffered, suspected_echo=False, now_mono=now_tr)
+                    committed_user_text = self.working_memory.last_genuine_user_text or buffered
+                if committed_user_text:
+                    self._arm_slow_correction_if_needed(committed_user_text, now_mono=now_tr)
+                    self._last_user_speech_mono = 0.0
                 self.vision.notify_user_speech()
             self._user_speaking_until = 0.0 if finished else (now_tr + 1.5)
             await self._emit_ui(
@@ -1398,14 +1578,27 @@ class DualBrainOrchestrator:
             return
 
         if ev.kind == "audio":
+            now_aud = time.monotonic()
             self._user_speaking_until = 0.0
             self._model_speaking = True
-            self._last_assistant_speech_mono = time.monotonic()
+            self._last_assistant_speech_mono = now_aud
             self._set_vision_speaking(True)
             if self._awaiting_tool_followup:
                 self._saw_post_tool_content = True
+            if self._turn_saw_audio and self._last_audio_chunk_mono > 0.0:
+                gap_sec = now_aud - self._last_audio_chunk_mono
+                if gap_sec >= 1.5:
+                    self.metrics["playback_wan_stalls"] += 1
+                    await self._emit_ui(
+                        "audio_wan_stall",
+                        {"gap_sec": round(gap_sec, 2), "state": self._state.value},
+                    )
+            self._last_audio_chunk_mono = now_aud
+            if self._pending_slow_correction_text and not self._pending_slow_correction_wait_new_turn:
+                self._saw_assistant_reply_after_correction = True
             if not self._turn_saw_audio:
                 self._turn_saw_audio = True
+                self._model_turn_audio_start_mono = now_aud
                 if self._turn_sent_mono is not None:
                     self.metrics["first_audio_ms"] = round((time.perf_counter() - self._turn_sent_mono) * 1000.0, 2)
                 if self._state != AssistantState.SPEAKING:
@@ -1423,6 +1616,8 @@ class DualBrainOrchestrator:
                 self.working_memory.record_turn("assistant", ev.text, suspected_echo=False, now_mono=now_out)
             if self._awaiting_tool_followup:
                 self._saw_post_tool_content = True
+            if self._pending_slow_correction_text and not self._pending_slow_correction_wait_new_turn:
+                self._saw_assistant_reply_after_correction = True
             self.metrics["output_transcripts"].append(ev.text)
             await self._emit_ui("transcript", {"role": "assistant", "text": ev.text, "final": bool(ev.detail.get("finished", False))})
             return
@@ -1430,6 +1625,8 @@ class DualBrainOrchestrator:
         if ev.kind == "text":
             if self._awaiting_tool_followup:
                 self._saw_post_tool_content = True
+            if self._pending_slow_correction_text and not self._pending_slow_correction_wait_new_turn:
+                self._saw_assistant_reply_after_correction = True
             self.metrics["text_outputs"].append(ev.text)
             await self._emit_ui("assistant_text", {"text": ev.text})
             return
@@ -1458,7 +1655,14 @@ class DualBrainOrchestrator:
             self._model_speaking = False
             self._set_vision_speaking(False)
             self._turn_saw_audio = False
-            self._user_speaking_until = 0.0
+            self._last_audio_chunk_mono = 0.0
+            self._model_turn_audio_start_mono = 0.0
+            was_waiting_old_turn = self._pending_slow_correction_wait_new_turn
+            if was_waiting_old_turn:
+                self._pending_slow_correction_wait_new_turn = False
+            else:
+                self._user_speaking_until = 0.0
+                self._last_user_speech_mono = 0.0
             self._input_transcript_chunks.clear()
             self._echo_input_chunks.clear()
             self._pending_user_turn_frags.clear()
@@ -1477,6 +1681,41 @@ class DualBrainOrchestrator:
                     )
                 )
                 await self._set_state(next_state, reason="turn_complete")
+            # Runtime anti-empty-promise guardrail (PR #8 / H3): fire ONLY after a new assistant turn
+            # actually replied to the correction without calling any subsequent action/control tool,
+            # never on a prior turn's trailing `turn_complete` while the user is still speaking!
+            if (
+                not was_waiting_old_turn
+                and not self._ending_session
+                and self._is_slow_brain_running()
+                and self._pending_slow_correction_text
+                and self._active_slow_goal
+                and self._saw_assistant_reply_after_correction
+                and self._action_tool_call_seq == self._pending_slow_correction_action_seq
+            ):
+                corr_txt = self._pending_slow_correction_text
+                self._clear_pending_slow_correction()
+                dedup_key = (self._active_slow_task_id, _normalize_transcript_for_echo(corr_txt)[:48])
+                if dedup_key not in self._nudged_slow_correction_keys:
+                    self._nudged_slow_correction_keys.add(dedup_key)
+                    if len(self._nudged_slow_correction_keys) > 32:
+                        self._nudged_slow_correction_keys.clear()
+                        self._nudged_slow_correction_keys.add(dedup_key)
+                    self.metrics["slow_correction_nudges"] += 1
+                    await self._emit_ui(
+                        "slow_correction_nudge",
+                        {
+                            "active_task_id": self._active_slow_task_id,
+                            "active_goal": self._active_slow_goal,
+                            "user_correction": corr_txt,
+                        },
+                    )
+                    nudge_msg = (
+                        f"[系统提醒] 后台旧任务「{self._active_slow_goal}」仍在继续运行（你刚才没有调用任何工具）。"
+                        f"用户刚刚说「{corr_txt}」——如果目标已变，请立刻调用 phone_execute_task(goal=更新后的完整新目标) "
+                        "覆盖旧任务；如果用户要停止，请调用 phone_interrupt。"
+                    )
+                    await self._notify_live_background(nudge_msg)
             await self._flush_pending_bg_notices()
             return
 
@@ -1511,6 +1750,51 @@ class DualBrainOrchestrator:
     def _is_slow_brain_running(self) -> bool:
         return self._slow_bg_task is not None and not self._slow_bg_task.done()
 
+    def _clear_pending_slow_correction(self) -> None:
+        self._pending_slow_correction_text = ""
+        self._pending_slow_correction_action_seq = 0
+        self._pending_slow_correction_wait_new_turn = False
+        self._saw_assistant_reply_after_correction = False
+
+    def _arm_slow_correction_if_needed(self, text: str, *, now_mono: float) -> None:
+        """Arm/update pending slow-task goal correction across voice ASR streaming and `send_text` (H3/M1)."""
+        clean = " ".join((text or "").split()).strip()
+        if not clean or not self._is_slow_brain_running():
+            return
+        sig_corr = detect_user_signals(clean)
+        if not (sig_corr.get("correction") or _SLOW_GOAL_CHANGE_RE.search(clean)):
+            return
+        prev_corr = self._pending_slow_correction_text
+        # M1-A: If this assistant turn is ALREADY replying to an armed correction, never demote back to
+        # `wait_new_turn=True` when interleaved `output_transcript` broke same-role turn merging!
+        if (
+            prev_corr
+            and not self._pending_slow_correction_wait_new_turn
+            and self._saw_assistant_reply_after_correction
+        ):
+            if clean.startswith(prev_corr[:24]):
+                self._pending_slow_correction_text = clean[:160]
+            elif clean not in prev_corr:
+                self._pending_slow_correction_text = f"{prev_corr} {clean}"[:160]
+            return
+        # M1-B: If server `audio` onset beat `input_transcript` on a fresh turn right after user spoke,
+        # treat this turn as the active reply rather than an older unrelated turn!
+        fresh_reply_beat_asr = (
+            self._model_speaking
+            and self._model_turn_audio_start_mono > 0.0
+            and self._last_user_speech_mono > 0.0
+            and self._model_turn_audio_start_mono >= self._last_user_speech_mono
+            and (now_mono - self._model_turn_audio_start_mono) <= 1.5
+        )
+        self._pending_slow_correction_text = clean[:160]
+        self._pending_slow_correction_action_seq = self._action_tool_call_seq
+        if fresh_reply_beat_asr:
+            self._pending_slow_correction_wait_new_turn = False
+            self._saw_assistant_reply_after_correction = True
+        else:
+            self._pending_slow_correction_wait_new_turn = bool(self._model_speaking)
+            self._saw_assistant_reply_after_correction = False
+
     async def _handle_tool_calls(self, transport: VoiceTransport, calls: tuple[ToolCallItem, ...]) -> None:
         # Only instant control calls (`end_voice_session`, `phone_interrupt`, `deny`) stay inline
         # on `_recv_loop`. Direct hand-eye primitives, non-interrupt quick actions, and approval
@@ -1518,6 +1802,31 @@ class DualBrainOrchestrator:
         # `<2 ms` barge-in preemption and concurrent live audio streaming.
         self._tool_call_seq += 1
         call_seq = self._tool_call_seq
+        # Reset inter-chunk WAN stall clock across mid-turn tool calls so legitimate tool execution
+        # latency never triggers a false `audio_wan_stall` when post-tool speech resumes (M3).
+        self._last_audio_chunk_mono = 0.0
+        self._last_user_speech_mono = 0.0
+        now_tc = time.monotonic()
+        _action_tools = (
+            "phone_execute_task",
+            "delegate_deep_task",
+            "phone_run_task",
+            "phone_interrupt",
+            "phone_quick_action",
+            "phone_quick_tap",
+            "phone_scroll",
+            "phone_interact",
+            "phone_confirm_action",
+            "end_voice_session",
+        )
+        if any(
+            (c.name in _action_tools or (c.name in DIRECT_HAND_EYE_TOOLS and c.name != "phone_read_screen"))
+            and not self._is_echo_triggered_ghost_action(c.name, now_tc)
+            for c in calls
+        ):
+            self._action_tool_call_seq += 1
+            self._last_tool_call_mono = now_tc
+            self._clear_pending_slow_correction()
 
         def _needs_bg_dispatch(c: ToolCallItem) -> bool:
             if c.name in DIRECT_HAND_EYE_TOOLS or c.name in SPECIALIST_INTENT_TOOLS:
@@ -1897,6 +2206,10 @@ class DualBrainOrchestrator:
                 for t in pending:
                     t.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
+            if self._slow_bg_task is task:
+                self._active_slow_goal = ""
+                self._active_slow_task_id = ""
+                self._clear_pending_slow_correction()
 
     async def _preempt_direct_tasks_for_single_lane(self, reason: str, *, timeout_sec: float = 2.0) -> None:
         """Signal `cancel_token` and await active worker unwinding when called outside `_direct_tool_lock`.
@@ -2384,6 +2697,9 @@ class DualBrainOrchestrator:
 
         tok = self.phone.tasks.begin_task(f"slow:{goal[:32]}", preempt_current=True)
         self._slow_bg_call_id = call_id
+        self._active_slow_goal = goal
+        self._active_slow_task_id = tok.task_id
+        self._clear_pending_slow_correction()
         context_text = self.working_memory.build_execution_context_text()
         self._slow_bg_task = asyncio.create_task(
             self._run_slow_brain_bg(goal=goal, complexity=complexity, cancel_token=tok, context_text=context_text),
@@ -2500,6 +2816,10 @@ class DualBrainOrchestrator:
             and self._slow_bg_task is not cur_task
             and not self._slow_bg_task.done()
         )
+        if not other_slow_running:
+            self._active_slow_goal = ""
+            self._active_slow_task_id = ""
+            self._clear_pending_slow_correction()
         if self.is_session_active and not self._ending_session:
             if self.phone.pending_confirmation is None:
                 self.vision.resume()
@@ -2695,6 +3015,8 @@ class DualBrainOrchestrator:
                     self._model_speaking = False
                     self._set_vision_speaking(False)
                     self._turn_saw_audio = False
+                    self._last_audio_chunk_mono = 0.0
+                    self._model_turn_audio_start_mono = 0.0
 
                     if self._state in (AssistantState.SPEAKING, AssistantState.THINKING):
                         next_state = (
@@ -2752,6 +3074,9 @@ class DualBrainOrchestrator:
         dropped = await self.audio.flush_playback()
         if self._is_slow_brain_running() and self._slow_bg_task is not None:
             self._slow_bg_task.cancel()
+        self._active_slow_goal = ""
+        self._active_slow_task_id = ""
+        self._clear_pending_slow_correction()
         self._clear_pending_confirmation()
         if not self._ending_session:
             self.vision.resume()
@@ -2971,6 +3296,9 @@ class DualBrainOrchestrator:
             await self._preempt_direct_tasks_for_single_lane("preempted_by_confirm_resume")
             await self._preempt_slow_brain_for_single_lane("preempted_by_confirm_resume")
             self._slow_bg_call_id = call_id or self._slow_bg_call_id
+            self._active_slow_goal = pending.goal
+            self._active_slow_task_id = pending.task_id
+            self._clear_pending_slow_correction()
             self._slow_bg_task = asyncio.create_task(
                 self._run_slow_brain_resume_bg(pending=pending),
                 name=f"tspi-slow-resume-{pending.task_id}",
@@ -3041,7 +3369,16 @@ class DualBrainOrchestrator:
             self._subturn_pending_seq = None
             self._model_speaking = False
             self._turn_saw_audio = False
+            self._last_audio_chunk_mono = 0.0
+            self._model_turn_audio_start_mono = 0.0
+            self._last_user_speech_mono = 0.0
+            self._last_tool_call_mono = 0.0
             self._set_vision_speaking(False)
+            self._active_slow_goal = ""
+            self._active_slow_task_id = ""
+            self._clear_pending_slow_correction()
+            self._action_tool_call_seq = 0
+            self._nudged_slow_correction_keys.clear()
             self._direct_actions_in_flight = 0
             self._pending_bg_notices.clear()
             self._input_transcript_chunks.clear()

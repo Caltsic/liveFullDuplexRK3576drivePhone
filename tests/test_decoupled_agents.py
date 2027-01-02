@@ -404,12 +404,12 @@ def test_tap_agent_fast_reflex_avatar_guard_outbound_safety_and_auto_escalation(
     assert cb_pub.need_user_input is True
     assert len(ctrl.tap_calls) == 1  # did NOT tap 发布!
 
-    # 4) Ambiguous label ("回复" appears twice) auto-escalates seamlessly to Helium TapAgent!
+    # 4) Ambiguous label ("回复" appears twice) auto-escalates seamlessly to bounded 2-step Helium TapAgent!
     cb_amb, _ = agent.quick_tap_sync("回复")
     assert cb_amb.ok is True and cb_amb.agent == "tap_agent"
     assert len(sb.calls) == 1
     assert sb.calls[0]["system_instruction_override"] == TAP_SPECIALIST_SYSTEM_INSTRUCTION
-    assert sb.calls[0]["max_steps_override"] == 4
+    assert sb.calls[0]["max_steps_override"] == 2
 
     # 5) Type-and-send where Enter leaves draft unsubmitted escalates ONLY send-button step (never re-types!)
     ctrl.cur_state = _FakeState(ime_visible=True)

@@ -461,7 +461,15 @@ class HeliumSlowBrain:
                             conf_dict = getattr(exc, "confirmation", {}) or {}
                             if isinstance(conf_dict, dict) and conf_dict.get("failed_step_index") is not None:
                                 replay_fn_args["_resume_step_index"] = int(conf_dict["failed_step_index"])
+                            resume_steps = getattr(exc, "_tspi_live_resume_steps", None)
+                            if isinstance(resume_steps, list) and resume_steps:
+                                replay_fn_args["steps"] = list(resume_steps)
                             resume_calls_copy[idx] = {**call, "args": replay_fn_args}
+                        elif fn_name == "phone_app":
+                            resume_app = getattr(exc, "_tspi_live_resume_app", None)
+                            if isinstance(resume_app, str) and resume_app:
+                                replay_fn_args["app"] = resume_app
+                                resume_calls_copy[idx] = {**call, "args": replay_fn_args}
                         elif fn_name == "phone_scroll_find":
                             resume_tap_kw = getattr(exc, "_tspi_live_resume_tap_kwargs", None)
                             if isinstance(resume_tap_kw, dict) and resume_tap_kw:

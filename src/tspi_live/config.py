@@ -6,6 +6,7 @@ variables and are NEVER exposed in `repr()`, `as_safe_dict()`, or logs.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import tempfile
@@ -365,6 +366,7 @@ class AudioConfig:
     bt_auto_reconnect: bool = True
     bt_reconnect_interval_sec: float = 3.0
     bt_fallback_poll_sec: float = 30.0
+    bt_mic_volume: float | None = None
     enable_aec: bool = True
     aec_source_name: str = "tspi_aec_source"
     aec_sink_name: str = "tspi_aec_sink"
@@ -397,6 +399,7 @@ class AudioConfig:
             "bt_name_hint": self.bt_name_hint,
             "bt_auto_reconnect": self.bt_auto_reconnect,
             "bt_fallback_poll_sec": self.bt_fallback_poll_sec,
+            "bt_mic_volume": self.bt_mic_volume,
             "enable_aec": self.enable_aec,
             "aec_source_name": self.aec_source_name,
             "aec_sink_name": self.aec_sink_name,
@@ -450,6 +453,15 @@ class AudioConfig:
             if not re.match(r"^[0-9A-Fa-f]{2}(?:[:_-][0-9A-Fa-f]{2}){5}$", raw_bt_mac):
                 raise ValueError(f"Invalid TSPI_BT_MAC address: {raw_bt_mac!r}")
             norm_bt_mac = ":".join(p.upper() for p in re.split(r"[:_-]", raw_bt_mac))
+        raw_bt_mic_vol = _get("TSPI_BT_MIC_VOLUME", "")
+        bt_mic_vol: float | None = None
+        if raw_bt_mic_vol:
+            try:
+                parsed_vol = float(raw_bt_mic_vol)
+                if math.isfinite(parsed_vol):
+                    bt_mic_vol = max(0.10, min(1.00, parsed_vol))
+            except ValueError:
+                bt_mic_vol = None
         return cls(
             backend=backend,
             frame_ms=_int("TSPI_AUDIO_FRAME_MS", DEFAULT_FRAME_MS, 10, 60),
@@ -457,7 +469,7 @@ class AudioConfig:
             playback_device=_get("TSPI_AUDIO_PLAYBACK_DEVICE", "") or None,
             latency_ms=_int("TSPI_AUDIO_LATENCY_MS", 60, 10, 200),
             resample_quality=_int("TSPI_AUDIO_RESAMPLE_QUALITY", 4, 0, 15),
-            jitter_buffer_ms=_int("TSPI_AUDIO_JITTER_BUFFER_MS", 70, 0, 400),
+            jitter_buffer_ms=_int("TSPI_AUDIO_JITTER_BUFFER_MS", 70, 0, 800),
             speech_end_hold_ms=_int("TSPI_AUDIO_SPEECH_END_HOLD_MS", 260, 0, 1500),
             persistent_playback=_parse_bool_env(_get("TSPI_AUDIO_PERSISTENT_PLAYBACK", ""), True),
             keepalive_interval_sec=_float("TSPI_AUDIO_KEEPALIVE_SEC", 0.04, 0.02, 1.0),
@@ -467,6 +479,7 @@ class AudioConfig:
             bt_auto_reconnect=_parse_bool_env(_get("TSPI_BT_AUTO_RECONNECT", ""), True),
             bt_reconnect_interval_sec=_float("TSPI_BT_RECONNECT_INTERVAL_SEC", 3.0, 0.5, 30.0),
             bt_fallback_poll_sec=_float("TSPI_BT_FALLBACK_POLL_SEC", 30.0, 5.0, 120.0),
+            bt_mic_volume=bt_mic_vol,
             enable_aec=_parse_bool_env(_get("TSPI_AUDIO_AEC", ""), True),
             aec_source_name=_get("TSPI_AUDIO_AEC_SOURCE", "tspi_aec_source") or "tspi_aec_source",
             aec_sink_name=_get("TSPI_AUDIO_AEC_SINK", "tspi_aec_sink") or "tspi_aec_sink",
