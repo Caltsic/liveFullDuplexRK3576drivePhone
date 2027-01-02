@@ -316,7 +316,9 @@ async def _run_daemon(args: argparse.Namespace) -> int:
     if args.audio_quality is not None:
         audio_cfg = replace(audio_cfg, resample_quality=max(0, min(15, int(args.audio_quality))))
     if args.jitter_buffer_ms is not None:
-        audio_cfg = replace(audio_cfg, jitter_buffer_ms=max(0, min(400, int(args.jitter_buffer_ms))))
+        audio_cfg = replace(audio_cfg, jitter_buffer_ms=max(0, min(800, int(args.jitter_buffer_ms))))
+    if args.bt_mic_volume is not None:
+        audio_cfg = replace(audio_cfg, bt_mic_volume=max(0.10, min(1.00, float(args.bt_mic_volume))))
     if args.persistent_playback is not None:
         audio_cfg = replace(audio_cfg, persistent_playback=bool(args.persistent_playback))
     if args.enable_aec is not None:
@@ -361,9 +363,12 @@ async def _run_daemon(args: argparse.Namespace) -> int:
             "bt_audio_hfp_reset",
             "bt_audio_error",
             "audio_silent_mic_detected",
+            "audio_mic_clipping",
+            "audio_wan_stall",
             "audio_capture_restarting",
             "echo_suspected",
             "echo_action_suppressed",
+            "slow_correction_nudge",
             "specialist_callback",
             "session_resumed",
             "session_closed",
@@ -432,7 +437,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--latency-ms", type=int, default=None, help="PipeWire audio stream latency in ms (default 60)")
     p_run.add_argument("--frame-ms", type=int, default=None, help="Audio capture/pacing frame duration in ms, 10-60 (default 40)")
     p_run.add_argument("--audio-quality", type=int, default=None, help="PipeWire resampler quality 0-15 (default 4)")
-    p_run.add_argument("--jitter-buffer-ms", type=int, default=None, help="Speech-onset playback jitter buffer in ms (default 70)")
+    p_run.add_argument("--jitter-buffer-ms", type=int, default=None, help="Speech-onset playback jitter buffer in ms, 0-800 (default 70)")
+    p_run.add_argument("--bt-mic-volume", type=float, default=None, help="Optional PipeWire BT HFP mic gain 0.10-1.00 (e.g. 0.60 to prevent clipping)")
     p_run.add_argument("--no-persistent-playback", dest="persistent_playback", action="store_false", default=None, help="Disable keep-open playback stream")
     p_run.add_argument("--no-aec", dest="enable_aec", action="store_false", default=None, help="Disable automatic PipeWire WebRTC AEC virtual node routing")
     p_run.add_argument("--ui-sock", default=None, help="Unix socket path for Local UI Event Bus")

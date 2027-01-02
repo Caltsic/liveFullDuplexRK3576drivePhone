@@ -28,6 +28,79 @@ from typing import Any, Callable
 from .events import PendingConfirmation
 from .exceptions import ConfirmationError, LiveError
 
+# Extended Chinese & English app name -> candidate Android packages supplementing Stage-1
+# `tspi_phone.DEFAULT_APP_ALIASES` (ordered with ColorOS/realme/OPPO + standard OEM fallbacks).
+EXTENDED_APP_ALIASES: dict[str, tuple[str, ...]] = {
+    "天气": ("com.coloros.weather2", "com.miui.weather2", "com.huawei.android.totemweather", "com.sec.android.daemonapp"),
+    "天气预报": ("com.coloros.weather2", "com.miui.weather2", "com.huawei.android.totemweather"),
+    "weather": ("com.coloros.weather2", "com.miui.weather2", "com.huawei.android.totemweather"),
+    "系统设置": ("com.android.settings",),
+    "小红书": ("com.xingin.xhs",),
+    "xiaohongshu": ("com.xingin.xhs",),
+    "rednote": ("com.xingin.xhs",),
+    "拼多多": ("com.xunmeng.pinduoduo",),
+    "pdd": ("com.xunmeng.pinduoduo",),
+    "微博": ("com.sina.weibo",),
+    "weibo": ("com.sina.weibo",),
+    "知乎": ("com.zhihu.android",),
+    "zhihu": ("com.zhihu.android",),
+    "百度": ("com.baidu.searchbox",),
+    "baidu": ("com.baidu.searchbox",),
+    "百度网盘": ("com.baidu.netdisk",),
+    "百度地图": ("com.baidu.BaiduMap",),
+    "贴吧": ("com.baidu.tieba",),
+    "百度贴吧": ("com.baidu.tieba",),
+    "夸克": ("com.quark.browser",),
+    "夸克浏览器": ("com.quark.browser",),
+    "quark": ("com.quark.browser",),
+    "qq": ("com.tencent.mobileqq",),
+    "腾讯qq": ("com.tencent.mobileqq",),
+    "饿了么": ("me.ele",),
+    "闲鱼": ("com.taobao.idlefish",),
+    "钉钉": ("com.alibaba.android.rimet",),
+    "飞书": ("com.ss.android.lark",),
+    "企业微信": ("com.tencent.wework",),
+    "12306": ("com.MobileTicket",),
+    "铁路12306": ("com.MobileTicket",),
+    "携程": ("ctrip.android.view",),
+    "携程旅行": ("ctrip.android.view",),
+    "腾讯视频": ("com.tencent.qqlive",),
+    "爱奇艺": ("com.qiyi.video",),
+    "优酷": ("com.youku.phone",),
+    "酷狗": ("com.kugou.android",),
+    "酷狗音乐": ("com.kugou.android",),
+    "喜马拉雅": ("com.ximalaya.ting.android",),
+    "滴滴": ("com.sdu.didi.psnger",),
+    "滴滴出行": ("com.sdu.didi.psnger",),
+    "大众点评": ("com.dianping.v1",),
+    "应用商店": ("com.heytap.market", "com.xiaomi.market", "com.huawei.appmarket"),
+    "软件商店": ("com.heytap.market", "com.xiaomi.market", "com.huawei.appmarket"),
+    "录音": ("com.coloros.soundrecorder", "com.android.soundrecorder"),
+    "录音机": ("com.coloros.soundrecorder", "com.android.soundrecorder"),
+    "电话": ("com.android.dialer", "com.android.contacts"),
+    "拨号": ("com.android.dialer", "com.android.contacts"),
+    "网易云": ("com.netease.cloudmusic",),
+    "网易云音乐": ("com.netease.cloudmusic",),
+    "地图": ("com.autonavi.minimap", "com.baidu.BaiduMap"),
+}
+_APP_ALIAS_PREFIX_RE = re.compile(r"^(?:打开|启动|进入)")
+_APP_ALIAS_SUFFIX_RE = re.compile(r"(?:应用|软件|客户端|app)$", re.IGNORECASE)
+_ANDROID_PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+(?:/[A-Za-z0-9_.$]+)?$")
+
+
+def resolve_app_alias_candidates(raw_app: str) -> tuple[str, ...]:
+    """Resolve an extended Chinese/English app alias to candidate Android package names."""
+    clean = " ".join((raw_app or "").split()).strip()
+    if not clean or _ANDROID_PKG_RE.match(clean):
+        return ()
+    low = clean.lower()
+    if low in EXTENDED_APP_ALIASES:
+        return EXTENDED_APP_ALIASES[low]
+    stripped = _APP_ALIAS_SUFFIX_RE.sub("", _APP_ALIAS_PREFIX_RE.sub("", low)).strip()
+    if stripped and stripped in EXTENDED_APP_ALIASES:
+        return EXTENDED_APP_ALIASES[stripped]
+    return ()
+
 # Compact preloaded Gemini functionDeclarations matching `tspi_phone` v0.3.0 public SDK
 SLOW_BRAIN_TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
@@ -1108,8 +1181,11 @@ def _execute_single_plan_step_with_token(
             **post_kw,
         )
     if op == "launch":
+        raw_target = str(step["app"])
+        cands = resolve_app_alias_candidates(raw_target)
+        resolved = cands[0] if len(cands) == 1 else raw_target
         return ctrl.launch_app(
-            str(step["app"]),
+            resolved,
             confirm_token=confirm_token,
             cancel_token=cancel_token,
             **post_kw,
@@ -1302,7 +1378,57 @@ class PhoneBridge:
         self._meta_lock = threading.Lock()
         self._pending_confirmation: PendingConfirmation | None = None
         self._last_screen_meta: dict[str, Any] | None = None
+        self._installed_pkgs_cache: set[str] | None = None
         self._closed = False
+
+    def _resolve_app_target(
+        self,
+        ctrl: Any,
+        raw_app: str,
+        *,
+        cancel_token: Any | None = None,
+    ) -> str:
+        """Resolve common Chinese/English app aliases not in Stage-1 `tspi_phone` to an installed package."""
+        clean = str(raw_app or "").strip()
+        if not clean:
+            return clean
+        candidates = resolve_app_alias_candidates(clean)
+        if not candidates:
+            return clean
+        if len(candidates) == 1:
+            return candidates[0]
+
+        installed: set[str] | None = self._installed_pkgs_cache
+        if installed is None and hasattr(ctrl, "list_apps"):
+            try:
+                res = ctrl.list_apps(third_party_only=False, limit=600, cancel_token=cancel_token)
+            except Exception as exc:
+                if is_task_cancelled_exception(exc):
+                    raise
+                res = None
+            parsed: set[str] = set()
+            if isinstance(res, dict):
+                raw_list = res.get("packages") or res.get("apps") or res.get("items") or ()
+            elif isinstance(res, (list, tuple)):
+                raw_list = res
+            else:
+                raw_list = ()
+            for item in raw_list:
+                if isinstance(item, str) and item.strip():
+                    parsed.add(item.strip())
+                elif isinstance(item, dict):
+                    pkg = str(item.get("package") or item.get("name") or "").strip()
+                    if pkg:
+                        parsed.add(pkg)
+            if parsed:
+                self._installed_pkgs_cache = parsed
+                installed = parsed
+
+        if installed:
+            for cand in candidates:
+                if cand in installed:
+                    return cand
+        return candidates[0]
 
     def _ensure_ready(self) -> tuple[Any, Any]:
         if self._closed:
@@ -2387,7 +2513,8 @@ class PhoneBridge:
                 elif url:
                     res = ctrl.open_url(url, confirm_token=eff_token, cancel_token=cancel_token)
                 elif app:
-                    res = ctrl.launch_app(app, confirm_token=eff_token, cancel_token=cancel_token)
+                    resolved_app = self._resolve_app_target(ctrl, app, cancel_token=cancel_token)
+                    res = ctrl.launch_app(resolved_app, confirm_token=eff_token, cancel_token=cancel_token)
                 else:
                     return {"ok": False, "error": "missing_target", "message": "Provide app, setting, or url."}
                 out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
@@ -2891,11 +3018,13 @@ class PhoneBridge:
         if name == "phone_app":
             act = str(a.get("action") or "").strip().lower()
             if act == "launch":
-                res = ctrl.launch_app(str(a["app"]), confirm_token=eff_token, cancel_token=cancel_token, **post_obs)
+                resolved_app = self._resolve_app_target(ctrl, str(a["app"]), cancel_token=cancel_token)
+                res = ctrl.launch_app(resolved_app, confirm_token=eff_token, cancel_token=cancel_token, **post_obs)
                 self.invalidate_screen_meta()
                 return res, None
             if act == "stop":
-                res = ctrl.stop_app(str(a["app"]), confirm_token=eff_token, cancel_token=cancel_token, **post_obs)
+                resolved_app = self._resolve_app_target(ctrl, str(a["app"]), cancel_token=cancel_token)
+                res = ctrl.stop_app(resolved_app, confirm_token=eff_token, cancel_token=cancel_token, **post_obs)
                 self.invalidate_screen_meta()
                 return res, None
             if act == "list":
@@ -2963,9 +3092,17 @@ class PhoneBridge:
             raise ValueError(f"Unknown phone_app action: {act!r}")
 
         if name == "phone_plan":
-            steps = a.get("steps")
-            if not isinstance(steps, list) or not steps:
+            raw_steps = a.get("steps")
+            if not isinstance(raw_steps, list) or not raw_steps:
                 raise ValueError("phone_plan requires a non-empty 'steps' array")
+            steps: list[dict[str, Any]] = []
+            for st in raw_steps:
+                if isinstance(st, dict) and str(st.get("op") or "").strip().lower() == "launch" and st.get("app"):
+                    st_copy = dict(st)
+                    st_copy["app"] = self._resolve_app_target(ctrl, str(st["app"]), cancel_token=cancel_token)
+                    steps.append(st_copy)
+                else:
+                    steps.append(st)
             settle = float(a.get("settle_sec") if a.get("settle_sec") is not None else 0.25)
             obs_after = str(a.get("observe_after") or "diff")
             resume_idx = _coerce_optional_int(a.get("_resume_step_index"))

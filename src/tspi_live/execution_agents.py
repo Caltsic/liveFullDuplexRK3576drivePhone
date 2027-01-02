@@ -84,15 +84,17 @@ SCROLL_VERIFIER_SYSTEM_INSTRUCTION = (
 
 TAP_SPECIALIST_SYSTEM_INSTRUCTION = (
     "You are the dedicated Android Precision Tap / Long-Press / Verified-Input Specialist on TaishanPi RK3576.\n"
-    "Your job is to locate the exact target element, perform the requested interaction, and verify the post-action diff.\n"
+    "Your job is to locate the exact target element ON THE CURRENT SCREEN, perform the requested interaction, and verify the post-action diff.\n"
     "Rules:\n"
     "1) Inspect UI tree first (`phone_observe(include_screenshot=false)`); only request a screenshot or "
     "`phone_observe_roi` if `ui.sparse == true`, `ui.text_omitted == true`, or target is visual-only.\n"
     "2) Distinguish comment text from user avatars (`avatar`/`head`/`portrait`) — NEVER tap an avatar when user wants a comment.\n"
     "3) Attach `observe_after='diff'` and `expected_epoch` on `#ref` taps to verify the action took effect.\n"
     "4) For text submission (`phone_input`), if Enter did not submit, tap the adjacent Send/发布 button and NEVER re-type text.\n"
-    "5) Never bypass payment, password, or sensitive confirmations.\n"
-    "6) Reply with 1 concise Chinese sentence summarizing the verified outcome."
+    "5) If the target is NOT on the current screen and requires multi-step navigation/searching, STOP IMMEDIATELY "
+    "and reply in 1 Chinese sentence stating the target is not on this screen (so the caller delegates to `phone_execute_task`).\n"
+    "6) Never bypass payment, password, or sensitive confirmations.\n"
+    "7) Reply with 1 concise Chinese sentence summarizing the verified outcome."
 )
 
 
@@ -1032,6 +1034,115 @@ class TapAgent:
                 )
             view = self.memory.update_screen_from_raw(raw_frame) if raw_frame is not None else self.memory.current_screen
             ok = bool(res.get("ok"))
+            # Fallback for unlisted Chinese app names: if `launch_app` failed AND an icon matching
+            # `clean_app` is uniquely visible right on the current screen (e.g. launcher), tap it directly!
+            if not ok and clean_app and not clean_setting and "." not in clean_app:
+                meta_app = raw_frame if (isinstance(raw_frame, dict) and raw_frame.get("elements")) else (self.phone.get_cached_screen_meta() or {})
+                if not meta_app.get("elements") and hasattr(self.phone, "capture_vision_frame_sync"):
+                    try:
+                        raw_app_pre = self.phone.capture_vision_frame_sync(
+                            max_width=vision_max_width,
+                            max_inline_bytes=vision_max_bytes,
+                            fast_screenshot_only=False,
+                            force_refresh=True,
+                            cancel_token=cancel_token,
+                        )
+                    except Exception as exc:
+                        if is_task_cancelled_exception(exc):
+                            return (
+                                StructuredCallback(
+                                    status="cancelled",
+                                    agent="fast_reflex",
+                                    intent=intent_str,
+                                    summary="操作已取消。",
+                                    elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                                ),
+                                None,
+                            )
+                        raw_app_pre = None
+                    if isinstance(raw_app_pre, dict):
+                        raw_frame = raw_app_pre
+                        view = self.memory.update_screen_from_raw(raw_app_pre)
+                        meta_app = self.phone.get_cached_screen_meta() or raw_app_pre
+                redacted_app = bool(
+                    meta_app.get("privacy_redacted")
+                    or meta_app.get("flag_secure")
+                    or meta_app.get("has_password")
+                )
+                if not redacted_app and meta_app.get("elements"):
+                    st_app, el_app, _ = resolve_local_tap_candidate(
+                        meta_app.get("elements") or (),
+                        int(meta_app.get("orig_width") or meta_app.get("width") or 0),
+                        int(meta_app.get("orig_height") or meta_app.get("height") or 0),
+                        target=clean_app,
+                    )
+                    if st_app == "matched" and el_app is not None:
+                        matched_app_lbl = str(getattr(el_app, "text", "") or getattr(el_app, "desc", "") or "").strip()
+                        if not allow_outbound_submit and (
+                            _label_looks_like_outbound_submit(clean_app)
+                            or _label_looks_like_outbound_submit(matched_app_lbl)
+                        ):
+                            self.memory.mark_outbound_confirmation_pending()
+                            return (
+                                StructuredCallback(
+                                    status="need_user_input",
+                                    agent="fast_reflex",
+                                    intent=intent_str,
+                                    summary=f"目标按钮是「{matched_app_lbl or clean_app}」，为防误发已暂缓点击。",
+                                    current_view=view.short_label(),
+                                    suggestion="请先向用户确认是否真的要发布或发送。",
+                                    need_user_input=True,
+                                    elapsed_ms=elapsed_ms,
+                                ),
+                                None,
+                            )
+                        tap_fb_args: dict[str, Any] = {"ref": int(el_app.ref)}
+                        if meta_app.get("ui_epoch") is not None:
+                            tap_fb_args["expected_epoch"] = int(meta_app["ui_epoch"])
+                        fb_res = self.phone.execute_direct_tool_sync(
+                            "phone_tap",
+                            tap_fb_args,
+                            cancel_token=cancel_token,
+                            capture_post_screen=True,
+                            post_settle_sec=0.45,
+                            vision_max_width=vision_max_width,
+                            vision_max_bytes=vision_max_bytes,
+                            include_raw_frame=True,
+                        )
+                        fb_raw = fb_res.pop("_raw_vision_frame", None)
+                        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                        if fb_res.get("need_confirm"):
+                            return (
+                                StructuredCallback(
+                                    status="need_confirm",
+                                    agent="fast_reflex",
+                                    intent=intent_str,
+                                    summary=f"点击「{clean_app}」图标触发了安全确认。",
+                                    need_confirm=True,
+                                    confirmation=fb_res.get("confirmation"),
+                                    elapsed_ms=elapsed_ms,
+                                ),
+                                None,
+                            )
+                        if fb_res.get("error") == "task_cancelled":
+                            return (
+                                StructuredCallback(
+                                    status="cancelled",
+                                    agent="fast_reflex",
+                                    intent=intent_str,
+                                    summary="操作已取消。",
+                                    elapsed_ms=elapsed_ms,
+                                ),
+                                None,
+                            )
+                        if fb_res.get("ok"):
+                            ok = True
+                            if fb_raw is not None:
+                                raw_frame = fb_raw
+                                view = self.memory.update_screen_from_raw(raw_frame)
+                            elif fb_res.get("post_screen"):
+                                view = self.memory.update_screen_from_summary(fb_res.get("post_screen"))
+                            res = fb_res
             self.memory.record_action(
                 ActionRecord(
                     agent="fast_reflex",
@@ -1049,6 +1160,7 @@ class TapAgent:
                     summary=f"已打开{clean_app or clean_setting}。" if ok else f"打开{clean_app or clean_setting}失败：{res.get('message') or res.get('error')}",
                     what_changed=f"当前位于 {view.package}" if view.package else "",
                     current_view=view.short_label(),
+                    suggestion="" if ok else "请改用 phone_execute_task 让后台专家在桌面或应用列表中找到并打开该应用。",
                     elapsed_ms=elapsed_ms,
                 ),
                 raw_frame,
@@ -1079,6 +1191,7 @@ class TapAgent:
         meta = self.phone.get_cached_screen_meta()
         stale = (self.memory.current_screen.updated_mono <= 0.0) or ((time.monotonic() - self.memory.current_screen.updated_mono) > 4.0)
         refreshed_locally = False
+        latest_raw_frame: dict[str, Any] | None = None
         if (not meta or not meta.get("elements") or stale) and hasattr(self.phone, "capture_vision_frame_sync"):
             try:
                 raw_pre = self.phone.capture_vision_frame_sync(
@@ -1104,6 +1217,7 @@ class TapAgent:
             if isinstance(raw_pre, dict):
                 self.memory.update_screen_from_raw(raw_pre)
                 meta = self.phone.get_cached_screen_meta() or raw_pre
+                latest_raw_frame = raw_pre
                 refreshed_locally = True
 
         els = (meta or {}).get("elements") or ()
@@ -1122,7 +1236,7 @@ class TapAgent:
             else resolve_local_tap_candidate(els, orig_w, orig_h, target=clean_target, ref=ref)
         )
 
-        # Refresh once locally on cached miss before escalating to Helium (M1)
+        # Refresh once locally on cached miss before deciding fail-fast vs disambiguation (M1)
         if status == "not_found" and not refreshed_locally and not redacted and hasattr(self.phone, "capture_vision_frame_sync"):
             try:
                 raw_pre2 = self.phone.capture_vision_frame_sync(
@@ -1148,6 +1262,7 @@ class TapAgent:
             if isinstance(raw_pre2, dict):
                 self.memory.update_screen_from_raw(raw_pre2)
                 meta = self.phone.get_cached_screen_meta() or raw_pre2
+                latest_raw_frame = raw_pre2
                 els = (meta or {}).get("elements") or ()
                 orig_w = int((meta or {}).get("orig_width") or (meta or {}).get("width") or 0)
                 orig_h = int((meta or {}).get("orig_height") or (meta or {}).get("height") or 0)
@@ -1259,86 +1374,70 @@ class TapAgent:
                     raw_frame,
                 )
 
-        # 3) Seamless auto-escalation to Helium TapAgent on ambiguity, missing label, or stale ref!
-        if self.slow_brain is not None and hasattr(self.slow_brain, "run_task_sync"):
+            # Matched element tap failed (e.g. stale epoch after screen transition): fail fast (<1s) with
+            # fresh frame instead of silently stalling inside a multi-step Helium loop!
+            err_msg = str(res.get("message") or res.get("error") or "点击未命中")
+            view = self.memory.update_screen_from_raw(raw_frame) if raw_frame is not None else self.memory.current_screen
+            self.memory.record_action(
+                ActionRecord(agent="fast_reflex", intent=intent_str, status="failed", what_changed=err_msg[:80], elapsed_ms=elapsed_ms)
+            )
+            return (
+                StructuredCallback(
+                    status="failed",
+                    agent="fast_reflex",
+                    intent=intent_str,
+                    summary=f"点击「{intent_str}」失败（{err_msg}），页面可能已变化。",
+                    what_changed=err_msg,
+                    current_view=view.short_label(),
+                    suggestion="请查看最新画面，或直接调用 phone_execute_task 让后台专家接管。",
+                    elapsed_ms=elapsed_ms,
+                    extra={"suggest_delegate": True},
+                ),
+                raw_frame or latest_raw_frame,
+            )
+
+        # 3) Disambiguate visible duplicates via bounded 2-step Helium TapAgent;
+        #    NEVER silently burn 20s in Helium when the target does NOT exist on the current screen!
+        if status == "ambiguous" and self.slow_brain is not None and hasattr(self.slow_brain, "run_task_sync"):
             action_kind = "long_press" if long_press_ms > 0 else ("double_tap" if double_tap else "tap")
-            hint = f"（本地候选歧义：{len(cands)}个匹配）" if status == "ambiguous" else "（本地未直接匹配到唯一标签，请识屏定位）"
+            hint = f"（当前屏有 {len(cands)} 个同名候选，仅在当前屏精准点选正确项）"
             return self.interact_sync(
                 action=action_kind,
                 intent=f"{intent_str}{hint}",
                 verify=True,
                 allow_outbound_submit=allow_outbound_submit,
                 cancel_token=cancel_token,
+                max_steps_override=2,
                 vision_max_width=vision_max_width,
                 vision_max_bytes=vision_max_bytes,
             )
 
-        # Fallback if no slow_brain injected (e.g. minimal unit test): try direct text tap
-        if clean_target:
-            fallback_args: dict[str, Any] = {"text": clean_target, "double_tap": bool(double_tap)}
-            if long_press_ms > 0:
-                fallback_args["long_press_ms"] = int(long_press_ms)
-            res = self.phone.execute_direct_tool_sync(
-                "phone_tap",
-                fallback_args,
-                cancel_token=cancel_token,
-                capture_post_screen=True,
-                post_settle_sec=0.14,
-                vision_max_width=vision_max_width,
-                vision_max_bytes=vision_max_bytes,
-                include_raw_frame=True,
+        # Fast-fail (<0.5s, 0 LLM calls) when target is absent from the current screen (PR #8):
+        # avoids 20s+ silent TapAgent stalls and lets Voice Copilot immediately delegate to `phone_execute_task`.
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        cur_view = self.memory.current_screen.short_label()
+        self.memory.record_action(
+            ActionRecord(
+                agent="fast_reflex",
+                intent=intent_str,
+                status="failed",
+                what_changed="当前屏未找到目标",
+                elapsed_ms=elapsed_ms,
             )
-            raw_frame = res.pop("_raw_vision_frame", None)
-            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-            if res.get("need_confirm"):
-                return (
-                    StructuredCallback(
-                        status="need_confirm",
-                        agent="fast_reflex",
-                        intent=intent_str,
-                        summary=f"点击「{intent_str}」触发了安全确认。",
-                        need_confirm=True,
-                        confirmation=res.get("confirmation"),
-                        elapsed_ms=elapsed_ms,
-                    ),
-                    None,
-                )
-            if res.get("error") == "task_cancelled":
-                return (
-                    StructuredCallback(
-                        status="cancelled",
-                        agent="fast_reflex",
-                        intent=intent_str,
-                        summary="点击操作已取消。",
-                        elapsed_ms=elapsed_ms,
-                    ),
-                    None,
-                )
-            ok = bool(res.get("ok"))
-            view = self.memory.update_screen_from_raw(raw_frame) if raw_frame is not None else self.memory.current_screen
-            return (
-                StructuredCallback(
-                    status="completed" if ok else "failed",
-                    agent="fast_reflex",
-                    intent=intent_str,
-                    summary=f"已点击「{intent_str}」。" if ok else f"未在当前屏幕找到唯一目标「{intent_str}」。",
-                    current_view=view.short_label(),
-                    elapsed_ms=elapsed_ms,
-                ),
-                raw_frame,
-            )
-
+        )
         return (
             StructuredCallback(
                 status="failed",
                 agent="fast_reflex",
                 intent=intent_str,
-                summary=f"未能在当前屏幕定位到「{intent_str}」。",
-                current_view=self.memory.current_screen.short_label(),
-                suggestion="请改用 phone_execute_task 让慢脑排查当前页面。",
-                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                summary=f"当前屏幕未找到「{intent_str}」（当前位于：{cur_view}）。",
+                what_changed="not_found_on_screen",
+                current_view=cur_view,
+                suggestion="该目标不在当前屏，切勿继续用 phone_quick_tap 盲点，请立刻调用 phone_execute_task 让后台专家搜索或切换页面。",
+                elapsed_ms=elapsed_ms,
+                extra={"not_found_on_screen": True, "suggest_delegate": True},
             ),
-            None,
+            latest_raw_frame,
         )
 
     def interact_sync(
@@ -1352,6 +1451,7 @@ class TapAgent:
         verify: bool = True,
         allow_outbound_submit: bool = True,
         cancel_token: Any | None = None,
+        max_steps_override: int | None = None,
         vision_max_width: int = 480,
         vision_max_bytes: int = 65536,
     ) -> tuple[StructuredCallback, dict[str, Any] | None]:
@@ -1653,12 +1753,17 @@ class TapAgent:
         extra_text = f"\n需要输入的文字：{text}（submit={submit}）" if (text and not skip_text_in_goal) else ""
         verify_note = "操作完成后务必通过 observe_after='diff' 核验结果。" if verify else ""
         goal = f"动作类型：{act}\n精准目标：{clean_intent}{extra_text}\n{verify_note}"
+        eff_max_steps = (
+            max(1, min(4, int(max_steps_override)))
+            if max_steps_override is not None
+            else (2 if skip_text_in_goal else 3)
+        )
         res = self.slow_brain.run_task_sync(
             goal,
             complexity="normal",
             cancel_token=cancel_token,
             context_text=ctx,
-            max_steps_override=4,
+            max_steps_override=eff_max_steps,
             system_instruction_override=TAP_SPECIALIST_SYSTEM_INSTRUCTION,
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)

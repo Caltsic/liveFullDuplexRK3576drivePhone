@@ -394,6 +394,7 @@ class BluetoothAudioManager:
         reconnect_interval_sec: float = 3.0,
         fallback_poll_interval_sec: float = 30.0,
         event_debounce_sec: float = 0.30,
+        mic_volume: float | None = None,
         use_event_monitor: bool | None = None,
         cmd_runner: CmdRunner | None = None,
         pw_mon_factory: Callable[[], Awaitable[Any | None]] | None = None,
@@ -411,6 +412,9 @@ class BluetoothAudioManager:
         self.reconnect_interval_sec = max(0.2, float(reconnect_interval_sec))
         self.fallback_poll_interval_sec = max(self.reconnect_interval_sec, float(fallback_poll_interval_sec))
         self.event_debounce_sec = max(0.02, float(event_debounce_sec))
+        self.mic_volume: float | None = (
+            max(0.10, min(1.00, float(mic_volume))) if mic_volume is not None else None
+        )
         # Default to event-driven `pw-mon -N` in production (`cmd_runner is None`), and keep deterministic
         # polling when unit tests inject a custom `cmd_runner` unless explicitly opted in.
         if use_event_monitor is None:
@@ -754,9 +758,95 @@ class BluetoothAudioManager:
             if dev.source_id is not None:
                 await self._run(["wpctl", "set-default", str(dev.source_id)], 3.0)
 
+        if self.mic_volume is not None and dev.source_id is not None:
+            await self._run(["wpctl", "set-mute", str(dev.source_id), "0"], 3.0)
+            await self._run(["wpctl", "set-volume", str(dev.source_id), f"{self.mic_volume:.2f}"], 3.0)
+
         self._last_device = dev
         self._remember_device_identity(dev)
         return dev
+
+    async def probe_raw_source_is_zero(self, source_name: str, *, duration_sec: float = 0.50) -> bool | None:
+        """Non-disruptively sample a raw PipeWire source (`bluez_input.*`) to distinguish dead eSCO from AEC dither.
+
+        Returns:
+          - `True` if >= 100 ms of PCM was captured and every sample is mathematically 0;
+          - `False` if any non-zero sample was observed (mic is alive);
+          - `None` if probing is unavailable or inconclusive.
+        """
+        src = (source_name or "").strip()
+        if not src or shutil.which("pw-record") is None:
+            return None
+        # Verify the exact target source node exists in PipeWire before spawning `pw-record`,
+        # preventing WirePlumber from silently falling back to an onboard ALSA mic on a missing node.
+        rc_dump, out_dump, _ = await self._run(["pw-dump"], 4.0)
+        if rc_dump != 0 or not out_dump.strip():
+            return None
+        try:
+            objs = json.loads(out_dump)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(objs, list) or not any(
+            isinstance(o, dict)
+            and (o.get("info") or {}).get("props", {}).get("node.name") == src
+            for o in objs
+        ):
+            return None
+        dur = max(0.25, min(1.5, float(duration_sec)))
+        target_bytes = int(16000 * 2 * dur)
+        argv = [
+            "pw-record",
+            "--rate",
+            "16000",
+            "--channels",
+            "1",
+            "--format",
+            "s16",
+            "--target",
+            src,
+            "--properties",
+            "node.dont-reconnect=true",
+            "-",
+        ]
+        if shutil.which("stdbuf") is not None:
+            argv = ["stdbuf", "-i0", "-o0", *argv]
+        proc: asyncio.subprocess.Process | None = None
+        buf = bytearray()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=_build_posix_audio_env(),
+            )
+            assert proc.stdout is not None
+            deadline = asyncio.get_running_loop().time() + dur + 0.6
+            while len(buf) < target_bytes:
+                rem = deadline - asyncio.get_running_loop().time()
+                if rem <= 0.0:
+                    break
+                try:
+                    chunk = await asyncio.wait_for(
+                        proc.stdout.read(min(2560, target_bytes - len(buf))),
+                        timeout=rem,
+                    )
+                except asyncio.TimeoutError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if buf.strip(b"\x00"):
+                    return False
+            if len(buf) < 3200:
+                return None
+            return not bool(buf.strip(b"\x00"))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None
+        finally:
+            await _terminate_process(proc)
 
     def start_monitor(
         self,
