@@ -297,9 +297,9 @@ async def _run_daemon(args: argparse.Namespace) -> int:
     if args.audio_backend is not None:
         audio_cfg = replace(audio_cfg, backend=args.audio_backend)
     if args.capture_device is not None:
-        audio_cfg = replace(audio_cfg, capture_device=args.capture_device)
+        audio_cfg = replace(audio_cfg, capture_device=args.capture_device.strip() or None)
     if args.playback_device is not None:
-        audio_cfg = replace(audio_cfg, playback_device=args.playback_device)
+        audio_cfg = replace(audio_cfg, playback_device=args.playback_device.strip() or None)
     if args.bt_mac is not None:
         norm_mac = normalize_mac(args.bt_mac)
         if norm_mac is None:
@@ -358,7 +358,9 @@ async def _run_daemon(args: argparse.Namespace) -> int:
             "bt_audio_ready",
             "bt_audio_disconnected",
             "bt_audio_reconnected",
+            "bt_audio_hfp_reset",
             "bt_audio_error",
+            "audio_silent_mic_detected",
             "audio_capture_restarting",
             "echo_suspected",
             "session_resumed",

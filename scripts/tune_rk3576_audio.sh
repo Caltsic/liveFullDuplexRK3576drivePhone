@@ -72,8 +72,9 @@ PY
             mac="$(awk '/^Device / {print $2}' <<<"$line" | tr '[:lower:]' '[:upper:]')"
             if [[ "$mac" =~ ^([0-9A-F]{2}:){5}[0-9A-F]{2}$ ]]; then
                 info="$(timeout 4 bluetoothctl info "$mac" 2>/dev/null || true)"
-                # Match HFP (111e), A2DP Sink (110b), HSP (1108), or A2DP Source (110a) UUIDs only
-                if grep -Eqi "000011(1e|0b|08|0a)-|Handsfree|Audio Sink|Headset" <<<"$info"; then
+                # Match HFP (111e), A2DP Sink (110b), HSP (1108), or A2DP Source (110a) UUID lines only
+                # (never match Name:/Alias: lines so e.g. "Headset Mouse Combo" HID devices are ignored).
+                if grep -Eqi '^[[:space:]]*UUID:[[:space:]].*(000011(1e|0b|08|0a)-|Handsfree|Audio Sink|Headset)' <<<"$info"; then
                     macs="${macs:+$macs$'\n'}$mac"
                 fi
             fi
@@ -101,7 +102,9 @@ restart_user_audio() {
             echo "[tspi-audio] Reconnecting Bluetooth audio device $mac to refresh HFP eSCO uplink..."
             timeout 6 bluetoothctl disconnect "$mac" >/dev/null 2>&1 || true
             sleep 1.2
-            timeout 10 bluetoothctl connect "$mac" >/dev/null 2>&1 || true
+            if ! timeout 10 bluetoothctl connect "$mac" >/dev/null 2>&1; then
+                echo "[tspi-audio] WARN: Failed to reconnect Bluetooth audio device $mac (may be powered off or out of range)." >&2
+            fi
         done <<<"$bt_macs"
         sleep 1.5
     fi
@@ -368,14 +371,19 @@ for o in objs:
 if len(found) == 2:
     src_st, sink_st = found["tspi_aec_source"], found["tspi_aec_sink"]
     src_lat = latencies.get("tspi_aec_source", "")
-    bad_lat = False
-    if "/" in src_lat:
+    sink_lat = latencies.get("tspi_aec_sink", "")
+    bad_lats = []
+    for nname, lat in (("tspi_aec_source", src_lat), ("tspi_aec_sink", sink_lat)):
+        if not lat:
+            continue
         try:
-            num, den = (int(p) for p in src_lat.split("/", 1))
+            num_s, den_s = lat.split("/", 1)
+            num, den = int(num_s), int(den_s)
             # WebRTC AEC requires exact integer multiples of 10 ms (num * 100 % den == 0)
-            bad_lat = den <= 0 or num <= 0 or (num * 100) % den != 0
+            if den <= 0 or num <= 0 or (num * 100) % den != 0:
+                bad_lats.append(f"{nname}={lat}")
         except Exception:
-            bad_lat = False
+            bad_lats.append(f"{nname}={lat}")
     loop = any(defaults.get(k) == "tspi_aec_sink" for k in ("default.audio.sink", "default.configured.audio.sink")) or any(
         defaults.get(k) == "tspi_aec_source" for k in ("default.audio.source", "default.configured.audio.source")
     )
@@ -383,10 +391,11 @@ if len(found) == 2:
         print(f"[WARN] WebRTC AEC node in error state: tspi_aec_source={src_st}, tspi_aec_sink={sink_st}")
     elif loop:
         print(f"[WARN] WebRTC AEC loop risk: tspi_aec_* is configured as PipeWire default ({defaults})")
-    elif bad_lat:
-        print(f"[WARN] WebRTC AEC latency {src_lat!r} is NOT a multiple of 10ms (recommend 480/16000; re-run --apply)")
+    elif bad_lats:
+        print(f"[WARN] WebRTC AEC latency not a valid 10ms multiple ({', '.join(bad_lats)}; recommend 480/16000; re-run --apply)")
     else:
-        print(f"[OK] WebRTC AEC nodes active: tspi_aec_source={src_st}, tspi_aec_sink={sink_st} (latency={src_lat or 'default'})")
+        lat_desc = src_lat if src_lat == sink_lat else f"{src_lat or 'default'}/{sink_lat or 'default'}"
+        print(f"[OK] WebRTC AEC nodes active: tspi_aec_source={src_st}, tspi_aec_sink={sink_st} (latency={lat_desc or 'default'})")
 else:
     print("[INFO] WebRTC AEC nodes not loaded (run --apply to enable)")
 PY

@@ -812,6 +812,47 @@ class DualBrainOrchestrator:
     async def _on_bt_audio_disconnected(self, mac: str) -> None:
         self.metrics["bt_disconnects"] += 1
         await self._emit_ui("bt_audio_disconnected", {"mac": mac})
+        if (self.is_session_active or self._reconnecting) and not self._ending_session and not self._stop_requested:
+            active_cap = getattr(self.audio, "active_capture_device", None)
+            active_play = getattr(self.audio, "active_playback_device", None)
+            cap_is_ephemeral_bt = (
+                self.config.audio.capture_device is None
+                and isinstance(active_cap, str)
+                and active_cap.startswith("bluez_")
+            )
+            play_is_ephemeral_bt = (
+                self.config.audio.playback_device is None
+                and isinstance(active_play, str)
+                and active_play.startswith("bluez_")
+            )
+            if cap_is_ephemeral_bt or play_is_ephemeral_bt:
+                aec_src, aec_sink = await self._detect_pipewire_aec_pair()
+                aec_active = bool(aec_src and aec_sink)
+                self._aec_active = aec_active
+                self.metrics["aec_active"] = aec_active
+                if (
+                    (self.is_session_active or self._reconnecting)
+                    and not self._ending_session
+                    and not self._stop_requested
+                ):
+                    await self.audio.rebind_devices(
+                        capture_device=(
+                            self.config.audio.capture_device
+                            if self.config.audio.capture_device is not None
+                            else (aec_src if cap_is_ephemeral_bt else active_cap)
+                        ),
+                        playback_device=(
+                            self.config.audio.playback_device
+                            if self.config.audio.playback_device is not None
+                            else (aec_sink if play_is_ephemeral_bt else active_play)
+                        ),
+                    )
+                    if (
+                        (self.is_session_active or self._reconnecting)
+                        and not self._ending_session
+                        and not self._stop_requested
+                    ):
+                        await self.audio.warm_up_playback()
 
     async def _on_bt_audio_reconnected(self, dev: BluetoothAudioDevice) -> None:
         self.metrics["bt_reconnects"] += 1
@@ -873,13 +914,15 @@ class DualBrainOrchestrator:
         if self.bt_audio is None or self._stop_requested or self._ending_session:
             return
         try:
-            # Stop active PipeWire streams first so BlueZ releases the stale eSCO channel cleanly
+            # Stop active PipeWire streams first via AudioIO ABC so BlueZ releases stale eSCO cleanly
             await self.audio.stop_capture()
-            await self.audio.flush_playback(terminate=True)
+            await self.audio.stop_playback()
             dev = await self.bt_audio.reset_hfp_connection(set_default=True)
             if self._stop_requested or self._ending_session or not self.is_session_active:
                 return
             aec_src, aec_sink = await self._detect_pipewire_aec_pair()
+            if self._stop_requested or self._ending_session or not self.is_session_active:
+                return
             aec_active = bool(aec_src and aec_sink)
             self._aec_active = aec_active
             self.metrics["aec_active"] = aec_active
@@ -958,12 +1001,12 @@ class DualBrainOrchestrator:
                                 if frame and frame.strip(b"\x00"):
                                     saw_nonzero = True
                                     zero_bytes_acc = 0
-                                else:
+                                elif not self._model_speaking:
                                     zero_bytes_acc += len(frame)
                                     zero_sec = zero_bytes_acc / bytes_per_sec
                                     if zero_sec >= self._silent_mic_threshold_sec and not silent_alerted:
                                         bt_dev = self._is_capture_backed_by_bt_hfp()
-                                        if bt_dev is not None and not self._model_speaking:
+                                        if bt_dev is not None:
                                             silent_alerted = True
                                             self.metrics["silent_mic_alerts"] += 1
                                             can_auto_reset = (

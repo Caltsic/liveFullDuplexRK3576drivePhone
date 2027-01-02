@@ -146,6 +146,15 @@ def test_fade_helpers_pipewire_argv_and_persistent_pop_free_barge_in(monkeypatch
     assert "--target" not in cap_argv_def and "--properties" not in cap_argv_def
     assert "--target" not in play_argv_def and "--properties" not in play_argv_def
 
+    # Ephemeral bluez_* targets omit BOTH --media-role and node.dont-reconnect=true (M1)
+    pw_bt = PipeWireAudioIO(AudioConfig(backend="pipewire", latency_ms=60, capture_device="bluez_input.20_AF.0", playback_device="bluez_output.20_AF.0"))
+    cap_argv_bt = pw_bt._capture_argv()
+    play_argv_bt = pw_bt._playback_argv()
+    assert "--target" in cap_argv_bt and "bluez_input.20_AF.0" in cap_argv_bt
+    assert "--target" in play_argv_bt and "bluez_output.20_AF.0" in play_argv_bt
+    assert "--media-role" not in cap_argv_bt and "--properties" not in cap_argv_bt
+    assert "--media-role" not in play_argv_bt and "--properties" not in play_argv_bt
+
     monkeypatch.setattr(aio_mod, "detect_pw_cat_supports_raw", lambda binary="pw-play": True)
     cap_argv_new = pw_old._capture_argv()
     play_argv_new = pw_old._playback_argv()

@@ -1189,6 +1189,12 @@ class PipeWireAudioIO(_SubprocessAudioIO):
     def _playback_binary_name(self) -> str:
         return "pw-play"
 
+    @staticmethod
+    def _should_lock_target_reconnect(target: str) -> bool:
+        """Pin persistent virtual/ALSA targets (`tspi_aec_*`, `alsa_*`) with `node.dont-reconnect=true`,
+        while letting ephemeral `bluez_*` targets fall back cleanly instead of wedging if BT vanishes."""
+        return bool(target) and not target.startswith("bluez_")
+
     def _capture_argv(self) -> list[str]:
         supports_raw = detect_pw_cat_supports_raw("pw-record")
         target = (self._active_capture_device or "").strip()
@@ -1196,7 +1202,8 @@ class PipeWireAudioIO(_SubprocessAudioIO):
         # CRITICAL (WirePlumber 0.4.13 on Debian 12): passing `--media-role Communication` alongside
         # an explicit `--target` (e.g. `tspi_aec_source` or `bluez_input.*`) causes WirePlumber's
         # Communication policy to ignore `--target` and hijack capture onto onboard ALSA/bluez directly
-        # (bypassing WebRTC AEC). Omit `--media-role` and lock `node.dont-reconnect=true` when targeted.
+        # (bypassing WebRTC AEC). Omit `--media-role` on explicit targets and lock persistent targets
+        # (`tspi_aec_*`, `alsa_*`) with `node.dont-reconnect=true`.
         if not target:
             argv.extend(["--media-role", "Communication"])
         argv.extend(
@@ -1216,7 +1223,9 @@ class PipeWireAudioIO(_SubprocessAudioIO):
         if supports_raw:
             argv.append("--raw")
         if target:
-            argv.extend(["--target", target, "--properties", "node.dont-reconnect=true"])
+            argv.extend(["--target", target])
+            if self._should_lock_target_reconnect(target):
+                argv.extend(["--properties", "node.dont-reconnect=true"])
         argv.append("-")
         # PipeWire 0.3.x without --raw buffers stdout/stdin via libsndfile FILE* (4096 B = 128 ms @ 16 kHz);
         # wrapping with `stdbuf -i0 -o0` eliminates the 128 ms stdio burst immediately!
@@ -1247,7 +1256,9 @@ class PipeWireAudioIO(_SubprocessAudioIO):
         if supports_raw:
             argv.append("--raw")
         if target:
-            argv.extend(["--target", target, "--properties", "node.dont-reconnect=true"])
+            argv.extend(["--target", target])
+            if self._should_lock_target_reconnect(target):
+                argv.extend(["--properties", "node.dont-reconnect=true"])
         argv.append("-")
         if not supports_raw and shutil.which("stdbuf"):
             argv = ["stdbuf", "-i0", "-o0", *argv]

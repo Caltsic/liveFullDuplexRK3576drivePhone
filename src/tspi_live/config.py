@@ -369,6 +369,12 @@ class AudioConfig:
     aec_source_name: str = "tspi_aec_source"
     aec_sink_name: str = "tspi_aec_sink"
 
+    def __post_init__(self) -> None:
+        if isinstance(self.capture_device, str):
+            object.__setattr__(self, "capture_device", self.capture_device.strip() or None)
+        if isinstance(self.playback_device, str):
+            object.__setattr__(self, "playback_device", self.playback_device.strip() or None)
+
     @property
     def input_frame_bytes(self) -> int:
         return int(self.input_sample_rate * self.channels * 2 * (self.frame_ms / 1000.0))
