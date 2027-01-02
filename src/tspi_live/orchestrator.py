@@ -1795,13 +1795,14 @@ class DualBrainOrchestrator:
         if task is not None and not task.done():
             self.phone.interrupt(reason=reason)
             try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=timeout_sec)
+                await asyncio.wait_for(
+                    asyncio.gather(asyncio.shield(task), return_exceptions=True),
+                    timeout=timeout_sec,
+                )
             except asyncio.TimeoutError:
                 if not task.done():
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
-            except BaseException:
-                pass
 
     async def _preempt_direct_tasks_for_single_lane(self, reason: str, *, timeout_sec: float = 2.0) -> None:
         """Signal `cancel_token` and await active specialist/direct worker unwinding before slow tasks (R2-1).

@@ -1314,7 +1314,12 @@ class TapAgent:
                 is_readonly_search = True
             else:
                 cached_meta = self.phone.get_cached_screen_meta() or {}
-                if any(_is_search_input_widget(el) for el in (cached_meta.get("elements") or ())):
+                if any(
+                    bool(getattr(el, "focused", False))
+                    and (bool(getattr(el, "editable", False)) or "edittext" in str(getattr(el, "cls", "") or "").lower())
+                    and _is_search_input_widget(el)
+                    for el in (cached_meta.get("elements") or ())
+                ):
                     is_readonly_search = True
 
         if not allow_outbound_submit and (

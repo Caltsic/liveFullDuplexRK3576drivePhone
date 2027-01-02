@@ -1089,4 +1089,39 @@ def test_pr7_stage1_regressions_h1_to_h5_m1_to_m4_l1_to_l4() -> None:
         assert r_srch["ok"] is True and r_srch["status"] == "completed"
         assert len(search_ctrl.input_calls) == 1
 
+        # R3-1: Unfocused top-bar "搜索" icon MUST NOT bypass outbound-submit guard for a comment input box!
+        r3_ctrl = _FakeCtrl()
+        r3_ctrl.cur_state = _FakeState(ime_visible=True)
+        r3_ctrl.cur_elements = (
+            _El(ref=1, text="", desc="搜索", res_id="com.app:id/search_btn", cls="android.widget.ImageView", editable=False, focused=False),
+            _El(ref=2, text="", desc="评论框", res_id="com.app:id/comment_et", cls="android.widget.EditText", editable=True, focused=True),
+        )
+        r3_bridge = PhoneBridge(controller=r3_ctrl, fastpath=_NoopFastPath())
+        r3_bridge.execute_phone_tool_sync("phone_observe", {"include_screenshot": False})
+        cb_r3, _ = TapAgent(r3_bridge, SessionWorkingMemory(), slow_brain=sb).interact_sync(
+            "type_and_send", "在输入框输入太好了", text="太好了", submit=True, allow_outbound_submit=False
+        )
+        assert cb_r3.status == "need_user_input"
+        assert len(r3_ctrl.input_calls) == 0
+
+        # R3-2: Caller cancellation MUST propagate out of `_preempt_slow_brain_for_single_lane` (not swallowed)!
+        async def _never_finishes() -> None:
+            await asyncio.sleep(10.0)
+
+        bg_hung = asyncio.create_task(_never_finishes())
+        orch._slow_bg_task = bg_hung
+        preempt_caller = asyncio.create_task(orch._preempt_slow_brain_for_single_lane("test_cancel", timeout_sec=5.0))
+        await asyncio.sleep(0.02)
+        preempt_caller.cancel()
+        got_cancelled = False
+        try:
+            await preempt_caller
+        except asyncio.CancelledError:
+            got_cancelled = True
+        finally:
+            bg_hung.cancel()
+            await asyncio.gather(bg_hung, return_exceptions=True)
+            orch._slow_bg_task = None
+        assert got_cancelled is True
+
     asyncio.run(_run())
