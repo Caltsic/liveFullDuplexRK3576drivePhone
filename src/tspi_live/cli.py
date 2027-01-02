@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import shutil
 import signal
@@ -318,7 +319,10 @@ async def _run_daemon(args: argparse.Namespace) -> int:
     if args.jitter_buffer_ms is not None:
         audio_cfg = replace(audio_cfg, jitter_buffer_ms=max(0, min(800, int(args.jitter_buffer_ms))))
     if args.bt_mic_volume is not None:
-        audio_cfg = replace(audio_cfg, bt_mic_volume=max(0.10, min(1.00, float(args.bt_mic_volume))))
+        vol_f = float(args.bt_mic_volume)
+        if not math.isfinite(vol_f):
+            raise ValueError(f"Invalid --bt-mic-volume (must be finite): {args.bt_mic_volume!r}")
+        audio_cfg = replace(audio_cfg, bt_mic_volume=max(0.10, min(1.00, vol_f)))
     if args.persistent_playback is not None:
         audio_cfg = replace(audio_cfg, persistent_playback=bool(args.persistent_playback))
     if args.enable_aec is not None:

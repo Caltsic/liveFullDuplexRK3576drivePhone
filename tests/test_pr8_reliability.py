@@ -562,3 +562,213 @@ def test_empty_promise_slow_task_correction_guardrail() -> None:
             await asyncio.gather(bg_task, *list(orch._direct_tool_tasks), return_exceptions=True)
 
     asyncio.run(_run())
+
+
+def test_stage1_audit_regressions_h1_to_l2() -> None:
+    """Regression coverage for Stage-1 Reviewer 1 findings H1-H3, M1-M3, L1-L2."""
+
+    # H1: >300 installed packages truncated in global list_apps STILL resolves via per-candidate query!
+    class _TruncatedListCtrl(_FakeCtrl):
+        def __init__(self) -> None:
+            super().__init__(installed=[f"com.aaa.pkg{i:03d}" for i in range(350)] + ["com.miui.weather2", "com.xiaomi.market"])
+            self.queries: list[str | None] = []
+
+        def list_apps(self, **kw: Any) -> dict[str, Any]:
+            q = kw.get("query")
+            self.queries.append(q)
+            pkgs = [p for p in self.installed if (not q or q.lower() in p.lower())]
+            cap = min(300, int(kw.get("limit") or 300))
+            return {"ok": True, "packages": pkgs[:cap], "truncated": len(pkgs) > cap}
+
+    tr_ctrl = _TruncatedListCtrl()
+    tr_bridge = PhoneBridge(controller=tr_ctrl, fastpath=_NoopFastPath())
+    r_w = tr_bridge.execute_direct_tool_sync("phone_open_app", {"app": "天气"}, capture_post_screen=False)
+    assert r_w["ok"] is True and tr_ctrl.launched[-1] == "com.miui.weather2"
+    r_m = tr_bridge.execute_direct_tool_sync("phone_open_app", {"app": "应用商店"}, capture_post_screen=False)
+    assert r_m["ok"] is True and tr_ctrl.launched[-1] == "com.xiaomi.market"
+    assert "com.miui.weather2" in tr_ctrl.queries and "com.xiaomi.market" in tr_ctrl.queries
+    tr_bridge.close()
+    assert tr_bridge._pkg_installed_cache == {}
+
+    # H2 + L1: Non-launcher foreground MUST NOT tap matching Settings rows; substring/non-clickable rejected;
+    #          privacy_redacted & ambiguous (no slow_brain) emit distinct labels (not not_found_on_screen).
+    ctrl_set = _FakeCtrl()
+    ctrl_set.cur_state = _State(package="com.android.settings", activity=".homepage.SettingsHomepageActivity")
+    ctrl_set.cur_elements = (
+        _El(ref=10, text="显示与亮度", clickable=True),
+        _El(ref=11, text="回复", clickable=True),
+        _El(ref=12, text="回复", clickable=True),
+    )
+    ctrl_set.fail_launch_for.add("显示与亮度")
+    br_set = PhoneBridge(controller=ctrl_set, fastpath=_NoopFastPath())
+    tap_set = TapAgent(br_set, SessionWorkingMemory(), slow_brain=None)
+    cb_no_fb, _ = tap_set.quick_tap_sync(app="显示与亮度")
+    assert cb_no_fb.status == "failed" and len(ctrl_set.tap_calls) == 0
+
+    # Launcher screen with ONLY substring match or non-clickable label MUST NOT mis-tap!
+    ctrl_sub = _FakeCtrl()
+    ctrl_sub.cur_state = _State(package="com.android.launcher", activity=".Launcher")
+    ctrl_sub.cur_elements = (
+        _El(ref=20, text="我的拼多多消息", clickable=True),
+        _El(ref=21, text="拼多多", clickable=False),
+    )
+    ctrl_sub.fail_launch_for.add("com.xunmeng.pinduoduo")
+    br_sub = PhoneBridge(controller=ctrl_sub, fastpath=_NoopFastPath())
+    tap_sub = TapAgent(br_sub, SessionWorkingMemory(), slow_brain=None)
+    cb_sub, _ = tap_sub.quick_tap_sync(app="拼多多")
+    assert cb_sub.status == "failed" and len(ctrl_sub.tap_calls) == 0
+
+    # L1: ambiguous without slow_brain -> ambiguous_on_screen (NOT not_found_on_screen)
+    cb_amb, _ = tap_set.quick_tap_sync(target="回复")
+    assert cb_amb.status == "failed" and cb_amb.extra.get("ambiguous_on_screen") is True
+    assert cb_amb.extra.get("not_found_on_screen") is None
+
+    # L1: privacy_redacted screen -> privacy_redacted (NOT not_found_on_screen)
+    ctrl_sec = _FakeCtrl()
+    ctrl_sec.cur_state = _State(package="com.bank.app", flag_secure=True)
+    br_sec = PhoneBridge(controller=ctrl_sec, fastpath=_NoopFastPath())
+    cb_sec, _ = TapAgent(br_sec, SessionWorkingMemory(), slow_brain=None).quick_tap_sync(target="确认")
+    assert cb_sec.status == "failed" and cb_sec.extra.get("privacy_redacted") is True
+    assert cb_sec.extra.get("not_found_on_screen") is None
+
+    # M1: GuardBlockedError on phone_open_app pins resolved package into replay_args!
+    class GuardBlockedError(RuntimeError):
+        code = "confirmation_required"
+
+        def __init__(self, target: str) -> None:
+            super().__init__(f"blocked:{target}")
+            self.confirmation = {
+                "confirm_token": "tok_pin_1",
+                "action_summary": f"launch_app:{target}",
+                "reasons": ["sensitive"],
+                "expires_in_sec": 30,
+            }
+
+    class _GuardCtrl(_FakeCtrl):
+        def launch_app(self, app: str, **kw: Any) -> dict[str, Any]:
+            if not kw.get("confirm_token"):
+                raise GuardBlockedError(app)
+            return super().launch_app(app, **kw)
+
+        def run_plan(self, steps: list[dict[str, Any]], **kw: Any) -> dict[str, Any]:
+            err = GuardBlockedError(str(steps[0].get("app")))
+            err.confirmation["failed_step_index"] = 0
+            raise err
+
+    g_br = PhoneBridge(controller=_GuardCtrl(installed=["com.miui.weather2"]), fastpath=_NoopFastPath())
+    g_res = g_br.execute_direct_tool_sync("phone_open_app", {"app": "天气"}, capture_post_screen=False)
+    assert g_res["need_confirm"] is True
+    assert g_br.pending_confirmation is not None
+    assert g_br.pending_confirmation.replay_args["app"] == "com.miui.weather2"
+
+    # M1 (phone_app & phone_plan): GuardBlockedError carries resolved target / steps for HeliumSlowBrain replay!
+    try:
+        g_br.execute_phone_tool_sync("phone_app", {"action": "launch", "app": "天气"})
+    except GuardBlockedError as exc:
+        assert getattr(exc, "_tspi_live_resume_app", None) == "com.miui.weather2"
+    else:
+        raise AssertionError("Expected GuardBlockedError on phone_app launch")
+    try:
+        g_br.execute_phone_tool_sync("phone_plan", {"steps": [{"op": "launch", "app": "天气"}]})
+    except GuardBlockedError as exc:
+        pinned_steps = getattr(exc, "_tspi_live_resume_steps", None)
+        assert isinstance(pinned_steps, list) and pinned_steps[0]["app"] == "com.miui.weather2"
+    else:
+        raise AssertionError("Expected GuardBlockedError on phone_plan launch")
+
+    # L2: Non-finite bt_mic_volume rejected / treated as None
+    acfg_nan = AudioConfig.from_env(environ={"TSPI_BT_MIC_VOLUME": "nan"})
+    assert acfg_nan.bt_mic_volume is None
+    acfg_inf = AudioConfig.from_env(environ={"TSPI_BT_MIC_VOLUME": "inf"})
+    assert acfg_inf.bt_mic_volume is None
+    for bad_vol in (float("nan"), float("inf"), float("-inf")):
+        try:
+            BluetoothAudioManager(mic_volume=bad_vol)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for mic_volume={bad_vol!r}")
+
+    # H3 + M2 (null props) + M3 (no false audio_wan_stall across mid-turn tool call)
+    async def _run_async_regressions() -> None:
+        # M2: pw-dump with `"props": null` must NOT crash probe_raw_source_is_zero
+        async def _null_props_runner(argv: Any, timeout: float) -> tuple[int, str, str]:
+            return 0, '[{"id": 1, "type": "PipeWire:Interface:Node", "info": {"props": null}}]', ""
+
+        mgr_null = BluetoothAudioManager(use_event_monitor=False, cmd_runner=_null_props_runner)
+        assert await mgr_null.probe_raw_source_is_zero("bluez_input.any") is None
+
+        # H3 Case 1 (immediate correction right after launch) + Case 2 (old turn_complete during speech)
+        # + M3 (no false audio_wan_stall across mid-turn tool call)
+        class _Tr:
+            def __init__(self) -> None:
+                self.is_connected = True
+                self.non_blocking_supported = True
+                self.sent_turns: list[str] = []
+
+            async def send_text_turn(self, text: str, *, role: str = "user", end_of_turn: bool = True) -> None:
+                self.sent_turns.append(text)
+
+            async def send_tool_responses(self, responses: list[dict[str, Any]]) -> None:
+                pass
+
+            async def close(self) -> None:
+                self.is_connected = False
+
+        cfg = AppConfig(
+            live=LiveConfig(token="fake"),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="null"),
+            vision=VisionConfig(enabled=False),
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        tr = _Tr()
+        orch = DualBrainOrchestrator(
+            cfg,
+            audio_io=NullAudioIO(),
+            phone_bridge=PhoneBridge(controller=_FakeCtrl(), fastpath=_NoopFastPath()),
+        )
+        orch._transport = tr
+        blocker = asyncio.Event()
+        bg_task = asyncio.create_task(blocker.wait())
+        orch._slow_bg_task = bg_task
+        orch._active_slow_goal = "查长沙和湘潭天气"
+        orch._active_slow_task_id = "t_h3"
+        try:
+            # H3 Case 1: launch tool just fired (0.01s ago), user corrects IMMEDIATELY while idle!
+            orch._action_tool_call_seq = 5
+            orch._last_tool_call_mono = time.monotonic()
+            orch._model_speaking = False
+            await orch._handle_voice_event(
+                tr, VoiceEvent(kind="input_transcript", text="不是湘潭是西安", detail={"finished": False})  # type: ignore[arg-type]
+            )
+            await orch._handle_voice_event(
+                tr, VoiceEvent(kind="output_transcript", text="收到这就改查西安")  # type: ignore[arg-type]
+            )
+            await orch._handle_voice_event(tr, VoiceEvent(kind="turn_complete"))  # type: ignore[arg-type]
+            assert orch.metrics["slow_correction_nudges"] == 1
+
+            # H3 Case 2: User starts correcting WHILE assistant is still speaking previous turn ->
+            #            old turn's turn_complete MUST NOT fire premature nudge!
+            orch._model_speaking = True
+            orch._last_assistant_speech_mono = time.monotonic()
+            await orch._handle_voice_event(
+                tr, VoiceEvent(kind="input_transcript", text="不对换个", detail={"finished": False})  # type: ignore[arg-type]
+            )
+            assert orch._pending_slow_correction_wait_new_turn is True
+            await orch._handle_voice_event(tr, VoiceEvent(kind="turn_complete"))  # type: ignore[arg-type]
+            assert orch.metrics["slow_correction_nudges"] == 1  # NO premature nudge!
+            assert orch._pending_slow_correction_text != ""
+
+            # M3: Mid-turn tool call taking 2s MUST NOT trigger false audio_wan_stall!
+            await orch._handle_voice_event(tr, VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x00" * 480))  # type: ignore[arg-type]
+            orch._last_audio_chunk_mono = time.monotonic() - 2.5
+            await orch._handle_tool_calls(tr, (ToolCallItem(call_id="m3_1", name="phone_look_screen", args={}),))  # type: ignore[arg-type]
+            await orch._handle_voice_event(tr, VoiceEvent(kind="audio", audio_pcm24k=b"\x01\x00" * 480))  # type: ignore[arg-type]
+            assert orch.metrics["playback_wan_stalls"] == 0
+        finally:
+            blocker.set()
+            await asyncio.gather(bg_task, *list(orch._direct_tool_tasks), return_exceptions=True)
+
+    asyncio.run(_run_async_regressions())
+

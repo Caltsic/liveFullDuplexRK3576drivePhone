@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -16,7 +17,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Sequence
 
-from .audio_io import _build_posix_audio_env, _terminate_process
+from .audio_io import _build_posix_audio_env, _terminate_process, detect_pw_cat_supports_raw
 
 DEFAULT_HFP_PROFILE_PREFERENCE: tuple[str, ...] = (
     "headset-head-unit-msbc",
@@ -412,9 +413,13 @@ class BluetoothAudioManager:
         self.reconnect_interval_sec = max(0.2, float(reconnect_interval_sec))
         self.fallback_poll_interval_sec = max(self.reconnect_interval_sec, float(fallback_poll_interval_sec))
         self.event_debounce_sec = max(0.02, float(event_debounce_sec))
-        self.mic_volume: float | None = (
-            max(0.10, min(1.00, float(mic_volume))) if mic_volume is not None else None
-        )
+        if mic_volume is not None:
+            vol_f = float(mic_volume)
+            if not math.isfinite(vol_f):
+                raise ValueError(f"Invalid Bluetooth mic_volume (must be finite): {mic_volume!r}")
+            self.mic_volume: float | None = max(0.10, min(1.00, vol_f))
+        else:
+            self.mic_volume = None
         # Default to event-driven `pw-mon -N` in production (`cmd_runner is None`), and keep deterministic
         # polling when unit tests inject a custom `cmd_runner` unless explicitly opted in.
         if use_event_monitor is None:
@@ -784,16 +789,18 @@ class BluetoothAudioManager:
             return None
         try:
             objs = json.loads(out_dump)
-        except json.JSONDecodeError:
-            return None
-        if not isinstance(objs, list) or not any(
-            isinstance(o, dict)
-            and (o.get("info") or {}).get("props", {}).get("node.name") == src
-            for o in objs
-        ):
+            if not isinstance(objs, list) or not any(
+                isinstance(o, dict)
+                and o.get("type") == "PipeWire:Interface:Node"
+                and (((o.get("info") or {}).get("props") or {}).get("node.name") == src)
+                for o in objs
+            ):
+                return None
+        except (json.JSONDecodeError, TypeError, AttributeError):
             return None
         dur = max(0.25, min(1.5, float(duration_sec)))
         target_bytes = int(16000 * 2 * dur)
+        supports_raw = detect_pw_cat_supports_raw("pw-record")
         argv = [
             "pw-record",
             "--rate",
@@ -802,16 +809,31 @@ class BluetoothAudioManager:
             "1",
             "--format",
             "s16",
-            "--target",
-            src,
-            "--properties",
-            "node.dont-reconnect=true",
-            "-",
         ]
-        if shutil.which("stdbuf") is not None:
+        if supports_raw:
+            argv.append("--raw")
+        argv.extend(
+            [
+                "--target",
+                src,
+                "--properties",
+                "node.dont-reconnect=true",
+                "-",
+            ]
+        )
+        if not supports_raw and shutil.which("stdbuf") is not None:
             argv = ["stdbuf", "-i0", "-o0", *argv]
         proc: asyncio.subprocess.Process | None = None
         buf = bytearray()
+
+        def _pcm_payload(raw_bytes: bytearray) -> bytes:
+            if len(raw_bytes) >= 44 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE":
+                data_idx = raw_bytes.find(b"data", 12, min(len(raw_bytes), 256))
+                if data_idx >= 12 and len(raw_bytes) >= data_idx + 8:
+                    return bytes(raw_bytes[data_idx + 8 :])
+                return bytes(raw_bytes[44:])
+            return bytes(raw_bytes)
+
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
@@ -836,11 +858,13 @@ class BluetoothAudioManager:
                 if not chunk:
                     break
                 buf.extend(chunk)
-                if buf.strip(b"\x00"):
+                pcm = _pcm_payload(buf)
+                if len(pcm) >= 64 and pcm.strip(b"\x00"):
                     return False
-            if len(buf) < 3200:
+            pcm = _pcm_payload(buf)
+            if len(pcm) < 3200:
                 return None
-            return not bool(buf.strip(b"\x00"))
+            return not bool(pcm.strip(b"\x00"))
         except asyncio.CancelledError:
             raise
         except Exception:

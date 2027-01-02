@@ -948,6 +948,38 @@ def resolve_local_tap_candidate(
     return "not_found", None, []
 
 
+_LAUNCHER_EXACT_PACKAGES: frozenset[str] = frozenset(
+    {
+        "com.miui.home",
+        "com.android.launcher",
+        "com.android.launcher3",
+        "com.oplus.launcher",
+        "com.coloros.launcher",
+        "com.huawei.android.launcher",
+        "com.hihonor.android.launcher",
+        "com.sec.android.app.launcher",
+        "com.google.android.apps.nexuslauncher",
+        "com.cyanogenmod.trebuchet",
+        "org.lineageos.trebuchet",
+    }
+)
+
+
+def _is_launcher_foreground(package: str, activity: str = "") -> bool:
+    """Return True strictly for Android Home/Launcher packages (never `.homepage.*` inside Settings/apps)."""
+    pkg = (package or "").strip().lower()
+    if not pkg:
+        return False
+    if pkg in _LAUNCHER_EXACT_PACKAGES:
+        return True
+    return (
+        "launcher" in pkg
+        or "trebuchet" in pkg
+        or pkg.endswith(".home")
+        or pkg.endswith(".homescreen")
+    )
+
+
 class TapAgent:
     """Precision Tap / Long-Press / Verified-Input Specialist with fast 0-LLM reflex channel."""
 
@@ -1034,10 +1066,19 @@ class TapAgent:
                 )
             view = self.memory.update_screen_from_raw(raw_frame) if raw_frame is not None else self.memory.current_screen
             ok = bool(res.get("ok"))
-            # Fallback for unlisted Chinese app names: if `launch_app` failed AND an icon matching
-            # `clean_app` is uniquely visible right on the current screen (e.g. launcher), tap it directly!
+            # Fallback for unlisted Chinese app names ONLY when on a launcher/home screen:
+            # refresh stale cache if needed and require an EXACT clickable icon label match (H2/L1).
             if not ok and clean_app and not clean_setting and "." not in clean_app:
-                meta_app = raw_frame if (isinstance(raw_frame, dict) and raw_frame.get("elements")) else (self.phone.get_cached_screen_meta() or {})
+                has_fresh_raw = isinstance(raw_frame, dict) and bool(raw_frame.get("elements"))
+                stale_app = (
+                    self.memory.current_screen.updated_mono <= 0.0
+                    or (time.monotonic() - self.memory.current_screen.updated_mono) > 4.0
+                )
+                meta_app = (
+                    raw_frame
+                    if has_fresh_raw
+                    else ({} if stale_app else (self.phone.get_cached_screen_meta() or {}))
+                )
                 if not meta_app.get("elements") and hasattr(self.phone, "capture_vision_frame_sync"):
                     try:
                         raw_app_pre = self.phone.capture_vision_frame_sync(
@@ -1064,19 +1105,28 @@ class TapAgent:
                         raw_frame = raw_app_pre
                         view = self.memory.update_screen_from_raw(raw_app_pre)
                         meta_app = self.phone.get_cached_screen_meta() or raw_app_pre
+                    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
                 redacted_app = bool(
                     meta_app.get("privacy_redacted")
                     or meta_app.get("flag_secure")
                     or meta_app.get("has_password")
                 )
-                if not redacted_app and meta_app.get("elements"):
-                    st_app, el_app, _ = resolve_local_tap_candidate(
-                        meta_app.get("elements") or (),
-                        int(meta_app.get("orig_width") or meta_app.get("width") or 0),
-                        int(meta_app.get("orig_height") or meta_app.get("height") or 0),
-                        target=clean_app,
-                    )
-                    if st_app == "matched" and el_app is not None:
+                fg_pkg = str(meta_app.get("package") or view.package or "")
+                fg_act = str(meta_app.get("activity") or view.activity or "")
+                if not redacted_app and meta_app.get("elements") and _is_launcher_foreground(fg_pkg, fg_act):
+                    low_app = clean_app.lower()
+                    exact_icon_hits = [
+                        el
+                        for el in (meta_app.get("elements") or ())
+                        if bool(getattr(el, "clickable", False))
+                        and not bool(getattr(el, "password", False))
+                        and (
+                            str(getattr(el, "text", "") or "").strip().lower() == low_app
+                            or str(getattr(el, "desc", "") or "").strip().lower() == low_app
+                        )
+                    ]
+                    el_app = exact_icon_hits[0] if len(exact_icon_hits) == 1 else None
+                    if el_app is not None:
                         matched_app_lbl = str(getattr(el_app, "text", "") or getattr(el_app, "desc", "") or "").strip()
                         if not allow_outbound_submit and (
                             _label_looks_like_outbound_submit(clean_app)
@@ -1143,6 +1193,7 @@ class TapAgent:
                             elif fb_res.get("post_screen"):
                                 view = self.memory.update_screen_from_summary(fb_res.get("post_screen"))
                             res = fb_res
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             self.memory.record_action(
                 ActionRecord(
                     agent="fast_reflex",
@@ -1412,10 +1463,58 @@ class TapAgent:
                 vision_max_bytes=vision_max_bytes,
             )
 
-        # Fast-fail (<0.5s, 0 LLM calls) when target is absent from the current screen (PR #8):
-        # avoids 20s+ silent TapAgent stalls and lets Voice Copilot immediately delegate to `phone_execute_task`.
+        # Fast-fail (<0.5s, 0 LLM calls) when target is privacy-protected, ambiguous without slow_brain,
+        # or absent from the current screen (PR #8 / L1).
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         cur_view = self.memory.current_screen.short_label()
+        if redacted:
+            self.memory.record_action(
+                ActionRecord(
+                    agent="fast_reflex",
+                    intent=intent_str,
+                    status="failed",
+                    what_changed="privacy_redacted",
+                    elapsed_ms=elapsed_ms,
+                )
+            )
+            return (
+                StructuredCallback(
+                    status="failed",
+                    agent="fast_reflex",
+                    intent=intent_str,
+                    summary="当前处于隐私或密码保护页面，已暂停自动识别与点击。",
+                    what_changed="privacy_redacted",
+                    current_view=cur_view,
+                    suggestion="请由用户在手机上亲自完成敏感页面操作，完成后再继续。",
+                    elapsed_ms=elapsed_ms,
+                    extra={"privacy_redacted": True},
+                ),
+                None,
+            )
+        if status == "ambiguous":
+            self.memory.record_action(
+                ActionRecord(
+                    agent="fast_reflex",
+                    intent=intent_str,
+                    status="failed",
+                    what_changed="ambiguous_on_screen",
+                    elapsed_ms=elapsed_ms,
+                )
+            )
+            return (
+                StructuredCallback(
+                    status="failed",
+                    agent="fast_reflex",
+                    intent=intent_str,
+                    summary=f"当前屏幕存在 {len(cands)} 个与「{intent_str}」匹配的候选项，无法直接唯一点击。",
+                    what_changed="ambiguous_on_screen",
+                    current_view=cur_view,
+                    suggestion="请改用 phone_interact 精准指定要点击哪一个，或向用户确认。",
+                    elapsed_ms=elapsed_ms,
+                    extra={"ambiguous_on_screen": True, "candidate_count": len(cands), "suggest_delegate": True},
+                ),
+                latest_raw_frame,
+            )
         self.memory.record_action(
             ActionRecord(
                 agent="fast_reflex",

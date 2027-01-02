@@ -1183,7 +1183,7 @@ def _execute_single_plan_step_with_token(
     if op == "launch":
         raw_target = str(step["app"])
         cands = resolve_app_alias_candidates(raw_target)
-        resolved = cands[0] if len(cands) == 1 else raw_target
+        resolved = cands[0] if cands else raw_target
         return ctrl.launch_app(
             resolved,
             confirm_token=confirm_token,
@@ -1378,7 +1378,8 @@ class PhoneBridge:
         self._meta_lock = threading.Lock()
         self._pending_confirmation: PendingConfirmation | None = None
         self._last_screen_meta: dict[str, Any] | None = None
-        self._installed_pkgs_cache: set[str] | None = None
+        self._pkg_installed_cache: dict[str, tuple[bool, float]] = {}
+        self._pkg_cache_ttl_sec: float = 120.0
         self._closed = False
 
     def _resolve_app_target(
@@ -1388,7 +1389,11 @@ class PhoneBridge:
         *,
         cancel_token: Any | None = None,
     ) -> str:
-        """Resolve common Chinese/English app aliases not in Stage-1 `tspi_phone` to an installed package."""
+        """Resolve common Chinese/English app aliases not in Stage-1 `tspi_phone` to an installed package.
+
+        Probes per candidate via `ctrl.list_apps(query=cand, third_party_only=False, limit=10)` so devices
+        with >300 installed packages are never affected by Stage-1 `list_apps` 300-entry global truncation.
+        """
         clean = str(raw_app or "").strip()
         if not clean:
             return clean
@@ -1398,21 +1403,37 @@ class PhoneBridge:
         if len(candidates) == 1:
             return candidates[0]
 
-        installed: set[str] | None = self._installed_pkgs_cache
-        if installed is None and hasattr(ctrl, "list_apps"):
+        has_list_apps = hasattr(ctrl, "list_apps")
+        now_m = time.monotonic()
+        for cand in candidates:
+            with self._meta_lock:
+                cached = self._pkg_installed_cache.get(cand)
+            if cached is not None and (now_m - cached[1]) <= self._pkg_cache_ttl_sec:
+                if cached[0]:
+                    return cand
+                continue
+            if not has_list_apps:
+                break
             try:
-                res = ctrl.list_apps(third_party_only=False, limit=600, cancel_token=cancel_token)
+                res = ctrl.list_apps(
+                    query=cand,
+                    third_party_only=False,
+                    limit=10,
+                    cancel_token=cancel_token,
+                )
             except Exception as exc:
                 if is_task_cancelled_exception(exc):
                     raise
                 res = None
-            parsed: set[str] = set()
+            if res is None or (isinstance(res, dict) and res.get("ok") is False):
+                continue
             if isinstance(res, dict):
                 raw_list = res.get("packages") or res.get("apps") or res.get("items") or ()
             elif isinstance(res, (list, tuple)):
                 raw_list = res
             else:
-                raw_list = ()
+                continue
+            parsed: set[str] = set()
             for item in raw_list:
                 if isinstance(item, str) and item.strip():
                     parsed.add(item.strip())
@@ -1420,14 +1441,13 @@ class PhoneBridge:
                     pkg = str(item.get("package") or item.get("name") or "").strip()
                     if pkg:
                         parsed.add(pkg)
-            if parsed:
-                self._installed_pkgs_cache = parsed
-                installed = parsed
-
-        if installed:
-            for cand in candidates:
-                if cand in installed:
-                    return cand
+            is_inst = cand in parsed
+            with self._meta_lock:
+                if len(self._pkg_installed_cache) >= 256:
+                    self._pkg_installed_cache.clear()
+                self._pkg_installed_cache[cand] = (is_inst, time.monotonic())
+            if is_inst:
+                return cand
         return candidates[0]
 
     def _ensure_ready(self) -> tuple[Any, Any]:
@@ -2514,6 +2534,8 @@ class PhoneBridge:
                     res = ctrl.open_url(url, confirm_token=eff_token, cancel_token=cancel_token)
                 elif app:
                     resolved_app = self._resolve_app_target(ctrl, app, cancel_token=cancel_token)
+                    # Pin resolved package in `a` so any ActionGuard confirmation replay uses the exact same target (M1)
+                    a["app"] = resolved_app
                     res = ctrl.launch_app(resolved_app, confirm_token=eff_token, cancel_token=cancel_token)
                 else:
                     return {"ok": False, "error": "missing_target", "message": "Provide app, setting, or url."}
@@ -3019,12 +3041,22 @@ class PhoneBridge:
             act = str(a.get("action") or "").strip().lower()
             if act == "launch":
                 resolved_app = self._resolve_app_target(ctrl, str(a["app"]), cancel_token=cancel_token)
-                res = ctrl.launch_app(resolved_app, confirm_token=eff_token, cancel_token=cancel_token, **post_obs)
+                try:
+                    res = ctrl.launch_app(resolved_app, confirm_token=eff_token, cancel_token=cancel_token, **post_obs)
+                except Exception as exc:
+                    if is_guard_blocked_exception(exc):
+                        setattr(exc, "_tspi_live_resume_app", resolved_app)
+                    raise
                 self.invalidate_screen_meta()
                 return res, None
             if act == "stop":
                 resolved_app = self._resolve_app_target(ctrl, str(a["app"]), cancel_token=cancel_token)
-                res = ctrl.stop_app(resolved_app, confirm_token=eff_token, cancel_token=cancel_token, **post_obs)
+                try:
+                    res = ctrl.stop_app(resolved_app, confirm_token=eff_token, cancel_token=cancel_token, **post_obs)
+                except Exception as exc:
+                    if is_guard_blocked_exception(exc):
+                        setattr(exc, "_tspi_live_resume_app", resolved_app)
+                    raise
                 self.invalidate_screen_meta()
                 return res, None
             if act == "list":
@@ -3113,14 +3145,19 @@ class PhoneBridge:
                 step_obs = "none" if tail_steps else obs_after
                 step_settle = float(resumed_step.get("settle_sec") if resumed_step.get("settle_sec") is not None else settle)
                 step_op = str(resumed_step.get("op") or "").strip().lower()
-                first_res = _execute_single_plan_step_with_token(
-                    ctrl,
-                    resumed_step,
-                    confirm_token=eff_token,
-                    cancel_token=cancel_token,
-                    observe_after=step_obs,
-                    settle_sec=step_settle,
-                )
+                try:
+                    first_res = _execute_single_plan_step_with_token(
+                        ctrl,
+                        resumed_step,
+                        confirm_token=eff_token,
+                        cancel_token=cancel_token,
+                        observe_after=step_obs,
+                        settle_sec=step_settle,
+                    )
+                except Exception as exc:
+                    if is_guard_blocked_exception(exc):
+                        setattr(exc, "_tspi_live_resume_steps", steps)
+                    raise
                 if tail_steps and step_settle > 0.0 and step_op not in ("wait", "sleep"):
                     _cancellable_sleep_sync(step_settle, cancel_token)
                 step_expect = resumed_step.get("expect") if isinstance(resumed_step.get("expect"), dict) else None
@@ -3161,6 +3198,7 @@ class PhoneBridge:
                         conf["failed_step_index"] = int(conf.get("failed_step_index", 0) or 0) + offset
                         conf["total_steps"] = len(steps)
                         exc.confirmation = conf  # type: ignore[attr-defined]
+                        setattr(exc, "_tspi_live_resume_steps", steps)
                     raise
                 return {
                     "ok": bool(tail_res.get("ok", True)) if isinstance(tail_res, dict) else True,
@@ -3168,12 +3206,17 @@ class PhoneBridge:
                     "replayed_step_result": first_res,
                     "tail_plan_result": tail_res,
                 }, None
-            res = ctrl.run_plan(
-                steps,
-                settle_sec=settle,
-                observe_after=obs_after,
-                cancel_token=cancel_token,
-            )
+            try:
+                res = ctrl.run_plan(
+                    steps,
+                    settle_sec=settle,
+                    observe_after=obs_after,
+                    cancel_token=cancel_token,
+                )
+            except Exception as exc:
+                if is_guard_blocked_exception(exc):
+                    setattr(exc, "_tspi_live_resume_steps", steps)
+                raise
             self.invalidate_screen_meta()
             return res, None
 
@@ -3332,6 +3375,7 @@ class PhoneBridge:
             self._pending_confirmation = None
         with self._meta_lock:
             self._last_screen_meta = None
+            self._pkg_installed_cache.clear()
         ctrl = self._controller
         self._controller = None
         self._fastpath = None

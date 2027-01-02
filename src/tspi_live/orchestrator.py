@@ -460,7 +460,11 @@ class DualBrainOrchestrator:
         self._active_slow_goal: str = ""
         self._active_slow_task_id: str = ""
         self._pending_slow_correction_text: str = ""
-        self._pending_slow_correction_mono: float = 0.0
+        self._pending_slow_correction_action_seq: int = 0
+        self._pending_slow_correction_wait_new_turn: bool = False
+        self._pending_slow_correction_finalized: bool = False
+        self._saw_assistant_reply_after_correction: bool = False
+        self._action_tool_call_seq: int = 0
         self._last_tool_call_mono: float = 0.0
         self._nudged_slow_correction_keys: set[tuple[str, str]] = set()
         self._last_audio_chunk_mono: float = 0.0
@@ -689,6 +693,17 @@ class DualBrainOrchestrator:
                             self._session_closed_evt.clear()
                             self._turn_sent_mono = None
                             self._turn_saw_audio = False
+                            self._last_audio_chunk_mono = 0.0
+                            self._last_tool_call_mono = 0.0
+                            self._active_slow_goal = ""
+                            self._active_slow_task_id = ""
+                            self._pending_slow_correction_text = ""
+                            self._pending_slow_correction_action_seq = 0
+                            self._pending_slow_correction_wait_new_turn = False
+                            self._pending_slow_correction_finalized = False
+                            self._saw_assistant_reply_after_correction = False
+                            self._action_tool_call_seq = 0
+                            self._nudged_slow_correction_keys.clear()
                             self._resumption_handle = None
                             self._input_transcript_chunks.clear()
                             self._pending_bg_notices.clear()
@@ -1062,12 +1077,24 @@ class DualBrainOrchestrator:
                 zero_bytes_acc = 0
                 aec_dither_bytes_acc = 0
                 aec_probe_checked = False
+                aec_probe_attempts = 0
+                aec_probe_next_mono = 0.0
+                aec_probe_task: asyncio.Task[tuple[BluetoothAudioDevice, float, bool | None]] | None = None
                 silent_alerted = False
                 needs_bt_hfp_reset = False
                 clip_window_start = 0.0
                 clip_window_count = 0
                 clip_window_peak = 0
                 last_clip_alert_mono = 0.0
+
+                async def _run_raw_bt_probe(
+                    dev_obj: BluetoothAudioDevice,
+                    dither_sec_val: float,
+                ) -> tuple[BluetoothAudioDevice, float, bool | None]:
+                    assert self.bt_audio is not None and dev_obj.source_name is not None
+                    res_z = await self.bt_audio.probe_raw_source_is_zero(dev_obj.source_name)
+                    return dev_obj, dither_sec_val, res_z
+
                 try:
                     async with contextlib.aclosing(self.audio.capture_frames()) as frames:
                         async for frame in frames:
@@ -1080,6 +1107,49 @@ class DualBrainOrchestrator:
                                 continue
                             rms = pcm16_rms(frame)
                             peak, clips = pcm16_peak_and_clips(frame)
+                            if aec_probe_task is not None and aec_probe_task.done():
+                                try:
+                                    p_dev, p_dither_sec, raw_is_zero = aec_probe_task.result()
+                                except asyncio.CancelledError:
+                                    p_dev, p_dither_sec, raw_is_zero = None, 0.0, None
+                                except Exception:
+                                    p_dev, p_dither_sec, raw_is_zero = None, 0.0, None
+                                aec_probe_task = None
+                                if raw_is_zero is False:
+                                    saw_nonzero = True
+                                    aec_probe_checked = True
+                                    aec_dither_bytes_acc = 0
+                                elif raw_is_zero is True and p_dev is not None and not silent_alerted:
+                                    aec_probe_checked = True
+                                    silent_alerted = True
+                                    self.metrics["silent_mic_alerts"] += 1
+                                    can_auto_reset = (
+                                        not self._bt_silent_reset_attempted
+                                        and bool(self.config.audio.bt_auto_reconnect)
+                                    )
+                                    await self._emit_ui(
+                                        "audio_silent_mic_detected",
+                                        {
+                                            "zero_sec": round(p_dither_sec, 2),
+                                            "bt_mac": p_dev.mac,
+                                            "auto_reset": can_auto_reset,
+                                            "aec_dither_masked": True,
+                                            "hint": (
+                                                "Raw Bluetooth HFP mic is all-zero behind WebRTC AEC dither "
+                                                "(stale eSCO link or headset mic muted)"
+                                            ),
+                                        },
+                                    )
+                                    if can_auto_reset:
+                                        self._bt_silent_reset_attempted = True
+                                        needs_bt_hfp_reset = True
+                                        break
+                                else:
+                                    # Transient inconclusive probe (`None`): allow bounded retry after cooldown (M2)
+                                    if aec_probe_attempts >= 2:
+                                        aec_probe_checked = True
+                                    else:
+                                        aec_probe_next_mono = time.monotonic() + 3.0
                             if not saw_nonzero:
                                 is_pure_zero = not (frame and frame.strip(b"\x00"))
                                 is_aec_dither_only = (
@@ -1092,6 +1162,8 @@ class DualBrainOrchestrator:
                                     saw_nonzero = True
                                     zero_bytes_acc = 0
                                     aec_dither_bytes_acc = 0
+                                    if aec_probe_task is not None and not aec_probe_task.done():
+                                        aec_probe_task.cancel()
                                 elif is_pure_zero and not self._model_speaking:
                                     zero_bytes_acc += len(frame)
                                     if self._aec_active:
@@ -1123,44 +1195,31 @@ class DualBrainOrchestrator:
                                                 self._bt_silent_reset_attempted = True
                                                 needs_bt_hfp_reset = True
                                                 break
-                                elif is_aec_dither_only and not self._model_speaking and not aec_probe_checked:
+                                elif (
+                                    is_aec_dither_only
+                                    and not self._model_speaking
+                                    and not aec_probe_checked
+                                    and aec_probe_task is None
+                                ):
                                     # WebRTC AEC emits tiny comfort-noise dither (~peak<=115, rms~0.0005) even when
                                     # the underlying BlueZ HFP eSCO uplink is dead (all-zero). Probe raw `bluez_input`
-                                    # once to avoid BOTH silent-mic blind spots AND quiet-room false positives!
+                                    # in a background task so live capture forwarding is never stalled (M2).
                                     aec_dither_bytes_acc += len(frame)
                                     dither_sec = aec_dither_bytes_acc / bytes_per_sec
-                                    if dither_sec >= self._silent_mic_threshold_sec and not silent_alerted:
+                                    if (
+                                        dither_sec >= self._silent_mic_threshold_sec
+                                        and not silent_alerted
+                                        and time.monotonic() >= aec_probe_next_mono
+                                    ):
                                         bt_dev = self._is_capture_backed_by_bt_hfp()
                                         if bt_dev is not None and bt_dev.source_name and self.bt_audio is not None:
-                                            aec_probe_checked = True
-                                            raw_is_zero = await self.bt_audio.probe_raw_source_is_zero(bt_dev.source_name)
-                                            if raw_is_zero is False:
-                                                saw_nonzero = True
-                                                aec_dither_bytes_acc = 0
-                                            elif raw_is_zero is True:
-                                                silent_alerted = True
-                                                self.metrics["silent_mic_alerts"] += 1
-                                                can_auto_reset = (
-                                                    not self._bt_silent_reset_attempted
-                                                    and bool(self.config.audio.bt_auto_reconnect)
-                                                )
-                                                await self._emit_ui(
-                                                    "audio_silent_mic_detected",
-                                                    {
-                                                        "zero_sec": round(dither_sec, 2),
-                                                        "bt_mac": bt_dev.mac,
-                                                        "auto_reset": can_auto_reset,
-                                                        "aec_dither_masked": True,
-                                                        "hint": (
-                                                            "Raw Bluetooth HFP mic is all-zero behind WebRTC AEC dither "
-                                                            "(stale eSCO link or headset mic muted)"
-                                                        ),
-                                                    },
-                                                )
-                                                if can_auto_reset:
-                                                    self._bt_silent_reset_attempted = True
-                                                    needs_bt_hfp_reset = True
-                                                    break
+                                            aec_probe_attempts += 1
+                                            aec_probe_task = asyncio.create_task(
+                                                _run_raw_bt_probe(bt_dev, dither_sec),
+                                                name="tspi-live-raw-bt-probe",
+                                            )
+                                            # Yield once so immediate/in-memory probes settle without stalling real PipeWire
+                                            await asyncio.sleep(0)
                             if clips > 0:
                                 now_clip = time.monotonic()
                                 if clip_window_start <= 0.0 or (now_clip - clip_window_start) > 2.0:
@@ -1201,6 +1260,12 @@ class DualBrainOrchestrator:
                     await self._emit_ui("audio_error", {"error": str(exc)})
                     if not self.audio.is_live_stream or "not found" in str(exc).lower():
                         break
+                finally:
+                    if aec_probe_task is not None:
+                        if not aec_probe_task.done():
+                            aec_probe_task.cancel()
+                        await asyncio.gather(aec_probe_task, return_exceptions=True)
+                        aec_probe_task = None
 
                 if needs_bt_hfp_reset:
                     if (
@@ -1430,6 +1495,8 @@ class DualBrainOrchestrator:
             self._turn_saw_audio = False
             self._last_audio_chunk_mono = 0.0
             self._model_speaking = False
+            if self._pending_slow_correction_wait_new_turn:
+                self._pending_slow_correction_wait_new_turn = False
             self._set_vision_speaking(False)
             self._awaiting_tool_followup = False
             self._saw_post_tool_content = False
@@ -1489,7 +1556,12 @@ class DualBrainOrchestrator:
                     sig_corr = detect_user_signals(committed_user_text)
                     if sig_corr.get("correction") or _SLOW_GOAL_CHANGE_RE.search(committed_user_text):
                         self._pending_slow_correction_text = committed_user_text[:160]
-                        self._pending_slow_correction_mono = now_tr
+                        self._pending_slow_correction_action_seq = self._action_tool_call_seq
+                        self._pending_slow_correction_finalized = bool(finished)
+                        self._pending_slow_correction_wait_new_turn = bool(self._model_speaking)
+                        self._saw_assistant_reply_after_correction = False
+                elif finished and self._pending_slow_correction_text:
+                    self._pending_slow_correction_finalized = True
                 self.vision.notify_user_speech()
             self._user_speaking_until = 0.0 if finished else (now_tr + 1.5)
             await self._emit_ui(
@@ -1524,6 +1596,8 @@ class DualBrainOrchestrator:
                         {"gap_sec": round(gap_sec, 2), "state": self._state.value},
                     )
             self._last_audio_chunk_mono = now_aud
+            if self._pending_slow_correction_text and not self._pending_slow_correction_wait_new_turn:
+                self._saw_assistant_reply_after_correction = True
             if not self._turn_saw_audio:
                 self._turn_saw_audio = True
                 if self._turn_sent_mono is not None:
@@ -1543,6 +1617,8 @@ class DualBrainOrchestrator:
                 self.working_memory.record_turn("assistant", ev.text, suspected_echo=False, now_mono=now_out)
             if self._awaiting_tool_followup:
                 self._saw_post_tool_content = True
+            if self._pending_slow_correction_text and not self._pending_slow_correction_wait_new_turn:
+                self._saw_assistant_reply_after_correction = True
             self.metrics["output_transcripts"].append(ev.text)
             await self._emit_ui("transcript", {"role": "assistant", "text": ev.text, "final": bool(ev.detail.get("finished", False))})
             return
@@ -1550,6 +1626,8 @@ class DualBrainOrchestrator:
         if ev.kind == "text":
             if self._awaiting_tool_followup:
                 self._saw_post_tool_content = True
+            if self._pending_slow_correction_text and not self._pending_slow_correction_wait_new_turn:
+                self._saw_assistant_reply_after_correction = True
             self.metrics["text_outputs"].append(ev.text)
             await self._emit_ui("assistant_text", {"text": ev.text})
             return
@@ -1579,7 +1657,11 @@ class DualBrainOrchestrator:
             self._set_vision_speaking(False)
             self._turn_saw_audio = False
             self._last_audio_chunk_mono = 0.0
-            self._user_speaking_until = 0.0
+            was_waiting_old_turn = self._pending_slow_correction_wait_new_turn
+            if was_waiting_old_turn:
+                self._pending_slow_correction_wait_new_turn = False
+            else:
+                self._user_speaking_until = 0.0
             self._input_transcript_chunks.clear()
             self._echo_input_chunks.clear()
             self._pending_user_turn_frags.clear()
@@ -1598,19 +1680,23 @@ class DualBrainOrchestrator:
                     )
                 )
                 await self._set_state(next_state, reason="turn_complete")
-            # Runtime anti-empty-promise guardrail (PR #8): if a slow task is still running after the
-            # user corrected/changed the goal AND Fast Brain replied verbally WITHOUT calling any tool,
-            # nudge Fast Brain once so it immediately calls `phone_execute_task` to preempt & replace.
+            # Runtime anti-empty-promise guardrail (PR #8 / H3): fire ONLY after a new assistant turn
+            # actually replied to the correction without calling any subsequent action/control tool,
+            # never on a prior turn's trailing `turn_complete` while the user is still speaking!
             if (
-                not self._ending_session
+                not was_waiting_old_turn
+                and not self._ending_session
                 and self._is_slow_brain_running()
                 and self._pending_slow_correction_text
                 and self._active_slow_goal
-                and self._last_tool_call_mono < (self._pending_slow_correction_mono - 0.5)
-                and self._last_assistant_speech_mono >= (self._pending_slow_correction_mono - 0.5)
+                and self._saw_assistant_reply_after_correction
+                and self._action_tool_call_seq == self._pending_slow_correction_action_seq
             ):
                 corr_txt = self._pending_slow_correction_text
                 self._pending_slow_correction_text = ""
+                self._pending_slow_correction_action_seq = 0
+                self._pending_slow_correction_finalized = False
+                self._saw_assistant_reply_after_correction = False
                 dedup_key = (self._active_slow_task_id, _normalize_transcript_for_echo(corr_txt)[:48])
                 if dedup_key not in self._nudged_slow_correction_keys:
                     self._nudged_slow_correction_keys.add(dedup_key)
@@ -1673,6 +1759,9 @@ class DualBrainOrchestrator:
         # `<2 ms` barge-in preemption and concurrent live audio streaming.
         self._tool_call_seq += 1
         call_seq = self._tool_call_seq
+        # Reset inter-chunk WAN stall clock across mid-turn tool calls so legitimate tool execution
+        # latency never triggers a false `audio_wan_stall` when post-tool speech resumes (M3).
+        self._last_audio_chunk_mono = 0.0
         now_tc = time.monotonic()
         _action_tools = (
             "phone_execute_task",
@@ -1691,8 +1780,13 @@ class DualBrainOrchestrator:
             and not self._is_echo_triggered_ghost_action(c.name, now_tc)
             for c in calls
         ):
+            self._action_tool_call_seq += 1
             self._last_tool_call_mono = now_tc
             self._pending_slow_correction_text = ""
+            self._pending_slow_correction_action_seq = 0
+            self._pending_slow_correction_wait_new_turn = False
+            self._pending_slow_correction_finalized = False
+            self._saw_assistant_reply_after_correction = False
 
         def _needs_bg_dispatch(c: ToolCallItem) -> bool:
             if c.name in DIRECT_HAND_EYE_TOOLS or c.name in SPECIALIST_INTENT_TOOLS:
@@ -2881,6 +2975,7 @@ class DualBrainOrchestrator:
                     self._model_speaking = False
                     self._set_vision_speaking(False)
                     self._turn_saw_audio = False
+                    self._last_audio_chunk_mono = 0.0
 
                     if self._state in (AssistantState.SPEAKING, AssistantState.THINKING):
                         next_state = (
@@ -3234,11 +3329,16 @@ class DualBrainOrchestrator:
             self._model_speaking = False
             self._turn_saw_audio = False
             self._last_audio_chunk_mono = 0.0
+            self._last_tool_call_mono = 0.0
             self._set_vision_speaking(False)
             self._active_slow_goal = ""
             self._active_slow_task_id = ""
             self._pending_slow_correction_text = ""
-            self._pending_slow_correction_mono = 0.0
+            self._pending_slow_correction_action_seq = 0
+            self._pending_slow_correction_wait_new_turn = False
+            self._pending_slow_correction_finalized = False
+            self._saw_assistant_reply_after_correction = False
+            self._action_tool_call_seq = 0
             self._nudged_slow_correction_keys.clear()
             self._direct_actions_in_flight = 0
             self._pending_bg_notices.clear()

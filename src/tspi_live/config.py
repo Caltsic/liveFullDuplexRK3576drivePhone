@@ -6,6 +6,7 @@ variables and are NEVER exposed in `repr()`, `as_safe_dict()`, or logs.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import tempfile
@@ -456,7 +457,9 @@ class AudioConfig:
         bt_mic_vol: float | None = None
         if raw_bt_mic_vol:
             try:
-                bt_mic_vol = max(0.10, min(1.00, float(raw_bt_mic_vol)))
+                parsed_vol = float(raw_bt_mic_vol)
+                if math.isfinite(parsed_vol):
+                    bt_mic_vol = max(0.10, min(1.00, parsed_vol))
             except ValueError:
                 bt_mic_vol = None
         return cls(
