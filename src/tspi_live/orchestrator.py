@@ -1788,21 +1788,22 @@ class DualBrainOrchestrator:
     async def _preempt_slow_brain_for_single_lane(self, reason: str, *, timeout_sec: float = 1.5) -> None:
         """Enforce single physical-phone exclusivity before running a specialist or direct action.
 
-        Signals `cancel_token` via `phone.interrupt()` and awaits clean worker-thread unwinding BEFORE
-        falling back to `task.cancel()`, preventing concurrent OS-thread overlap on `PhoneController`.
+        Signals `cancel_token` via `phone.interrupt()` and awaits clean worker-thread unwinding via
+        `asyncio.wait` BEFORE falling back to `task.cancel()`, preventing concurrent OS-thread overlap
+        on `PhoneController` while propagating caller cancellation cleanly.
         """
         task = self._slow_bg_task
         if task is not None and not task.done():
             self.phone.interrupt(reason=reason)
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(asyncio.shield(task), return_exceptions=True),
-                    timeout=timeout_sec,
-                )
-            except asyncio.TimeoutError:
-                if not task.done():
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
+            done, pending = await asyncio.wait({task}, timeout=timeout_sec)
+            for t in done:
+                if not t.cancelled():
+                    with contextlib.suppress(Exception):
+                        t.exception()
+            if pending:
+                for t in pending:
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
 
     async def _preempt_direct_tasks_for_single_lane(self, reason: str, *, timeout_sec: float = 2.0) -> None:
         """Signal `cancel_token` and await active specialist/direct worker unwinding before slow tasks (R2-1).
@@ -1816,17 +1817,15 @@ class DualBrainOrchestrator:
         running = [t for t in list(self._direct_tool_tasks) if t is not cur and not t.done()]
         if not running:
             return
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(*(asyncio.shield(t) for t in running), return_exceptions=True),
-                timeout=timeout_sec,
-            )
-        except asyncio.TimeoutError:
-            still_running = [t for t in running if not t.done()]
-            for t in still_running:
+        done, pending = await asyncio.wait(running, timeout=timeout_sec)
+        for t in done:
+            if not t.cancelled():
+                with contextlib.suppress(Exception):
+                    t.exception()
+        if pending:
+            for t in pending:
                 t.cancel()
-            if still_running:
-                await asyncio.gather(*still_running, return_exceptions=True)
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def _push_specialist_raw_frame(
         self,
