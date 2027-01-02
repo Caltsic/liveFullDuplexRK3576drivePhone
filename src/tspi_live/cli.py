@@ -297,9 +297,9 @@ async def _run_daemon(args: argparse.Namespace) -> int:
     if args.audio_backend is not None:
         audio_cfg = replace(audio_cfg, backend=args.audio_backend)
     if args.capture_device is not None:
-        audio_cfg = replace(audio_cfg, capture_device=args.capture_device)
+        audio_cfg = replace(audio_cfg, capture_device=args.capture_device.strip() or None)
     if args.playback_device is not None:
-        audio_cfg = replace(audio_cfg, playback_device=args.playback_device)
+        audio_cfg = replace(audio_cfg, playback_device=args.playback_device.strip() or None)
     if args.bt_mac is not None:
         norm_mac = normalize_mac(args.bt_mac)
         if norm_mac is None:
@@ -358,7 +358,9 @@ async def _run_daemon(args: argparse.Namespace) -> int:
             "bt_audio_ready",
             "bt_audio_disconnected",
             "bt_audio_reconnected",
+            "bt_audio_hfp_reset",
             "bt_audio_error",
+            "audio_silent_mic_detected",
             "audio_capture_restarting",
             "echo_suspected",
             "session_resumed",
@@ -425,7 +427,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--bt-mac", default=None, help="Pin specific Bluetooth headset MAC (e.g. 20:AF:1B:4D:42:DC)")
     p_run.add_argument("--bt-name", default=None, help="Substring filter for Bluetooth headset name")
     p_run.add_argument("--no-bt-auto-hfp", dest="bt_auto_hfp", action="store_false", default=None, help="Disable auto-switching BT headset to HFP mSBC")
-    p_run.add_argument("--latency-ms", type=int, default=None, help="PipeWire audio stream latency in ms (default 50)")
+    p_run.add_argument("--latency-ms", type=int, default=None, help="PipeWire audio stream latency in ms (default 60)")
     p_run.add_argument("--frame-ms", type=int, default=None, help="Audio capture/pacing frame duration in ms, 10-60 (default 40)")
     p_run.add_argument("--audio-quality", type=int, default=None, help="PipeWire resampler quality 0-15 (default 4)")
     p_run.add_argument("--jitter-buffer-ms", type=int, default=None, help="Speech-onset playback jitter buffer in ms (default 70)")

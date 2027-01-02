@@ -116,27 +116,51 @@ def test_fade_helpers_pipewire_argv_and_persistent_pop_free_barge_in(monkeypatch
     assert abs(int.from_bytes(ramp[:2], "little", signed=True)) < 12000
     assert make_fade_ramp_from_sample(0) == b""
 
-    # 2) PipeWire argv omits --raw & prepends stdbuf on Debian 12 PipeWire 0.3.65, uses --raw on PipeWire 1.x
+    # 2) PipeWire argv omits --raw & prepends stdbuf on Debian 12 PipeWire 0.3.65, uses --raw on PipeWire 1.x;
+    #    explicit --target omits --media-role Communication (WirePlumber 0.4.13 hijack fix) and adds
+    #    --properties node.dont-reconnect=true, while untargeted default streams keep --media-role Communication.
     monkeypatch.setattr(aio_mod, "detect_pw_cat_supports_raw", lambda binary="pw-play": False)
     monkeypatch.setattr(aio_mod.shutil, "which", lambda b: f"/usr/bin/{b}")
-    pw_old = PipeWireAudioIO(AudioConfig(backend="pipewire", latency_ms=40, capture_device="bluez_input.x", playback_device="bluez_output.x"))
+    pw_old = PipeWireAudioIO(AudioConfig(backend="pipewire", latency_ms=60, capture_device="tspi_aec_source", playback_device="tspi_aec_sink"))
     cap_argv_old = pw_old._capture_argv()
     play_argv_old = pw_old._playback_argv()
     assert cap_argv_old[:3] == ["stdbuf", "-i0", "-o0"]
     assert play_argv_old[:3] == ["stdbuf", "-i0", "-o0"]
     assert "--raw" not in cap_argv_old and "--raw" not in play_argv_old
-    assert "--media-role" in cap_argv_old and "Communication" in cap_argv_old
-    assert "--latency" in play_argv_old and "40ms" in play_argv_old
+    assert "--media-role" not in cap_argv_old and "--media-role" not in play_argv_old
+    assert "--latency" in play_argv_old and "60ms" in play_argv_old
     assert "--quality" in cap_argv_old and "--quality" in play_argv_old
     assert cap_argv_old[cap_argv_old.index("--quality") + 1] == "4"
     assert play_argv_old[play_argv_old.index("--quality") + 1] == "4"
-    assert "--target" in cap_argv_old and "bluez_input.x" in cap_argv_old
+    assert "--target" in cap_argv_old and cap_argv_old[cap_argv_old.index("--target") + 1] == "tspi_aec_source"
+    assert "--target" in play_argv_old and play_argv_old[play_argv_old.index("--target") + 1] == "tspi_aec_sink"
+    assert "--properties" in cap_argv_old and cap_argv_old[cap_argv_old.index("--properties") + 1] == "node.dont-reconnect=true"
+    assert "--properties" in play_argv_old and play_argv_old[play_argv_old.index("--properties") + 1] == "node.dont-reconnect=true"
+    assert cap_argv_old[-1] == "-" and play_argv_old[-1] == "-"
+
+    pw_default = PipeWireAudioIO(AudioConfig(backend="pipewire", latency_ms=60))
+    cap_argv_def = pw_default._capture_argv()
+    play_argv_def = pw_default._playback_argv()
+    assert "--media-role" in cap_argv_def and "Communication" in cap_argv_def
+    assert "--media-role" in play_argv_def and "Communication" in play_argv_def
+    assert "--target" not in cap_argv_def and "--properties" not in cap_argv_def
+    assert "--target" not in play_argv_def and "--properties" not in play_argv_def
+
+    # Ephemeral bluez_* targets omit BOTH --media-role and node.dont-reconnect=true (M1)
+    pw_bt = PipeWireAudioIO(AudioConfig(backend="pipewire", latency_ms=60, capture_device="bluez_input.20_AF.0", playback_device="bluez_output.20_AF.0"))
+    cap_argv_bt = pw_bt._capture_argv()
+    play_argv_bt = pw_bt._playback_argv()
+    assert "--target" in cap_argv_bt and "bluez_input.20_AF.0" in cap_argv_bt
+    assert "--target" in play_argv_bt and "bluez_output.20_AF.0" in play_argv_bt
+    assert "--media-role" not in cap_argv_bt and "--properties" not in cap_argv_bt
+    assert "--media-role" not in play_argv_bt and "--properties" not in play_argv_bt
 
     monkeypatch.setattr(aio_mod, "detect_pw_cat_supports_raw", lambda binary="pw-play": True)
     cap_argv_new = pw_old._capture_argv()
     play_argv_new = pw_old._playback_argv()
     assert cap_argv_new[0] == "pw-record" and "--raw" in cap_argv_new
     assert play_argv_new[0] == "pw-play" and "--raw" in play_argv_new
+    assert "--media-role" not in cap_argv_new and "--properties" in cap_argv_new
 
     # 3) Persistent PipeWireAudioIO keeps single playback process alive across in-place barge-in flush
     #    and plays Turn 2 audio immediately without dropping post-flush chunks!

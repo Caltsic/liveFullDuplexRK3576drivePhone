@@ -1281,3 +1281,844 @@ def test_pr5_stage2_regressions_h1_h2_h3_m1_m2_l1_l2() -> None:
         await orch_h2.shutdown()
 
     asyncio.run(_run())
+
+
+def test_pr6_tune_script_quantum_aec_latency_and_bt_bounce() -> None:
+    """PR #6: Verify tune_rk3576_audio.sh enforces 30 ms LCM(7.5ms mSBC, 10ms WebRTC) & audio-only BT bounce."""
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "tune_rk3576_audio.sh"
+    text = script.read_text(encoding="utf-8")
+    assert "default.clock.quantum       = 1440" in text
+    assert "default.clock.min-quantum   = 1440" in text
+    assert "default.clock.max-quantum   = 2880" in text
+    assert "node.latency   = 480/16000" in text
+    assert "240/16000" not in text
+    assert "collect_connected_bt_audio_macs" in text
+    assert 'bluetoothctl disconnect "$mac"' in text
+    assert 'bluetoothctl connect "$mac"' in text
+    assert "^[[:space:]]*UUID:[[:space:]]" in text
+    assert "WARN: Failed to reconnect Bluetooth audio device" in text
+    assert '("tspi_aec_source", src_lat), ("tspi_aec_sink", sink_lat)' in text
+
+
+def test_pr6_bluetooth_reset_hfp_connection_and_monitor_suppression() -> None:
+    """PR #6: `reset_hfp_connection` atomically bounces BT HFP mSBC and suppresses spurious monitor checks."""
+    mac = "20:AF:1B:4D:42:DC"
+
+    def _dump(card_id: int | None, active_profile: str = "headset-head-unit-msbc") -> str:
+        if card_id is None:
+            return "[]"
+        objs: list[dict[str, Any]] = [
+            {
+                "id": card_id,
+                "type": "PipeWire:Interface:Device",
+                "info": {
+                    "props": {
+                        "device.name": "bluez_card.20_AF_1B_4D_42_DC",
+                        "api.bluez5.address": mac,
+                        "device.description": "Arctis Nova 3P Wireless",
+                    },
+                    "params": {
+                        "Profile": [{"index": 2, "name": active_profile}],
+                        "EnumProfile": [
+                            {"index": 0, "name": "off"},
+                            {"index": 1, "name": "a2dp-sink"},
+                            {"index": 2, "name": "headset-head-unit-msbc"},
+                        ],
+                    },
+                },
+            }
+        ]
+        if active_profile == "headset-head-unit-msbc":
+            objs.extend(
+                [
+                    {
+                        "id": card_id + 1,
+                        "type": "PipeWire:Interface:Node",
+                        "info": {
+                            "state": "idle",
+                            "props": {
+                                "node.name": "bluez_output.20_AF_1B_4D_42_DC.0",
+                                "media.class": "Audio/Sink",
+                                "device.id": card_id,
+                                "api.bluez5.codec": "msbc",
+                            },
+                        },
+                    },
+                    {
+                        "id": card_id + 2,
+                        "type": "PipeWire:Interface:Node",
+                        "info": {
+                            "state": "idle",
+                            "props": {
+                                "node.name": "bluez_input.20_AF_1B_4D_42_DC.0",
+                                "media.class": "Audio/Source",
+                                "device.id": card_id,
+                                "api.bluez5.codec": "msbc",
+                            },
+                        },
+                    },
+                ]
+            )
+        return json.dumps(objs)
+
+    async def _run() -> None:
+        calls: list[list[str]] = []
+        stage = {"card_id": 60, "profile": "headset-head-unit-msbc"}
+
+        async def _fake_run(argv: Any, timeout: float) -> tuple[int, str, str]:
+            cmd = list(argv)
+            calls.append(cmd)
+            if cmd[:2] == ["bluetoothctl", "disconnect"]:
+                stage["card_id"] = None
+                return (0, "Successful disconnected", "")
+            if cmd[:2] == ["bluetoothctl", "connect"]:
+                stage["card_id"] = 90
+                stage["profile"] = "a2dp-sink"
+                return (0, "Connection successful", "")
+            if cmd[:2] == ["wpctl", "set-profile"]:
+                stage["profile"] = "headset-head-unit-msbc"
+                return (0, "", "")
+            if cmd[0] == "pw-dump":
+                return (0, _dump(stage["card_id"], stage["profile"]), "")
+            return (0, "", "")
+
+        bt = BluetoothAudioManager(target_mac=mac, cmd_runner=_fake_run, use_event_monitor=False)
+        initial = await bt.ensure_hfp_duplex(set_default=True)
+        assert initial is not None and initial.card_id == 60
+
+        # While _resetting is True, _monitor_check_once MUST bail early without calling on_disconnected
+        bt._resetting = True
+        disc_calls: list[str] = []
+
+        async def _on_disc(m: str) -> None:
+            disc_calls.append(m)
+
+        async def _on_reconn(d: Any) -> None:
+            return None
+
+        mon_ok = await bt._monitor_check_once(
+            state={"disconnected_notified": False, "failed_upgrade_target": None},
+            tracked_ids={60},
+            on_reconnected=_on_reconn,
+            on_disconnected=_on_disc,
+        )
+        assert mon_ok is False and disc_calls == []
+        bt._resetting = False
+
+        recovered = await bt.reset_hfp_connection(disconnect_wait_sec=0.05, profile_wait_sec=1.0)
+        assert recovered is not None
+        assert recovered.card_id == 90
+        assert recovered.is_hfp_duplex_ready is True
+        assert bt.is_resetting is False
+        assert ["bluetoothctl", "disconnect", mac] in calls
+        assert ["bluetoothctl", "connect", mac] in calls
+        assert ["wpctl", "set-profile", "90", "2"] in calls
+        assert ["wpctl", "set-default", "91"] in calls
+        assert ["wpctl", "set-default", "92"] in calls
+
+    asyncio.run(_run())
+
+
+def test_pr6_capture_loop_silent_bt_mic_one_shot_auto_recovery() -> None:
+    """PR #6: Dead-from-birth all-zero BT HFP PCM triggers one-shot HFP reset; never loops or resets non-BT mic."""
+    from tspi_live.bluetooth_audio import BluetoothAudioDevice
+
+    mac = "20:AF:1B:4D:42:DC"
+    bt_dev = BluetoothAudioDevice(
+        card_id=60,
+        card_name="bluez_card.20_AF_1B_4D_42_DC",
+        mac=mac,
+        description="Arctis Nova 3P Wireless",
+        active_profile="headset-head-unit-msbc",
+        available_profiles=((0, "off"), (2, "headset-head-unit-msbc")),
+        sink_id=61,
+        sink_name="bluez_output.20_AF_1B_4D_42_DC.0",
+        sink_codec="msbc",
+        source_id=62,
+        source_name="bluez_input.20_AF_1B_4D_42_DC.0",
+        source_codec="msbc",
+    )
+
+    class _FakeLiveAudio(NullAudioIO):
+        def __init__(self, streams: list[list[bytes]], *, active_cap: str | None = DEFAULT_AEC_SOURCE_NAME) -> None:
+            super().__init__(AudioConfig(backend="pipewire", enable_aec=True))
+            self._streams = list(streams)
+            self._active_cap = active_cap
+            self.rebinds: list[tuple[Any, Any, bool]] = []
+            self.warmups = 0
+            self.stop_captures = 0
+            self.flushes = 0
+
+        @property
+        def is_live_stream(self) -> bool:
+            return True
+
+        @property
+        def active_capture_device(self) -> str | None:
+            return self._active_cap
+
+        async def stop_capture(self) -> None:
+            self.stop_captures += 1
+
+        async def stop_playback(self) -> None:
+            self.flushes += 1
+
+        async def warm_up_playback(self) -> None:
+            self.warmups += 1
+
+        async def rebind_devices(self, *, capture_device=None, playback_device=None, force_restart=False) -> None:
+            self._active_cap = capture_device
+            self.rebinds.append((capture_device, playback_device, force_restart))
+
+        async def capture_frames(self):
+            if not self._streams:
+                return
+            chunks = self._streams.pop(0)
+            for c in chunks:
+                yield c
+
+    class _FakeBT(BluetoothAudioManager):
+        def __init__(self, dev: BluetoothAudioDevice) -> None:
+            super().__init__(target_mac=dev.mac, use_event_monitor=False)
+            self._last_device = dev
+            self.reset_calls = 0
+
+        async def detect_aec_nodes(self, **kwargs: Any) -> dict[str, Any]:
+            return {"available": True, "source_name": DEFAULT_AEC_SOURCE_NAME, "sink_name": DEFAULT_AEC_SINK_NAME}
+
+        async def reset_hfp_connection(self, **kwargs: Any) -> BluetoothAudioDevice | None:
+            self.reset_calls += 1
+            return self._last_device
+
+    class _FakeTr:
+        def __init__(self, stop_after_bytes: int) -> None:
+            self.is_connected = True
+            self.sent_bytes = 0
+            self.stop_after_bytes = stop_after_bytes
+
+        async def send_audio_pcm16(self, pcm: bytes) -> None:
+            self.sent_bytes += len(pcm)
+            if self.sent_bytes >= self.stop_after_bytes:
+                self.is_connected = False
+
+    async def _run() -> None:
+        zero_chunk = b"\x00" * 1280  # 40ms @ 16kHz mono PCM16
+        live_chunk = (b"\x20\x01") * 640
+
+        # Case 1: Dead-from-birth stream (6 zero chunks = 240ms > 0.12s threshold) -> auto-resets HFP once,
+        #         then second stream delivers live non-zero PCM!
+        events1: list[UIEvent] = []
+        audio1 = _FakeLiveAudio([[zero_chunk] * 8, [live_chunk] * 2])
+        bt1 = _FakeBT(bt_dev)
+        cfg1 = AppConfig(
+            live=LiveConfig(token="fake"),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="pipewire", enable_aec=True, bt_auto_reconnect=True),
+            vision=VisionConfig(enabled=False),
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        orch1 = DualBrainOrchestrator(cfg1, audio_io=audio1, bt_audio=bt1, phone_bridge=PhoneBridge(controller=_RichPhoneCtrl(), fastpath=_NoopFastPath()), event_listener=events1.append)
+        orch1._aec_active = True
+        orch1._silent_mic_threshold_sec = 0.12
+        tr1 = _FakeTr(stop_after_bytes=1280 * 4)
+        orch1._transport = tr1
+        await orch1._capture_loop(tr1)
+        assert bt1.reset_calls == 1
+        assert orch1.metrics["silent_mic_alerts"] == 1
+        assert orch1.metrics["bt_hfp_resets"] == 1
+        assert audio1.stop_captures >= 1 and audio1.flushes >= 1 and audio1.warmups == 1
+        assert any(e.type == "audio_silent_mic_detected" and e.payload["auto_reset"] is True for e in events1)
+        assert any(e.type == "bt_audio_hfp_reset" and e.payload["ok"] is True for e in events1)
+
+        # Case 2: Headset physically muted (still all-zero AFTER 1 reset) -> second alert sets auto_reset=False, NO loop!
+        events2: list[UIEvent] = []
+        audio2 = _FakeLiveAudio([[zero_chunk] * 6, [zero_chunk] * 6])
+        bt2 = _FakeBT(bt_dev)
+        orch2 = DualBrainOrchestrator(cfg1, audio_io=audio2, bt_audio=bt2, phone_bridge=PhoneBridge(controller=_RichPhoneCtrl(), fastpath=_NoopFastPath()), event_listener=events2.append)
+        orch2._aec_active = True
+        orch2._silent_mic_threshold_sec = 0.12
+        tr2 = _FakeTr(stop_after_bytes=1280 * 7)
+        orch2._transport = tr2
+        await orch2._capture_loop(tr2)
+        assert bt2.reset_calls == 1
+        assert orch2.metrics["silent_mic_alerts"] == 2
+        alerts2 = [e.payload for e in events2 if e.type == "audio_silent_mic_detected"]
+        assert alerts2[0]["auto_reset"] is True and alerts2[1]["auto_reset"] is False
+
+        # Case 3: Healthy mic that produced a non-zero frame then quiet zeros OR manually pinned ALSA -> NEVER resets BT!
+        audio3 = _FakeLiveAudio([[live_chunk] + [zero_chunk] * 8])
+        bt3 = _FakeBT(bt_dev)
+        orch3 = DualBrainOrchestrator(cfg1, audio_io=audio3, bt_audio=bt3, phone_bridge=PhoneBridge(controller=_RichPhoneCtrl(), fastpath=_NoopFastPath()))
+        orch3._aec_active = True
+        orch3._silent_mic_threshold_sec = 0.12
+        tr3 = _FakeTr(stop_after_bytes=1280 * 9)
+        orch3._transport = tr3
+        await orch3._capture_loop(tr3)
+        assert bt3.reset_calls == 0 and orch3.metrics["silent_mic_alerts"] == 0
+
+        audio4 = _FakeLiveAudio([[zero_chunk] * 8], active_cap="alsa_input.es8388")
+        bt4 = _FakeBT(bt_dev)
+        orch4 = DualBrainOrchestrator(cfg1, audio_io=audio4, bt_audio=bt4, phone_bridge=PhoneBridge(controller=_RichPhoneCtrl(), fastpath=_NoopFastPath()))
+        orch4._aec_active = False
+        orch4._silent_mic_threshold_sec = 0.12
+        tr4 = _FakeTr(stop_after_bytes=1280 * 8)
+        orch4._transport = tr4
+        await orch4._capture_loop(tr4)
+        assert bt4.reset_calls == 0 and orch4.metrics["silent_mic_alerts"] == 0
+
+    asyncio.run(_run())
+
+
+def test_pr6_stage1_regressions_h1_h2_h3_m1_m2_l2() -> None:
+    """Regressions for Stage-1 Reviewer 1 findings H1, H2, H3, M1, M2, L2."""
+    from tspi_live.bluetooth_audio import BluetoothAudioDevice
+
+    mac = "20:AF:1B:4D:42:DC"
+
+    # L2: Whitespace-only capture/playback device names normalize to None in AudioConfig
+    norm_cfg = AudioConfig(capture_device="   ", playback_device="\t\n")
+    assert norm_cfg.capture_device is None and norm_cfg.playback_device is None
+
+    def _dump(card_id: int | None, active_profile: str = "headset-head-unit-msbc") -> str:
+        if card_id is None:
+            return "[]"
+        objs: list[dict[str, Any]] = [
+            {
+                "id": card_id,
+                "type": "PipeWire:Interface:Device",
+                "info": {
+                    "props": {
+                        "device.name": "bluez_card.20_AF_1B_4D_42_DC",
+                        "api.bluez5.address": mac,
+                        "device.description": "Arctis Nova 3P Wireless",
+                    },
+                    "params": {
+                        "Profile": [{"index": 2, "name": active_profile}],
+                        "EnumProfile": [
+                            {"index": 0, "name": "off"},
+                            {"index": 1, "name": "a2dp-sink"},
+                            {"index": 2, "name": "headset-head-unit-msbc"},
+                        ],
+                    },
+                },
+            }
+        ]
+        if active_profile == "headset-head-unit-msbc":
+            objs.extend(
+                [
+                    {
+                        "id": card_id + 1,
+                        "type": "PipeWire:Interface:Node",
+                        "info": {
+                            "state": "idle",
+                            "props": {
+                                "node.name": "bluez_output.20_AF_1B_4D_42_DC.0",
+                                "media.class": "Audio/Sink",
+                                "device.id": card_id,
+                                "api.bluez5.codec": "msbc",
+                            },
+                        },
+                    },
+                    {
+                        "id": card_id + 2,
+                        "type": "PipeWire:Interface:Node",
+                        "info": {
+                            "state": "idle",
+                            "props": {
+                                "node.name": "bluez_input.20_AF_1B_4D_42_DC.0",
+                                "media.class": "Audio/Source",
+                                "device.id": card_id,
+                                "api.bluez5.codec": "msbc",
+                            },
+                        },
+                    },
+                ]
+            )
+        return json.dumps(objs)
+
+    async def _run() -> None:
+        # H1: TOCTOU overlap between `_monitor_check_once` (mid `discover_devices`) and `reset_hfp_connection`
+        # MUST NOT emit spurious `on_disconnected` or duplicate `on_reconnected` callbacks!
+        stage = {"card_id": 60, "profile": "headset-head-unit-msbc", "gate_open": False}
+        mon_in_dump = asyncio.Event()
+        release_mon_dump = asyncio.Event()
+        first_mon_dump = {"used": False}
+
+        async def _h1_runner(argv: Any, timeout: float) -> tuple[int, str, str]:
+            cmd = list(argv)
+            if cmd[:2] == ["bluetoothctl", "disconnect"]:
+                stage["card_id"] = None
+                return (0, "Successful disconnected", "")
+            if cmd[:2] == ["bluetoothctl", "connect"]:
+                stage["card_id"] = 90
+                stage["profile"] = "headset-head-unit-msbc"
+                return (0, "Connection successful", "")
+            if cmd[0] == "pw-dump":
+                if stage["gate_open"] and not first_mon_dump["used"]:
+                    first_mon_dump["used"] = True
+                    mon_in_dump.set()
+                    await release_mon_dump.wait()
+                    return (0, "[]", "")
+                return (0, _dump(stage["card_id"], stage["profile"]), "")
+            return (0, "", "")
+
+        bt_h1 = BluetoothAudioManager(target_mac=mac, cmd_runner=_h1_runner, use_event_monitor=False)
+        assert await bt_h1.ensure_hfp_duplex(set_default=True) is not None
+        stage["gate_open"] = True
+        spurious_disc: list[str] = []
+        spurious_reconn: list[int] = []
+
+        async def _on_disc(m: str) -> None:
+            spurious_disc.append(m)
+
+        async def _on_reconn(d: Any) -> None:
+            spurious_reconn.append(d.card_id)
+
+        mon_task = asyncio.create_task(
+            bt_h1._monitor_check_once(
+                state={"disconnected_notified": False, "failed_upgrade_target": None},
+                tracked_ids={60, 61, 62},
+                on_reconnected=_on_reconn,
+                on_disconnected=_on_disc,
+            )
+        )
+        await mon_in_dump.wait()
+        reset_dev = await bt_h1.reset_hfp_connection(disconnect_wait_sec=0.05, profile_wait_sec=1.0)
+        release_mon_dump.set()
+        mon_res = await mon_task
+        assert reset_dev is not None and reset_dev.card_id == 90
+        assert mon_res is False
+        assert spurious_disc == [] and spurious_reconn == []
+
+        # H2: `reset_hfp_connection` recovers when headset auto-reconnects concurrently with `bluetoothctl connect`
+        # causing BlueZ `InProgress` OR non-zero connect error while fresh card 95 is already live in `pw-dump`!
+        for err_rc, err_out, err_err in (
+            (1, "Failed to connect: org.bluez.Error.InProgress", ""),
+            (1, "", "Failed to connect: timeout"),
+        ):
+            st2 = {"card_id": 70, "profile": "headset-head-unit-msbc"}
+
+            async def _h2_runner(argv: Any, timeout: float, _rc=err_rc, _out=err_out, _err=err_err, _st=st2) -> tuple[int, str, str]:
+                cmd = list(argv)
+                if cmd[:2] == ["bluetoothctl", "disconnect"]:
+                    _st["card_id"] = None
+                    return (0, "Successful disconnected", "")
+                if cmd[:2] == ["bluetoothctl", "connect"]:
+                    _st["card_id"] = 95
+                    _st["profile"] = "headset-head-unit-msbc"
+                    return (_rc, _out, _err)
+                if cmd[0] == "pw-dump":
+                    return (0, _dump(_st["card_id"], _st["profile"]), "")
+                return (0, "", "")
+
+            bt_h2 = BluetoothAudioManager(cmd_runner=_h2_runner, use_event_monitor=False)
+            rec_h2 = await bt_h2.reset_hfp_connection(disconnect_wait_sec=0.05, profile_wait_sec=0.8)
+            assert rec_h2 is not None and rec_h2.card_id == 95
+
+        # H3: Zero frames received while `_model_speaking=True` MUST NOT accumulate toward silent-mic reset!
+        bt_dev = BluetoothAudioDevice(
+            card_id=60,
+            card_name="bluez_card.20_AF_1B_4D_42_DC",
+            mac=mac,
+            description="Arctis Nova 3P Wireless",
+            active_profile="headset-head-unit-msbc",
+            available_profiles=((0, "off"), (2, "headset-head-unit-msbc")),
+            sink_id=61,
+            sink_name="bluez_output.20_AF_1B_4D_42_DC.0",
+            sink_codec="msbc",
+            source_id=62,
+            source_name="bluez_input.20_AF_1B_4D_42_DC.0",
+            source_codec="msbc",
+        )
+        zero_chunk = b"\x00" * 1280
+
+        class _SpeakingFlipAudio(NullAudioIO):
+            def __init__(self, orch_ref: list[Any]) -> None:
+                super().__init__(AudioConfig(backend="pipewire", enable_aec=True))
+                self._orch_ref = orch_ref
+
+            @property
+            def is_live_stream(self) -> bool:
+                return True
+
+            @property
+            def active_capture_device(self) -> str | None:
+                return DEFAULT_AEC_SOURCE_NAME
+
+            async def capture_frames(self):
+                # 10 zero frames (0.40s > 0.12s threshold) while model speaking, then 1 frame (0.04s < 0.12s) after
+                for _ in range(10):
+                    yield zero_chunk
+                self._orch_ref[0]._model_speaking = False
+                yield zero_chunk
+
+        class _NoResetBT(BluetoothAudioManager):
+            def __init__(self) -> None:
+                super().__init__(target_mac=mac, use_event_monitor=False)
+                self._last_device = bt_dev
+                self.reset_calls = 0
+
+            async def reset_hfp_connection(self, **kwargs: Any) -> BluetoothAudioDevice | None:
+                self.reset_calls += 1
+                return bt_dev
+
+        class _CountTr:
+            def __init__(self, limit: int) -> None:
+                self.is_connected = True
+                self.count = 0
+                self.limit = limit
+
+            async def send_audio_pcm16(self, pcm: bytes) -> None:
+                self.count += 1
+                if self.count >= self.limit:
+                    self.is_connected = False
+
+        orch_box: list[Any] = []
+        audio_h3 = _SpeakingFlipAudio(orch_box)
+        bt_h3 = _NoResetBT()
+        cfg_h3 = AppConfig(
+            live=LiveConfig(token="fake"),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="pipewire", enable_aec=True, bt_auto_reconnect=True),
+            vision=VisionConfig(enabled=False),
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        orch_h3 = DualBrainOrchestrator(cfg_h3, audio_io=audio_h3, bt_audio=bt_h3, phone_bridge=PhoneBridge(controller=_RichPhoneCtrl(), fastpath=_NoopFastPath()))
+        orch_box.append(orch_h3)
+        orch_h3._aec_active = True
+        orch_h3._model_speaking = True
+        orch_h3._silent_mic_threshold_sec = 0.12
+        tr_h3 = _CountTr(limit=11)
+        orch_h3._transport = tr_h3
+        await orch_h3._capture_loop(tr_h3)
+        assert bt_h3.reset_calls == 0 and orch_h3.metrics["silent_mic_alerts"] == 0
+
+        # M1: `_on_bt_audio_disconnected` rebinds ephemeral `bluez_*` targets back to default (ES8388)
+        # when AEC is disabled, so streams never wedge on BT disconnect!
+        class _TrackAudio(NullAudioIO):
+            def __init__(self, cap: str | None, play: str | None) -> None:
+                super().__init__(AudioConfig(backend="pipewire", enable_aec=False))
+                self._cap = cap
+                self._play = play
+                self.rebinds: list[tuple[Any, Any]] = []
+                self.warmups = 0
+                self.stop_playbacks = 0
+
+            @property
+            def active_capture_device(self) -> str | None:
+                return self._cap
+
+            @property
+            def active_playback_device(self) -> str | None:
+                return self._play
+
+            async def rebind_devices(self, *, capture_device=None, playback_device=None, force_restart=False) -> None:
+                self._cap = capture_device
+                self._play = playback_device
+                self.rebinds.append((capture_device, playback_device))
+
+            async def warm_up_playback(self) -> None:
+                self.warmups += 1
+
+            async def stop_playback(self) -> None:
+                self.stop_playbacks += 1
+
+        au_m1 = _TrackAudio("bluez_input.20_AF_1B_4D_42_DC.0", "bluez_output.20_AF_1B_4D_42_DC.0")
+        cfg_m1 = AppConfig(
+            live=LiveConfig(token="fake"),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="pipewire", enable_aec=False),
+            vision=VisionConfig(enabled=False),
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        orch_m1 = DualBrainOrchestrator(cfg_m1, audio_io=au_m1, bt_audio=bt_h3, phone_bridge=PhoneBridge(controller=_RichPhoneCtrl(), fastpath=_NoopFastPath()))
+        orch_m1._transport = _CountTr(limit=1)
+        await orch_m1._on_bt_audio_disconnected(mac)
+        assert au_m1.rebinds == [(None, None)] and au_m1.warmups == 1
+
+        # M2: `_recover_silent_bt_mic` calls ABC `stop_playback()` and aborts BEFORE `rebind_devices()`
+        # if `_ending_session` flips to True while `_detect_pipewire_aec_pair()` is awaiting `pw-dump`!
+        au_m2 = _TrackAudio(DEFAULT_AEC_SOURCE_NAME, DEFAULT_AEC_SINK_NAME)
+        orch_m2 = DualBrainOrchestrator(cfg_h3, audio_io=au_m2, bt_audio=bt_h3, phone_bridge=PhoneBridge(controller=_RichPhoneCtrl(), fastpath=_NoopFastPath()))
+        orch_m2._transport = _CountTr(limit=1)
+
+        async def _ending_during_aec_probe() -> tuple[str | None, str | None]:
+            orch_m2._ending_session = True
+            return (DEFAULT_AEC_SOURCE_NAME, DEFAULT_AEC_SINK_NAME)
+
+        orch_m2._detect_pipewire_aec_pair = _ending_during_aec_probe  # type: ignore[method-assign]
+        await orch_m2._recover_silent_bt_mic()
+        assert au_m2.stop_playbacks == 1
+        assert au_m2.rebinds == [] and au_m2.warmups == 0
+
+    asyncio.run(_run())
+
+
+def test_pr6_stage2_regressions_name_hint_stale_bt_and_on_disconnected_overlap() -> None:
+    """Regressions for Stage-2 Reviewer 2 findings 1 (HIGH), 2 (HIGH), and 3 (MEDIUM)."""
+    mac = "20:AF:1B:4D:42:DC"
+
+    def _dump(card_id: int | None, active_profile: str = "headset-head-unit-msbc") -> str:
+        if card_id is None:
+            return "[]"
+        objs: list[dict[str, Any]] = [
+            {
+                "id": card_id,
+                "type": "PipeWire:Interface:Device",
+                "info": {
+                    "props": {
+                        "device.name": "bluez_card.20_AF_1B_4D_42_DC",
+                        "api.bluez5.address": mac,
+                        "device.description": "Arctis Nova 3P Wireless",
+                    },
+                    "params": {
+                        "Profile": [{"index": 2, "name": active_profile}],
+                        "EnumProfile": [
+                            {"index": 0, "name": "off"},
+                            {"index": 1, "name": "a2dp-sink"},
+                            {"index": 2, "name": "headset-head-unit-msbc"},
+                        ],
+                    },
+                },
+            }
+        ]
+        if active_profile == "headset-head-unit-msbc":
+            objs.extend(
+                [
+                    {
+                        "id": card_id + 1,
+                        "type": "PipeWire:Interface:Node",
+                        "info": {
+                            "state": "idle",
+                            "props": {
+                                "node.name": "bluez_output.20_AF_1B_4D_42_DC.0",
+                                "media.class": "Audio/Sink",
+                                "device.id": card_id,
+                                "api.bluez5.codec": "msbc",
+                            },
+                        },
+                    },
+                    {
+                        "id": card_id + 2,
+                        "type": "PipeWire:Interface:Node",
+                        "info": {
+                            "state": "idle",
+                            "props": {
+                                "node.name": "bluez_input.20_AF_1B_4D_42_DC.0",
+                                "media.class": "Audio/Source",
+                                "device.id": card_id,
+                                "api.bluez5.codec": "msbc",
+                            },
+                        },
+                    },
+                ]
+            )
+        return json.dumps(objs)
+
+    async def _run() -> None:
+        # Finding 1 (HIGH): `--bt-name` (`name_hint`-only, no `target_mac`) MUST keep auto-reconnecting
+        # even after a failed `reset_hfp_connection()` clears `_last_device = None`!
+        st1 = {"card_id": 60, "allow_connect": False, "connect_calls": 0}
+
+        async def _f1_runner(argv: Any, timeout: float) -> tuple[int, str, str]:
+            cmd = list(argv)
+            if cmd[:2] == ["bluetoothctl", "disconnect"]:
+                st1["card_id"] = None
+                return (0, "Successful disconnected", "")
+            if cmd[:2] == ["bluetoothctl", "connect"]:
+                st1["connect_calls"] += 1
+                if st1["allow_connect"]:
+                    st1["card_id"] = 88
+                    return (0, "Connection successful", "")
+                return (1, "", "Failed to connect: timeout")
+            if cmd[0] == "pw-dump":
+                return (0, _dump(st1["card_id"]), "")
+            return (0, "", "")
+
+        bt1 = BluetoothAudioManager(name_hint="Arctis", cmd_runner=_f1_runner, use_event_monitor=False)
+        d0 = await bt1.ensure_hfp_duplex(set_default=False)
+        assert d0 is not None and d0.card_id == 60
+        r_fail = await bt1.reset_hfp_connection(disconnect_wait_sec=0.05, profile_wait_sec=0.5)
+        assert r_fail is None and bt1.last_device is None
+        # Later, headset becomes reachable again -> name_hint-only reconnect MUST succeed!
+        st1["allow_connect"] = True
+        before_calls = st1["connect_calls"]
+        d_rec = await bt1.ensure_hfp_duplex(target_mac=None, name_hint="Arctis", set_default=False, reconnect_if_missing=True)
+        assert st1["connect_calls"] == before_calls + 1
+        assert d_rec is not None and d_rec.card_id == 88
+
+        # Finding 2 (HIGH): `_is_capture_backed_by_bt_hfp()` MUST return None after BOTH in-session
+        # `_on_bt_audio_disconnected` AND cross-session standby disconnect (clearing `last_device`).
+        st2 = {"card_id": 60}
+
+        async def _f2_runner(argv: Any, timeout: float) -> tuple[int, str, str]:
+            cmd = list(argv)
+            if cmd[0] == "pw-dump":
+                return (0, _dump(st2["card_id"]), "")
+            return (1, "", "not reachable")
+
+        bt2 = BluetoothAudioManager(target_mac=mac, cmd_runner=_f2_runner, use_event_monitor=False)
+        assert await bt2.ensure_hfp_duplex(set_default=False) is not None
+        assert bt2.last_device is not None
+
+        class _LiveAudioF2(NullAudioIO):
+            def __init__(self) -> None:
+                super().__init__(AudioConfig(backend="pipewire", enable_aec=False))
+                self._cap: str | None = "bluez_input.20_AF_1B_4D_42_DC.0"
+                self._play: str | None = "bluez_output.20_AF_1B_4D_42_DC.0"
+
+            @property
+            def is_live_stream(self) -> bool:
+                return True
+
+            @property
+            def active_capture_device(self) -> str | None:
+                return self._cap
+
+            @property
+            def active_playback_device(self) -> str | None:
+                return self._play
+
+            async def rebind_devices(self, *, capture_device=None, playback_device=None, force_restart=False) -> None:
+                self._cap = capture_device
+                self._play = playback_device
+
+        class _LiveTr:
+            is_connected = True
+
+        au2 = _LiveAudioF2()
+        cfg2 = AppConfig(
+            live=LiveConfig(token="fake"),
+            slow_brain=SlowBrainConfig(api_key="fake"),
+            audio=AudioConfig(backend="pipewire", enable_aec=False),
+            vision=VisionConfig(enabled=False),
+            ui_bus=UIBusConfig(enabled=False),
+        )
+        orch2 = DualBrainOrchestrator(cfg2, audio_io=au2, bt_audio=bt2, phone_bridge=PhoneBridge(controller=_RichPhoneCtrl(), fastpath=_NoopFastPath()))
+        orch2._transport = _LiveTr()
+        assert orch2._is_capture_backed_by_bt_hfp() is not None
+        # Case A: in-session disconnect -> rebinds to None AND `_is_capture_backed_by_bt_hfp()` returns None
+        await orch2._on_bt_audio_disconnected(mac)
+        assert au2.active_capture_device is None
+        assert orch2._is_capture_backed_by_bt_hfp() is None
+        # Case B: cross-session standby disconnect -> `ensure_hfp_duplex()` returns None and clears `bt2.last_device`
+        st2["card_id"] = None
+        assert await bt2.ensure_hfp_duplex(set_default=False, reconnect_if_missing=False) is None
+        assert bt2.last_device is None
+        # Even if reconnected in session 1 and then vanished in monitor, `_monitor_check_once` clears `last_device` BEFORE `on_disconnected`
+        st2["card_id"] = 60
+        assert await bt2.ensure_hfp_duplex(set_default=False) is not None
+        st2["card_id"] = None
+        seen_last_in_disc: list[Any] = []
+
+        async def _check_last_on_disc(m: str) -> None:
+            seen_last_in_disc.append(bt2.last_device)
+
+        async def _noop_reconn(d: Any) -> None:
+            return None
+
+        await bt2._monitor_check_once(
+            state={"disconnected_notified": False, "failed_upgrade_target": None, "seen_reset_gen": bt2._reset_gen},
+            tracked_ids={60, 61, 62},
+            on_reconnected=_noop_reconn,
+            on_disconnected=_check_last_on_disc,
+        )
+        assert seen_last_in_disc == [None] and bt2.last_device is None
+
+        # Finding 3 (MEDIUM): `reset_hfp_connection()` overlapping `await on_disconnected(...)` MUST clear
+        # `disconnected_notified`, repopulate `tracked_ids`, and emit ZERO spurious `on_reconnected` on next tick!
+        st3 = {"card_id": 60}
+
+        async def _f3_runner(argv: Any, timeout: float) -> tuple[int, str, str]:
+            cmd = list(argv)
+            if cmd[:2] == ["bluetoothctl", "disconnect"]:
+                st3["card_id"] = None
+                return (0, "Successful disconnected", "")
+            if cmd[:2] == ["bluetoothctl", "connect"]:
+                st3["card_id"] = 90
+                return (0, "Connection successful", "")
+            if cmd[0] == "pw-dump":
+                return (0, _dump(st3["card_id"]), "")
+            return (0, "", "")
+
+        bt3 = BluetoothAudioManager(target_mac=mac, cmd_runner=_f3_runner, use_event_monitor=False)
+        assert await bt3.ensure_hfp_duplex(set_default=False) is not None
+        # Simulate card vanishing during monitor check, while `reset_hfp_connection()` finishes inside `on_disconnected`
+        st3["card_id"] = None
+        mon_state: dict[str, Any] = {
+            "disconnected_notified": False,
+            "failed_upgrade_target": None,
+            "seen_reset_gen": bt3._reset_gen,
+        }
+        tracked3: set[int] = {60, 61, 62}
+        spurious_reconn3: list[int] = []
+
+        async def _on_disc_triggers_reset(m: str) -> None:
+            rec = await bt3.reset_hfp_connection(disconnect_wait_sec=0.05, profile_wait_sec=0.8)
+            assert rec is not None and rec.card_id == 90
+
+        async def _on_reconn3(d: Any) -> None:
+            spurious_reconn3.append(d.card_id)
+
+        ok1 = await bt3._monitor_check_once(
+            state=mon_state,
+            tracked_ids=tracked3,
+            on_reconnected=_on_reconn3,
+            on_disconnected=_on_disc_triggers_reset,
+        )
+        assert ok1 is False
+        assert mon_state["disconnected_notified"] is False
+        assert {90, 91, 92}.issubset(tracked3)
+        # Next monitor tick MUST observe healthy card 90 with ZERO spurious `on_reconnected`!
+        ok2 = await bt3._monitor_check_once(
+            state=mon_state,
+            tracked_ids=tracked3,
+            on_reconnected=_on_reconn3,
+            on_disconnected=_on_disc_triggers_reset,
+        )
+        assert ok2 is True
+        assert spurious_reconn3 == []
+
+        # Also verify Case 3b: `reset_hfp_connection()` STILL IN PROGRESS when `on_disconnected` returns,
+        # finishing BEFORE the next monitor tick -> next tick still emits ZERO spurious `on_reconnected`!
+        st3["card_id"] = None
+        in_flight_reset: list[asyncio.Task[Any]] = []
+        connect_gate = asyncio.Event()
+        orig_f3 = bt3._run
+
+        async def _gated_f3(argv: Any, timeout: float) -> tuple[int, str, str]:
+            if list(argv)[:2] == ["bluetoothctl", "connect"]:
+                await connect_gate.wait()
+            return await orig_f3(argv, timeout)
+
+        bt3._run = _gated_f3
+
+        async def _on_disc_starts_reset(m: str) -> None:
+            in_flight_reset.append(
+                asyncio.create_task(bt3.reset_hfp_connection(disconnect_wait_sec=0.05, profile_wait_sec=0.8))
+            )
+            while not bt3.is_resetting:
+                await asyncio.sleep(0.005)
+
+        ok3 = await bt3._monitor_check_once(
+            state=mon_state,
+            tracked_ids=tracked3,
+            on_reconnected=_on_reconn3,
+            on_disconnected=_on_disc_starts_reset,
+        )
+        assert ok3 is False
+        connect_gate.set()
+        rec_b = await in_flight_reset[0]
+        assert rec_b is not None and rec_b.card_id == 90
+        ok4 = await bt3._monitor_check_once(
+            state=mon_state,
+            tracked_ids=tracked3,
+            on_reconnected=_on_reconn3,
+            on_disconnected=_on_disc_starts_reset,
+        )
+        assert ok4 is True
+        assert spurious_reconn3 == []
+
+    asyncio.run(_run())

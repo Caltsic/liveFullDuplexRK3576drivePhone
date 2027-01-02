@@ -353,7 +353,7 @@ class AudioConfig:
     capture_device: str | None = None
     playback_device: str | None = None
     max_playback_queue_chunks: int = 256
-    latency_ms: int = 50
+    latency_ms: int = 60
     resample_quality: int = 4
     jitter_buffer_ms: int = 70
     speech_end_hold_ms: int = 260
@@ -368,6 +368,12 @@ class AudioConfig:
     enable_aec: bool = True
     aec_source_name: str = "tspi_aec_source"
     aec_sink_name: str = "tspi_aec_sink"
+
+    def __post_init__(self) -> None:
+        if isinstance(self.capture_device, str):
+            object.__setattr__(self, "capture_device", self.capture_device.strip() or None)
+        if isinstance(self.playback_device, str):
+            object.__setattr__(self, "playback_device", self.playback_device.strip() or None)
 
     @property
     def input_frame_bytes(self) -> int:
@@ -449,7 +455,7 @@ class AudioConfig:
             frame_ms=_int("TSPI_AUDIO_FRAME_MS", DEFAULT_FRAME_MS, 10, 60),
             capture_device=_get("TSPI_AUDIO_CAPTURE_DEVICE", "") or None,
             playback_device=_get("TSPI_AUDIO_PLAYBACK_DEVICE", "") or None,
-            latency_ms=_int("TSPI_AUDIO_LATENCY_MS", 50, 10, 200),
+            latency_ms=_int("TSPI_AUDIO_LATENCY_MS", 60, 10, 200),
             resample_quality=_int("TSPI_AUDIO_RESAMPLE_QUALITY", 4, 0, 15),
             jitter_buffer_ms=_int("TSPI_AUDIO_JITTER_BUFFER_MS", 70, 0, 400),
             speech_end_hold_ms=_int("TSPI_AUDIO_SPEECH_END_HOLD_MS", 260, 0, 1500),

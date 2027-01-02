@@ -464,6 +464,13 @@ class DualBrainOrchestrator:
         self._last_direct_action_sig: tuple[float, str, str] | None = None
         self._consecutive_direct_failures: int = 0
         self._aec_active: bool = False
+        self._bt_audio_connected: bool = bool(
+            self.bt_audio is not None
+            and self.bt_audio.last_device is not None
+            and self.bt_audio.last_device.is_hfp_duplex_ready
+        )
+        self._bt_silent_reset_attempted: bool = False
+        self._silent_mic_threshold_sec: float = 4.0
 
         # Observability counters (useful for diagnostics & automated verification)
         self.metrics: dict[str, Any] = {
@@ -477,6 +484,8 @@ class DualBrainOrchestrator:
             "barge_in_count": 0,
             "bt_disconnects": 0,
             "bt_reconnects": 0,
+            "bt_hfp_resets": 0,
+            "silent_mic_alerts": 0,
             "audio_capture_restarts": 0,
             "suspected_echo_count": 0,
             "echo_suppressed_actions": 0,
@@ -636,6 +645,7 @@ class DualBrainOrchestrator:
                             self._last_genuine_user_mono = 0.0
                             self._last_direct_action_sig = None
                             self._consecutive_direct_failures = 0
+                            self._bt_silent_reset_attempted = False
                             self.metrics["farewell_completed"] = False
 
                             self._active_sys_prompt = sys_prompt
@@ -757,6 +767,7 @@ class DualBrainOrchestrator:
         self.metrics["aec_active"] = aec_active
 
         if dev is not None and dev.is_hfp_duplex_ready:
+            self._bt_audio_connected = True
             await self.audio.rebind_devices(
                 capture_device=(
                     self.config.audio.capture_device
@@ -775,20 +786,22 @@ class DualBrainOrchestrator:
                 payload["aec_source"] = aec_src
                 payload["aec_sink"] = aec_sink
             await self._emit_ui("bt_audio_ready", payload)
-        elif self.bt_audio is not None or aec_active or was_aec:
-            # Revert any previously bound BT node names back to configured defaults (or active PipeWire AEC)
-            await self.audio.rebind_devices(
-                capture_device=(
-                    self.config.audio.capture_device
-                    if self.config.audio.capture_device is not None
-                    else aec_src
-                ),
-                playback_device=(
-                    self.config.audio.playback_device
-                    if self.config.audio.playback_device is not None
-                    else aec_sink
-                ),
-            )
+        else:
+            self._bt_audio_connected = False
+            if self.bt_audio is not None or aec_active or was_aec:
+                # Revert any previously bound BT node names back to configured defaults (or active PipeWire AEC)
+                await self.audio.rebind_devices(
+                    capture_device=(
+                        self.config.audio.capture_device
+                        if self.config.audio.capture_device is not None
+                        else aec_src
+                    ),
+                    playback_device=(
+                        self.config.audio.playback_device
+                        if self.config.audio.playback_device is not None
+                        else aec_sink
+                    ),
+                )
         if (
             self.bt_audio is not None
             and start_monitor
@@ -805,10 +818,53 @@ class DualBrainOrchestrator:
         await self._emit_ui("bt_audio_error", {"error": str(exc)})
 
     async def _on_bt_audio_disconnected(self, mac: str) -> None:
+        self._bt_audio_connected = False
         self.metrics["bt_disconnects"] += 1
         await self._emit_ui("bt_audio_disconnected", {"mac": mac})
+        if (self.is_session_active or self._reconnecting) and not self._ending_session and not self._stop_requested:
+            active_cap = getattr(self.audio, "active_capture_device", None)
+            active_play = getattr(self.audio, "active_playback_device", None)
+            cap_is_ephemeral_bt = (
+                self.config.audio.capture_device is None
+                and isinstance(active_cap, str)
+                and active_cap.startswith("bluez_")
+            )
+            play_is_ephemeral_bt = (
+                self.config.audio.playback_device is None
+                and isinstance(active_play, str)
+                and active_play.startswith("bluez_")
+            )
+            if cap_is_ephemeral_bt or play_is_ephemeral_bt:
+                aec_src, aec_sink = await self._detect_pipewire_aec_pair()
+                aec_active = bool(aec_src and aec_sink)
+                self._aec_active = aec_active
+                self.metrics["aec_active"] = aec_active
+                if (
+                    (self.is_session_active or self._reconnecting)
+                    and not self._ending_session
+                    and not self._stop_requested
+                ):
+                    await self.audio.rebind_devices(
+                        capture_device=(
+                            self.config.audio.capture_device
+                            if self.config.audio.capture_device is not None
+                            else (aec_src if cap_is_ephemeral_bt else active_cap)
+                        ),
+                        playback_device=(
+                            self.config.audio.playback_device
+                            if self.config.audio.playback_device is not None
+                            else (aec_sink if play_is_ephemeral_bt else active_play)
+                        ),
+                    )
+                    if (
+                        (self.is_session_active or self._reconnecting)
+                        and not self._ending_session
+                        and not self._stop_requested
+                    ):
+                        await self.audio.warm_up_playback()
 
     async def _on_bt_audio_reconnected(self, dev: BluetoothAudioDevice) -> None:
+        self._bt_audio_connected = bool(dev.is_hfp_duplex_ready)
         self.metrics["bt_reconnects"] += 1
         aec_src, aec_sink = await self._detect_pipewire_aec_pair()
         aec_active = bool(aec_src and aec_sink)
@@ -847,11 +903,102 @@ class DualBrainOrchestrator:
         await self._set_state(AssistantState.THINKING, reason="user_text_turn")
         await self._transport.send_text_turn(text, role="user", end_of_turn=True)
 
+    def _is_capture_backed_by_bt_hfp(self) -> BluetoothAudioDevice | None:
+        """Return active BT HFP device if current live capture stream is routed from it (directly or via AEC)."""
+        if not self.audio.is_live_stream or self.bt_audio is None or not self._bt_audio_connected:
+            return None
+        bt_dev = self.bt_audio.last_device
+        if bt_dev is None or not bt_dev.is_hfp_duplex_ready:
+            return None
+        active_cap = getattr(self.audio, "active_capture_device", None)
+        if active_cap is None:
+            return bt_dev
+        if bt_dev.source_name and active_cap == bt_dev.source_name:
+            return bt_dev
+        if self._aec_active and active_cap == self.config.audio.aec_source_name:
+            return bt_dev
+        return None
+
+    async def _recover_silent_bt_mic(self) -> None:
+        """One-shot BlueZ HFP disconnect->reconnect recovery when a live BT mic delivers dead-from-birth all-zero PCM."""
+        if self.bt_audio is None or self._stop_requested or self._ending_session:
+            return
+        try:
+            # Stop active PipeWire streams first via AudioIO ABC so BlueZ releases stale eSCO cleanly
+            await self.audio.stop_capture()
+            await self.audio.stop_playback()
+            dev = await self.bt_audio.reset_hfp_connection(set_default=True)
+            if self._stop_requested or self._ending_session or not self.is_session_active:
+                return
+            aec_src, aec_sink = await self._detect_pipewire_aec_pair()
+            if self._stop_requested or self._ending_session or not self.is_session_active:
+                return
+            aec_active = bool(aec_src and aec_sink)
+            self._aec_active = aec_active
+            self.metrics["aec_active"] = aec_active
+            if dev is not None and dev.is_hfp_duplex_ready:
+                self._bt_audio_connected = True
+                self.metrics["bt_hfp_resets"] += 1
+                await self.audio.rebind_devices(
+                    capture_device=(
+                        self.config.audio.capture_device
+                        if self.config.audio.capture_device is not None
+                        else (aec_src or dev.source_name)
+                    ),
+                    playback_device=(
+                        self.config.audio.playback_device
+                        if self.config.audio.playback_device is not None
+                        else (aec_sink or dev.sink_name)
+                    ),
+                    force_restart=True,
+                )
+                if not self._stop_requested and not self._ending_session and self.is_session_active:
+                    await self.audio.warm_up_playback()
+                await self._emit_ui(
+                    "bt_audio_hfp_reset",
+                    {
+                        "ok": True,
+                        "mac": dev.mac,
+                        "profile": dev.active_profile,
+                        "aec_active": aec_active,
+                    },
+                )
+            else:
+                self._bt_audio_connected = False
+                await self.audio.rebind_devices(
+                    capture_device=(
+                        self.config.audio.capture_device
+                        if self.config.audio.capture_device is not None
+                        else aec_src
+                    ),
+                    playback_device=(
+                        self.config.audio.playback_device
+                        if self.config.audio.playback_device is not None
+                        else aec_sink
+                    ),
+                    force_restart=True,
+                )
+                if not self._stop_requested and not self._ending_session and self.is_session_active:
+                    await self.audio.warm_up_playback()
+                await self._emit_ui("bt_audio_hfp_reset", {"ok": False, "aec_active": aec_active})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self._emit_ui("bt_audio_error", {"error": str(exc), "phase": "silent_mic_reset"})
+
     async def _capture_loop(self, transport: VoiceTransport) -> None:
         backoff = 0.35
+        bytes_per_sec = max(
+            1,
+            int(self.config.audio.input_sample_rate) * max(1, int(self.config.audio.channels)) * 2,
+        )
         try:
             while not self._stop_requested and self._transport is transport and transport.is_connected:
                 saw_frame = False
+                saw_nonzero = False
+                zero_bytes_acc = 0
+                silent_alerted = False
+                needs_bt_hfp_reset = False
                 try:
                     async with contextlib.aclosing(self.audio.capture_frames()) as frames:
                         async for frame in frames:
@@ -862,6 +1009,38 @@ class DualBrainOrchestrator:
                             if self._ending_session:
                                 # Stop sending mic audio during farewell so room noise cannot interrupt goodbye
                                 continue
+                            if not saw_nonzero:
+                                if frame and frame.strip(b"\x00"):
+                                    saw_nonzero = True
+                                    zero_bytes_acc = 0
+                                elif not self._model_speaking:
+                                    zero_bytes_acc += len(frame)
+                                    zero_sec = zero_bytes_acc / bytes_per_sec
+                                    if zero_sec >= self._silent_mic_threshold_sec and not silent_alerted:
+                                        bt_dev = self._is_capture_backed_by_bt_hfp()
+                                        if bt_dev is not None:
+                                            silent_alerted = True
+                                            self.metrics["silent_mic_alerts"] += 1
+                                            can_auto_reset = (
+                                                not self._bt_silent_reset_attempted
+                                                and bool(self.config.audio.bt_auto_reconnect)
+                                            )
+                                            await self._emit_ui(
+                                                "audio_silent_mic_detected",
+                                                {
+                                                    "zero_sec": round(zero_sec, 2),
+                                                    "bt_mac": bt_dev.mac,
+                                                    "auto_reset": can_auto_reset,
+                                                    "hint": (
+                                                        "Bluetooth HFP mic produced all-zero PCM "
+                                                        "(stale eSCO after PipeWire restart or headset mic muted)"
+                                                    ),
+                                                },
+                                            )
+                                            if can_auto_reset:
+                                                self._bt_silent_reset_attempted = True
+                                                needs_bt_hfp_reset = True
+                                                break
                             if pcm16_rms(frame) >= self._speech_rms_threshold:
                                 self._touch_activity()
                                 if not self._model_speaking:
@@ -874,6 +1053,17 @@ class DualBrainOrchestrator:
                     await self._emit_ui("audio_error", {"error": str(exc)})
                     if not self.audio.is_live_stream or "not found" in str(exc).lower():
                         break
+
+                if needs_bt_hfp_reset:
+                    if (
+                        not self._stop_requested
+                        and not self._ending_session
+                        and self._transport is transport
+                        and transport.is_connected
+                    ):
+                        await self._recover_silent_bt_mic()
+                        continue
+                    break
 
                 if not self.audio.is_live_stream:
                     # Finite source (e.g. WavFileAudioIO EOF): notify end of audio turn and exit
